@@ -1,0 +1,1265 @@
+// =============================================================================
+// Ladies Gym — authoritative PostgreSQL schema
+// =============================================================================
+//
+// This schema is the source of truth for the application. It is derived from the
+// read-only frontend audit (b2-ladies-gym-backend-audit.html) and from the
+// approved implementation decisions.
+//
+// -----------------------------------------------------------------------------
+// NAMING
+// -----------------------------------------------------------------------------
+// Tables and columns are snake_case in PostgreSQL; Prisma fields stay camelCase
+// in TypeScript. Every field therefore carries an @map and every model an
+// @@map. This is not decoration: this schema leans heavily on hand-written SQL
+// (the partial indexes and CHECK constraints in the invariants migration, and
+// the aggregate, locking and search queries in later phases), and readable SQL
+// is worth the annotations.
+//
+// It also makes the constraint names predictable. Prisma derives a unique
+// constraint's name from the mapped table and column names, so
+// `users.phone_normalized` produces `users_phone_normalized_key` — which is the
+// name registered in src/core/errors/db-constraints.ts. Without @map those two
+// would silently disagree and every duplicate-phone error would degrade to a
+// generic conflict.
+//
+// -----------------------------------------------------------------------------
+// DECISIONS THAT SHAPED THIS SCHEMA
+// -----------------------------------------------------------------------------
+//
+// ROLES
+//   Exactly two: ADMIN and MEMBER. The frontend's OWNER / COACH / RECEPTIONIST
+//   are deliberately absent, as is the frontend's portal-side COACH. There is
+//   no role matrix and no staff management.
+//
+// ONE PERSON, ONE ROW
+//   The audit found two disjoint member models: the admin portal's `Member`
+//   (no userId, a single fullName, a birthYear) and the portal's `User` +
+//   `Member` (three name parts, a full birthDate). They never met.
+//
+//   This schema resolves it by making `users` the anchor for every person, and
+//   `members` a strict 1:1 extension of a MEMBER user (userId is NOT NULL and
+//   UNIQUE). A desk-created walk-in member gets a `users` row and a `members`
+//   row but NO `credentials` row — which is exactly what "she has not signed up
+//   online yet" means. When she signs up, the credential is created against the
+//   existing user row. There is never a second member row and never a nullable
+//   userId, so "one real member" holds by construction.
+//
+//   This is a deliberate deviation from the instruction to assess a nullable
+//   `userId`: it is not needed, and a nullable FK is what would allow the
+//   duplicate identities the spec forbids.
+//
+// ACCOUNT STATUS
+//   `status` lives on `users` only. The spec listed it on both `users` and
+//   `members`; two copies of the same fact drift apart, so it is defined once.
+//   Because every member has a user row, it applies uniformly.
+//
+// MONEY
+//   Integer minor units + an explicit currency, never a float, never a bare
+//   number. `amountMinor` is BigInt; the scale is given by `Currency.exponent`
+//   (USD = 2, so $55 is 5500; LBP = 0, so 400,000 L.L. is 400000). This makes
+//   summing across currencies require an explicit exponent lookup, which is the
+//   point: the audit confirmed the frontend sums LBP and USD together and
+//   renders a confidently wrong figure.
+//
+//   `usdEquivalentDisplay` on a plan is a LABEL ONLY. It is never a transaction
+//   amount and never enters a total.
+//
+// CURRENCY CODES
+//   ISO 4217 only: "USD", "LBP". The frontend's "L.L." is a display string and
+//   is rejected here by the foreign key to `currencies`.
+//
+// SNAPSHOTS
+//   A subscription copies the plan's name, price, currency, duration and
+//   entitlement at purchase. Editing a plan later cannot rewrite what a member
+//   already bought. The audit found the portal re-reading the live plan's
+//   duration at activation — that bug cannot exist here, because the
+//   subscription does not read the plan at activation at all.
+//
+// LOCKER HISTORY
+//   `locker_keys` holds only the key's own state (AVAILABLE / OUT_OF_SERVICE).
+//   IN_USE is DERIVED from an open row in `locker_assignments`, which is
+//   append-only. This gives history and availability from one table, and lets a
+//   partial unique index make double assignment impossible rather than unlikely.
+//
+// TIME
+//   Every instant is timestamptz, stored UTC. Calendar days are `date`.
+//   Nothing mutates on read: expiry is a scheduled job, not a side effect of a
+//   GET.
+//
+// -----------------------------------------------------------------------------
+// WHAT PRISMA CANNOT EXPRESS
+// -----------------------------------------------------------------------------
+//
+// Three classes of guarantee below require hand-written SQL in migration
+// `*_invariants`. They are marked `-- [INVARIANT]` at the model:
+//
+//   1. PARTIAL UNIQUE INDEXES — a key held by at most one member, one open
+//      visit per member, one live place per member per session, at most one
+//      active opening schedule.
+//   2. CHECK CONSTRAINTS — money is non-negative, a payment's purpose matches
+//      the link it carries, min <= max participants, opens < closes,
+//      birth_date/birth_year exclusivity, localized JSON shape.
+//   3. APPEND-ONLY ENFORCEMENT — UPDATE and DELETE rejected on `audit_log` by
+//      trigger.
+//
+// `prisma migrate dev` regenerating from this file alone will produce a
+// migration that DROPS them. There is an integration test that asserts each
+// still exists; do not remove it.
+//
+// -----------------------------------------------------------------------------
+// DOCUMENTED ASSUMPTIONS (open questions not yet answered)
+// -----------------------------------------------------------------------------
+//   - Deployment topology: same-site frontend + API assumed, so SameSite=Lax
+//     is viable. If the API moves to an unrelated domain this becomes a
+//     cookie/config change, not a schema change.
+//   - At most one ACTIVE subscription and at most one pending request per
+//     member (two partial unique indexes — see the invariants migration for
+//     why renewals require two rather than one).
+//   - Entitlement cycle is bounded by the subscription period [startsAt,
+//     endsAt); this fixes the audit's unbounded counter.
+//   - A finished class auto-completes after startsAt + duration; NO_SHOW is
+//     never set automatically.
+//   - Two workout days may share a weekday, matching current UI behaviour.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+// Values match the frontend's string unions exactly wherever the frontend's
+// vocabulary survived the audit, so DTOs need no translation layer. ServiceIcon
+// is the one exception and is lowercase because the frontend's CSS classes are.
+
+enum UserRole {
+  ADMIN
+  MEMBER
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  ARCHIVED
+}
+
+enum SessionAudience {
+  MEMBER
+  ADMIN
+}
+
+enum MembershipPeriod {
+  DAILY
+  MONTHLY
+}
+
+enum EntitlementMode {
+  INCLUDED
+  PAY_PER_CLASS
+  NONE
+}
+
+enum MembershipStatus {
+  PENDING_PAYMENT
+  PENDING_APPROVAL
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentPurpose {
+  MEMBERSHIP
+  CLASS
+}
+
+enum PaymentMethod {
+  WHISH
+  CASH
+}
+
+/// REFUND_PENDING is distinct from REFUNDED so a provider-backed refund is
+/// never recorded as complete before the provider confirms it (spec 45).
+enum PaymentStatus {
+  NOT_REQUIRED
+  REQUIRED
+  PENDING
+  PENDING_CASH
+  PAID
+  FAILED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum PaymentAttemptStatus {
+  STARTED
+  SUCCEEDED
+  FAILED
+  ABANDONED
+}
+
+enum PaymentEventStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  REJECTED
+}
+
+enum ClassSessionStatus {
+  DRAFT
+  OPEN
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+/// The member's place in a class, and nothing else.
+///
+/// `ACCEPTED` is the only state a live place is ever in. Reserving *is* the
+/// acceptance, so there is no `PENDING` waiting on a coach and no `APPROVED`
+/// second step. There is deliberately no `CONFIRMED` either: the coach confirms
+/// the *class*, and that fact lives on `ClassSession.status`. An enrollment that
+/// read `CONFIRMED` because the member's plan covered the fee implied the coach
+/// had confirmed the class — which is the conflation this enum removes.
+enum EnrollmentStatus {
+  ACCEPTED
+  CANCELLED
+  ATTENDED
+  NO_SHOW
+}
+
+enum EnrollmentSource {
+  MEMBER
+  ADMIN
+}
+
+/// IN_USE is deliberately absent: it is derived from an open assignment.
+enum LockerState {
+  AVAILABLE
+  OUT_OF_SERVICE
+}
+
+enum Weekday {
+  MON
+  TUE
+  WED
+  THU
+  FRI
+  SAT
+  SUN
+}
+
+enum ContentStatus {
+  DRAFT
+  PUBLISHED
+  HIDDEN
+  ARCHIVED
+}
+
+/// Singleton sections have no ARCHIVED state: hiding is reversible and a
+/// singleton is never retired (matches the frontend's SectionStatus).
+enum SectionStatus {
+  DRAFT
+  PUBLISHED
+  HIDDEN
+}
+
+enum ContentSectionKey {
+  HERO
+  ABOUT
+  LOCATION
+  FOOTER
+  SETTINGS
+  SERVICES_HEADING
+  PLANS_HEADING
+  TESTIMONIALS_HEADING
+  FAQ_HEADING
+}
+
+enum ServiceIcon {
+  strength
+  movement
+  guidance
+}
+
+enum TestimonialStatus {
+  PENDING
+  PUBLISHED
+  HIDDEN
+  ARCHIVED
+}
+
+enum TestimonialSource {
+  PUBLIC
+  ADMIN
+}
+
+enum NotificationType {
+  CLASS_CREATED
+  CLASS_CONFIRMED
+  CLASS_CANCELLED
+  PAYMENT_REQUIRED
+  PAYMENT_CONFIRMED
+  MEMBERSHIP_PENDING
+  MEMBERSHIP_APPROVED
+  MEMBERSHIP_EXPIRING
+  MEMBERSHIP_EXPIRED
+}
+
+/// The frontend's vocabulary, plus the security events the audit found missing
+/// (a failed sign-in could not be recorded, because there was no actor).
+enum AuditAction {
+  // authentication & security
+  SIGN_IN
+  SIGN_OUT
+  LOGIN_FAILED
+  SESSION_REVOKED
+  PASSWORD_CHANGED
+  PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
+  MEMBER_ACCOUNT_LINKED
+  MEMBER_ACCOUNT_UNLINKED
+  RATE_LIMIT_TRIPPED
+
+  // content
+  CONTENT_SAVED
+  CONTENT_PUBLISHED
+  CONTENT_UNPUBLISHED
+  CONTENT_ARCHIVED
+
+  // members
+  MEMBER_CREATED
+  MEMBER_UPDATED
+  MEMBER_SUSPENDED
+  MEMBER_REACTIVATED
+  MEMBER_ARCHIVED
+
+  // memberships
+  MEMBERSHIP_CREATED
+  MEMBERSHIP_APPROVED
+  MEMBERSHIP_CANCELLED
+  MEMBERSHIP_EXPIRED
+
+  // payments
+  PAYMENT_CASH_MARKED_PAID
+  PAYMENT_ONLINE_SETTLED
+  PAYMENT_REFUNDED
+
+  // classes
+  CLASS_CREATED
+  CLASS_UPDATED
+  CLASS_OPENED
+  CLASS_CONFIRMED
+  CLASS_CANCELLED
+  CLASS_COMPLETED
+  ENROLLMENT_ADDED
+  ENROLLMENT_CANCELLED
+
+  // floor
+  ATTENDANCE_CHECK_IN
+  ATTENDANCE_CHECK_OUT
+  LOCKER_ASSIGNED
+  LOCKER_RELEASED
+  LOCKER_UPDATED
+
+  // reviews & profile
+  TESTIMONIAL_APPROVED
+  TESTIMONIAL_HIDDEN
+  PROFILE_UPDATED
+
+  // programme & progress — the member's own records, edited by her
+  WORKOUT_PLAN_SAVED
+  WORKOUT_DAY_ADDED
+  WORKOUT_DAY_UPDATED
+  WORKOUT_DAY_REMOVED
+  EXERCISE_ADDED
+  EXERCISE_UPDATED
+  EXERCISE_REMOVED
+  WEIGHT_ENTRY_LOGGED
+  WEIGHT_ENTRY_REMOVED
+}
+
+enum AuditEntity {
+  SESSION
+  SECURITY
+  CONTENT
+  MEMBER
+  MEMBERSHIP
+  PAYMENT
+  CLASS
+  ENROLLMENT
+  ATTENDANCE
+  LOCKER
+  TESTIMONIAL
+  PROFILE
+  PLAN
+  SCHEDULE
+  USER
+  PROGRAM
+  WEIGHT_ENTRY
+}
+
+// =============================================================================
+// CURRENCY
+// =============================================================================
+
+/// Reference data, seeded, never user-editable. `exponent` is what turns
+/// `amountMinor` back into a human figure.
+///
+/// `unitsPerUsd` is for DISPLAY conversion only and is never applied to a
+/// payment. It is expressed as *units of this currency per 1 USD* (LBP = 90000,
+/// USD = 1) because that is how the gym quotes it and it stays exact in
+/// DECIMAL(18,6) — the inverse, 0.000011, would lose about 1% of the rate.
+model Currency {
+  code        String    @id @db.VarChar(3)
+  exponent    Int
+  unitsPerUsd Decimal?  @map("units_per_usd") @db.Decimal(18, 6)
+  rateAsOf    DateTime? @map("rate_as_of") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  plans         MembershipPlan[]
+  subscriptions Subscription[]
+  payments      Payment[]
+  sessions      ClassSession[]
+
+  @@map("currencies")
+}
+
+// =============================================================================
+// IDENTITY
+// =============================================================================
+
+/// Every person: members and the single administrative account. Role decides
+/// which application they may use, and an active session carries an audience
+/// that must match.
+model User {
+  id         String     @id @default(uuid(7)) @db.Uuid
+  role       UserRole
+  firstName  String     @map("first_name") @db.VarChar(80)
+  fatherName String     @map("father_name") @db.VarChar(80)
+  familyName String     @map("family_name") @db.VarChar(80)
+  /// Set only where a single typed name is all that is known — the desk records
+  /// "Layla Haddad" as one string. Never re-parsed into the parts.
+  displayName String?   @map("display_name") @db.VarChar(160)
+
+  /// Optional by design. A member can hold a complete account without one; she
+  /// may add it later from her profile. Admins always have one.
+  email           String? @db.VarChar(254)
+  /// Lowercased and trimmed at write time. Uniqueness lives here, never on the
+  /// display column above. PostgreSQL treats NULLs as distinct in a unique
+  /// index, so many members may have no email while each address stays unique.
+  emailNormalized String? @unique @map("email_normalized") @db.VarChar(254)
+
+  /// The member's identity. Required for everyone.
+  phone           String  @db.VarChar(32)
+  /// E.164. The unique constraint that prevents a duplicate account lives here,
+  /// replacing the frontend's read-then-write duplicate check.
+  phoneNormalized String  @unique @map("phone_normalized") @db.VarChar(20)
+
+  status    UserStatus @default(ACTIVE)
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  credential            Credential?
+  member                Member?
+  sessions              Session[]
+  resetCodes            PasswordResetCode[]
+  auditEntries          AuditLog[]         @relation("AuditActor")
+  approvedSubscriptions Subscription[]     @relation("ApprovedBy")
+  settledPayments       Payment[]          @relation("SettledBy")
+  recordedAttendance    Attendance[]       @relation("RecordedBy")
+  lockerAssignmentsMade LockerAssignment[] @relation("AssignedBy")
+  lockerReleasesMade    LockerAssignment[] @relation("ReleasedBy")
+  contentEdits          ContentSection[]   @relation("ContentUpdatedBy")
+
+  @@index([role, status])
+  @@index([familyName, firstName])
+  @@map("users")
+}
+
+/// Absent means "this person cannot sign in". That is how a desk-created member
+/// is distinguished from one who has claimed her account — no nullable FK, no
+/// separate "claimed" flag.
+model Credential {
+  userId String @id @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  passwordHash String @map("password_hash") @db.VarChar(255)
+  /// "argon2id". Stored per row so parameters can be raised later and old
+  /// hashes upgraded on next successful sign-in without invalidating anyone.
+  algo   String  @default("argon2id") @db.VarChar(32)
+  /// Serialized Argon2 parameters as used for THIS hash.
+  params Json?
+
+  mustChangePassword Boolean   @default(false) @map("must_change_password")
+  passwordChangedAt  DateTime? @map("password_changed_at") @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("credentials")
+}
+
+/// Opaque server-side sessions. The plaintext token is never stored — only its
+/// SHA-256 hash — so a database read does not yield a usable session.
+///
+/// `audience` is the second lock behind the separate cookies: a member session
+/// presented to an admin endpoint fails even if the cookie name check is
+/// bypassed, and vice versa.
+model Session {
+  id     String @id @default(uuid(7)) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  tokenHash String          @unique @map("token_hash") @db.VarChar(64)
+  audience  SessionAudience
+
+  issuedAt      DateTime @default(now()) @map("issued_at") @db.Timestamptz(6)
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz(6)
+  idleExpiresAt DateTime @map("idle_expires_at") @db.Timestamptz(6)
+  lastSeenAt    DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedReason String?   @map("revoked_reason") @db.VarChar(64)
+  /// Set when this session replaced an older one (rotation).
+  rotatedFromId String?   @map("rotated_from_id") @db.Uuid
+
+  ip        String? @db.VarChar(45)
+  userAgent String? @map("user_agent") @db.VarChar(512)
+
+  @@index([userId, audience])
+  @@index([expiresAt])
+  /// Revocation and the idle sweep both scan by this.
+  @@index([revokedAt])
+  @@map("sessions")
+}
+
+/// Email OTP for password reset. Short-lived, single-use, hashed at rest, and
+/// only ever created for a user who actually has an email address.
+model PasswordResetCode {
+  id     String @id @default(uuid(7)) @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  codeHash    String    @map("code_hash") @db.VarChar(64)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt  DateTime? @map("consumed_at") @db.Timestamptz(6)
+  attempts    Int       @default(0)
+  requestedIp String?   @map("requested_ip") @db.VarChar(45)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, consumedAt])
+  @@index([expiresAt])
+  @@map("password_reset_codes")
+}
+
+// =============================================================================
+// MEMBERS
+// =============================================================================
+
+/// Gym-side profile. Strictly 1:1 with a MEMBER user.
+///
+/// `birthDate` and `birthYear` are mutually exclusive — the desk sometimes knows
+/// only a year, and inventing 1 January for those members would be a lie. A
+/// CHECK constraint enforces that at most one is set.
+model Member {
+  id     String @id @default(uuid(7)) @db.Uuid
+  userId String @unique @map("user_id") @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  memberSince DateTime @default(now()) @map("member_since") @db.Timestamptz(6)
+
+  birthDate DateTime? @map("birth_date") @db.Date
+  birthYear Int?      @map("birth_year") @db.SmallInt
+
+  goalWeightKg     Decimal? @map("goal_weight_kg") @db.Decimal(5, 2)
+  emergencyContact String?  @map("emergency_contact") @db.VarChar(32)
+  /// Free text the desk keeps. Human language, never a system field.
+  note             String?  @db.Text
+
+  archivedAt DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  subscriptions     Subscription[]
+  payments          Payment[]
+  enrollments       ClassEnrollment[]
+  attendance        Attendance[]
+  lockerAssignments LockerAssignment[]
+  workoutPlan       WorkoutPlan?
+  weightEntries     WeightEntry[]
+  notifications     Notification[]
+
+  @@index([archivedAt])
+  @@map("members")
+}
+
+// =============================================================================
+// CATALOGUE
+// =============================================================================
+
+/// One authoritative plan: what the website advertises, what the portal sells,
+/// and what entitlement is resolved from. The audit found the CMS and the
+/// sellable plan were separate shapes with different fields; they are one row
+/// here, so a price change and an entitlement change are made together.
+model MembershipPlan {
+  id           String           @id @default(uuid(7)) @db.Uuid
+  name         Json
+  description  Json
+  period       MembershipPeriod
+  durationDays Int              @map("duration_days")
+
+  priceMinor   BigInt @map("price_minor") @db.BigInt
+  currencyCode String @map("currency_code") @db.VarChar(3)
+  currency     Currency @relation(fields: [currencyCode], references: [code])
+
+  /// Display label only. Never a transaction amount, never summed.
+  usdEquivalentDisplay Decimal? @map("usd_equivalent_display") @db.Decimal(12, 2)
+
+  entitlementMode    EntitlementMode @default(NONE) @map("entitlement_mode")
+  /// Only meaningful for INCLUDED. Null means unlimited within the period.
+  includedPerCycle   Int?            @map("included_per_cycle")
+  /// Only meaningful for PAY_PER_CLASS, and for INCLUDED past its cap.
+  perClassPriceMinor BigInt?         @map("per_class_price_minor") @db.BigInt
+
+  benefits    Json
+  limitations Json
+
+  featured Boolean       @default(false)
+  status   ContentStatus @default(DRAFT)
+  position Int           @default(0)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
+
+  subscriptions Subscription[]
+
+  @@index([status, position])
+  @@map("membership_plans")
+}
+
+// =============================================================================
+// MEMBERSHIPS
+// =============================================================================
+
+/// A purchased membership period. Every value needed to reconstruct what the
+/// member bought is snapshotted at purchase; the plan row is not read again.
+model Subscription {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
+  planId   String @map("plan_id") @db.Uuid
+  plan     MembershipPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  // ---- snapshot: frozen at purchase, never rewritten by a plan edit ----
+  planNameSnapshot       Json   @map("plan_name_snapshot")
+  priceAtPurchaseMinor   BigInt @map("price_at_purchase_minor") @db.BigInt
+  currencyAtPurchaseCode String @map("currency_at_purchase_code") @db.VarChar(3)
+  currency               Currency @relation(fields: [currencyAtPurchaseCode], references: [code])
+  durationDaysAtPurchase Int    @map("duration_days_at_purchase")
+  /// The full entitlement, so a plan that later changes its class allowance
+  /// cannot alter what this period granted.
+  entitlementSnapshot    Json   @map("entitlement_snapshot")
+
+  status      MembershipStatus
+  requestedAt DateTime @default(now()) @map("requested_at") @db.Timestamptz(6)
+  startsAt    DateTime? @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime? @map("ends_at") @db.Timestamptz(6)
+
+  approvedAt   DateTime? @map("approved_at") @db.Timestamptz(6)
+  approvedById String?   @map("approved_by_id") @db.Uuid
+  approvedBy   User?     @relation("ApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  /// True when this period was requested while another was still running.
+  isRenewal Boolean @default(false) @map("is_renewal")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  payments Payment[]
+
+  // [INVARIANT] two partial uniques: at most one ACTIVE and at most one pending
+  // per member — see the invariants migration for why renewals need both.
+  @@index([memberId, requestedAt(sort: Desc)])
+  /// The expiry job's index. Runs every 15 minutes forever; must not scan.
+  @@index([status, endsAt])
+  @@index([planId])
+  @@map("subscriptions")
+}
+
+// =============================================================================
+// PAYMENTS
+// =============================================================================
+
+/// One row per financial obligation. Survives failures and retries; the trips
+/// to the provider live in `payment_attempts`.
+///
+/// A CHECK constraint enforces that `purpose` matches whichever link is set:
+/// MEMBERSHIP carries a subscriptionId, CLASS carries an enrollmentId, never
+/// both and never neither.
+model Payment {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  purpose PaymentPurpose
+  /// Null until the member chooses how she will pay.
+  method  PaymentMethod?
+  status  PaymentStatus
+
+  amountMinor  BigInt @map("amount_minor") @db.BigInt
+  currencyCode String @map("currency_code") @db.VarChar(3)
+  currency     Currency @relation(fields: [currencyCode], references: [code])
+
+  subscriptionId String?         @map("subscription_id") @db.Uuid
+  subscription   Subscription?   @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
+  enrollmentId   String?         @map("enrollment_id") @db.Uuid
+  enrollment     ClassEnrollment? @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+
+  provider String? @db.VarChar(32)
+  /// Provider-side reference. Unique per provider when present — Prisma's
+  /// @unique on a nullable column already permits many NULLs in PostgreSQL.
+  providerReference String? @unique @map("provider_reference") @db.VarChar(128)
+
+  /// Client-supplied on creation. A repeat of the same key returns the original
+  /// payment rather than creating a second obligation.
+  idempotencyKey String? @unique @map("idempotency_key") @db.VarChar(64)
+
+  settledById String? @map("settled_by_id") @db.Uuid
+  settledBy   User?   @relation("SettledBy", fields: [settledById], references: [id], onDelete: SetNull)
+
+  note String? @db.Text
+
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  paidAt     DateTime? @map("paid_at") @db.Timestamptz(6)
+  failedAt   DateTime? @map("failed_at") @db.Timestamptz(6)
+  refundedAt DateTime? @map("refunded_at") @db.Timestamptz(6)
+
+  refundAmountMinor BigInt? @map("refund_amount_minor") @db.BigInt
+  refundReason      String? @map("refund_reason") @db.Text
+
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  attempts PaymentAttempt[]
+  events   PaymentEvent[]
+
+  // [INVARIANT] CHECK: amount_minor >= 0; status = PAID implies paid_at is set;
+  // exactly one link set, matching purpose.
+  // [INVARIANT] partial unique: (enrollment_id) WHERE enrollment_id IS NOT NULL
+  // — one place is owed for once, whatever the retry or the race.
+  @@index([memberId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([subscriptionId])
+  @@index([enrollmentId])
+  /// The dashboard's per-currency outstanding totals.
+  @@index([status, currencyCode])
+  @@map("payments")
+}
+
+/// One row per trip to the provider. A failed attempt is closed, never
+/// overwritten, so reconciliation can see what was actually tried.
+model PaymentAttempt {
+  id        String  @id @default(uuid(7)) @db.Uuid
+  paymentId String  @map("payment_id") @db.Uuid
+  payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  provider          String  @db.VarChar(32)
+  providerReference String? @map("provider_reference") @db.VarChar(128)
+  externalId        String? @map("external_id") @db.VarChar(128)
+
+  status PaymentAttemptStatus
+
+  amountMinor  BigInt @map("amount_minor") @db.BigInt
+  currencyCode String @map("currency_code") @db.VarChar(3)
+
+  startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  errorCode     String? @map("error_code") @db.VarChar(64)
+  errorCategory String? @map("error_category") @db.VarChar(64)
+  /// Safe, non-sensitive diagnostics only — never a raw gateway payload with
+  /// tokens or card data in it.
+  metadata      Json?
+
+  @@unique([provider, providerReference])
+  @@index([paymentId, startedAt(sort: Desc)])
+  @@index([status, startedAt])
+  @@map("payment_attempts")
+}
+
+/// Every provider callback, valid or not. UNIQUE(provider, providerEventId) is
+/// what makes a replayed webhook harmless.
+model PaymentEvent {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  provider        String  @db.VarChar(32)
+  providerEventId String  @map("provider_event_id") @db.VarChar(128)
+  eventType       String? @map("event_type") @db.VarChar(64)
+
+  paymentId String?  @map("payment_id") @db.Uuid
+  payment   Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  status          PaymentEventStatus @default(RECEIVED)
+  signatureValid  Boolean            @default(false) @map("signature_valid")
+  receivedAt      DateTime           @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt     DateTime?          @map("processed_at") @db.Timestamptz(6)
+  rejectionReason String?            @map("rejection_reason") @db.VarChar(128)
+  /// Retained for audit and dispute reconstruction. Must be scrubbed of any
+  /// credential before storage.
+  payload         Json?
+
+  @@unique([provider, providerEventId])
+  @@index([paymentId])
+  @@index([status, receivedAt])
+  @@map("payment_events")
+}
+
+// =============================================================================
+// CLASSES
+// =============================================================================
+
+/// Individual sessions a coach publishes. No recurring-timetable model.
+model ClassSession {
+  id          String  @id @default(uuid(7)) @db.Uuid
+  title       Json
+  description Json
+  coachLabel  Json    @map("coach_label")
+  location    Json?
+
+  startsAt           DateTime @map("starts_at") @db.Timestamptz(6)
+  durationMinutes    Int      @map("duration_minutes")
+  enrollmentDeadline DateTime @map("enrollment_deadline") @db.Timestamptz(6)
+
+  minParticipants Int @map("min_participants")
+  maxParticipants Int @map("max_participants")
+
+  status ClassSessionStatus @default(DRAFT)
+
+  /// Charged only to a member whose plan does not already cover the class.
+  priceMinor   BigInt @map("price_minor") @db.BigInt
+  currencyCode String @map("currency_code") @db.VarChar(3)
+  currency     Currency @relation(fields: [currencyCode], references: [code])
+
+  notes String? @db.Text
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  cancelledAt DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  enrollments ClassEnrollment[]
+  attendance  Attendance[]
+
+  // [INVARIANT] CHECK: 1 <= min_participants <= max_participants;
+  // duration_minutes > 0; enrollment_deadline <= starts_at.
+  @@index([startsAt])
+  @@index([status, startsAt])
+  @@map("class_sessions")
+}
+
+/// The member's place in a session. Never encodes money — the linked Payment
+/// does. `ACCEPTED + PENDING_CASH` is a valid, expected combination: the place is
+/// reserved and the member will hand cash to the coach at the door.
+model ClassEnrollment {
+  id        String       @id @default(uuid(7)) @db.Uuid
+  sessionId String       @map("session_id") @db.Uuid
+  session   ClassSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  status        EnrollmentStatus
+  /// Whether the member's own entitlement covered the class, decided when the
+  /// place is requested and re-checked at confirmation. It describes the *fee*,
+  /// never the place, which is why it does not touch `status`.
+  coveredByPlan Boolean @map("covered_by_plan")
+  source        EnrollmentSource
+
+  requestedAt DateTime  @default(now()) @map("requested_at") @db.Timestamptz(6)
+  /// The instant the reservation was accepted. Equal to `requestedAt` under
+  /// immediate acceptance, and kept as its own column because the desk's
+  /// override path can accept a place at a moment it did not request it.
+  approvedAt  DateTime? @map("approved_at") @db.Timestamptz(6)
+  /// When this place became part of a *confirmed* class: at reservation for a
+  /// late booking into an already-confirmed session, otherwise when the coach
+  /// confirmed. The session carries no `confirmedAt` of its own, so this is the
+  /// record of when the decision reached this place.
+  confirmedAt DateTime? @map("confirmed_at") @db.Timestamptz(6)
+  cancelledAt DateTime? @map("cancelled_at") @db.Timestamptz(6)
+
+  payments Payment[]
+
+  // [INVARIANT] partial unique: (session_id, member_id) WHERE status <> CANCELLED
+  @@index([sessionId, status])
+  @@index([memberId, requestedAt(sort: Desc)])
+  @@map("class_enrollments")
+}
+
+// =============================================================================
+// FLOOR: ATTENDANCE & LOCKERS
+// =============================================================================
+
+/// A visit. Open while checkedOutAt is null.
+model Attendance {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  checkedInAt  DateTime  @default(now()) @map("checked_in_at") @db.Timestamptz(6)
+  checkedOutAt DateTime? @map("checked_out_at") @db.Timestamptz(6)
+  /// Set when the visit was for a class rather than an open-gym session.
+  classSessionId String?       @map("class_session_id") @db.Uuid
+  classSession   ClassSession? @relation(fields: [classSessionId], references: [id], onDelete: SetNull)
+
+  recordedById String? @map("recorded_by_id") @db.Uuid
+  recordedBy   User?   @relation("RecordedBy", fields: [recordedById], references: [id], onDelete: SetNull)
+
+  /// Distinguishes an operational override from a normal check-out without
+  /// encoding it in a free-text label, as the frontend did.
+  forcedCheckout Boolean @default(false) @map("forced_checkout")
+
+  lockerAssignments LockerAssignment[]
+
+  // [INVARIANT] partial unique: (member_id) WHERE checked_out_at IS NULL —
+  // one open visit per member, enforced by the database.
+  @@index([checkedInAt(sort: Desc), id(sort: Desc)])
+  @@index([memberId, checkedInAt(sort: Desc)])
+  @@index([classSessionId])
+  @@map("attendance")
+}
+
+/// A physical key. Holds only its own state; whether it is out with a member is
+/// derived from an open assignment, so availability cannot drift.
+model LockerKey {
+  id    String      @id @default(uuid(7)) @db.Uuid
+  label String      @unique @db.VarChar(32)
+  state LockerState @default(AVAILABLE)
+  note  String?     @db.VarChar(255)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  assignments LockerAssignment[]
+
+  @@index([state])
+  @@map("locker_keys")
+}
+
+/// Append-only. A release sets releasedAt; the row is never deleted or
+/// overwritten, so the key's history survives — which the frontend's model
+/// destroyed by nulling the assignment fields.
+///
+/// The partial unique index on (locker_key_id) WHERE released_at IS NULL is the
+/// single most important constraint in the schema: it makes it impossible for
+/// two receptionists to hand out the same key.
+model LockerAssignment {
+  id          String    @id @default(uuid(7)) @db.Uuid
+  lockerKeyId String    @map("locker_key_id") @db.Uuid
+  lockerKey   LockerKey @relation(fields: [lockerKeyId], references: [id], onDelete: Restrict)
+
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
+
+  attendanceId String     @map("attendance_id") @db.Uuid
+  attendance   Attendance @relation(fields: [attendanceId], references: [id], onDelete: Restrict)
+
+  assignedAt   DateTime @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  assignedById String?  @map("assigned_by_id") @db.Uuid
+  assignedBy   User?    @relation("AssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  releasedAt   DateTime? @map("released_at") @db.Timestamptz(6)
+  releasedById String?   @map("released_by_id") @db.Uuid
+  releasedBy   User?     @relation("ReleasedBy", fields: [releasedById], references: [id], onDelete: SetNull)
+
+  // [INVARIANT] partial unique: (locker_key_id) WHERE released_at IS NULL
+  @@index([memberId, assignedAt(sort: Desc)])
+  @@index([attendanceId])
+  @@index([releasedAt])
+  @@map("locker_assignments")
+}
+
+// =============================================================================
+// PROGRAMME & PROGRESS
+// =============================================================================
+
+/// One plan per member; creating one replaces the previous.
+model WorkoutPlan {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @unique @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  name      String   @db.VarChar(120)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  days WorkoutDay[]
+
+  @@map("workout_plans")
+}
+
+model WorkoutDay {
+  id     String      @id @default(uuid(7)) @db.Uuid
+  planId String      @map("plan_id") @db.Uuid
+  plan   WorkoutPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  weekday Weekday
+  /// What the member calls it: "Lower body", "Push".
+  title    String @db.VarChar(120)
+  position Int    @default(0)
+
+  exercises Exercise[]
+
+  /// Two days may share a weekday, matching current UI behaviour. If the gym
+  /// later wants one day per weekday, this is the index to tighten.
+  @@index([planId, position])
+  @@map("workout_days")
+}
+
+model Exercise {
+  id    String     @id @default(uuid(7)) @db.Uuid
+  dayId String     @map("day_id") @db.Uuid
+  day   WorkoutDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+
+  name     String   @db.VarChar(160)
+  sets     Int
+  reps     Int
+  weightKg Decimal? @map("weight_kg") @db.Decimal(6, 2)
+  notes    String?  @db.Text
+  position Int      @default(0)
+
+  // [INVARIANT] CHECK: sets > 0, reps > 0, weight_kg IS NULL OR weight_kg >= 0
+  @@index([dayId, position])
+  @@map("exercises")
+}
+
+/// One reading per member per day. The unique constraint replaces the
+/// frontend's read-then-replace, and makes the upsert atomic.
+model WeightEntry {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  date     DateTime @db.Date
+  weightKg Decimal  @map("weight_kg") @db.Decimal(5, 2)
+  note     String?  @db.VarChar(500)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([memberId, date])
+  @@index([memberId, date(sort: Desc)])
+  @@map("weight_entries")
+}
+
+// =============================================================================
+// NOTIFICATIONS
+// =============================================================================
+
+/// Structured data only — the wording lives in the frontend's copy dictionary
+/// and is resolved at render time, so both languages stay in sync and the
+/// backend never ships UI strings.
+///
+/// UNIQUE(memberId, type, dedupeKey) replaces the frontend's read-then-write
+/// duplicate check and makes the reminder jobs safely re-runnable.
+model Notification {
+  id       String @id @default(uuid(7)) @db.Uuid
+  memberId String @map("member_id") @db.Uuid
+  member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+
+  type NotificationType
+  data Json
+  /// What makes this notification unique for its type — a subscription id, a
+  /// session id, or a date bucket.
+  dedupeKey String @map("dedupe_key") @db.VarChar(128)
+
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  readAt    DateTime? @map("read_at") @db.Timestamptz(6)
+
+  @@unique([memberId, type, dedupeKey])
+  @@index([memberId, createdAt(sort: Desc)])
+  @@index([memberId, readAt])
+  @@map("notifications")
+}
+
+// =============================================================================
+// WEBSITE CMS
+// =============================================================================
+
+/// Singleton sections. The draft/published pair is preserved exactly as the
+/// frontend designed it: "Save draft" writes `draft`, "Publish" copies it into
+/// `published`, "Unpublish" flips status to HIDDEN without discarding either.
+/// The public site only ever reads `published`.
+model ContentSection {
+  key       ContentSectionKey @id
+  draft     Json
+  published Json?
+  status    SectionStatus     @default(DRAFT)
+
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
+
+  updatedById String? @map("updated_by_id") @db.Uuid
+  updatedBy   User?   @relation("ContentUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  // [INVARIANT] CHECK: status = PUBLISHED implies published IS NOT NULL
+  @@index([status])
+  @@map("content_sections")
+}
+
+model Service {
+  id          String      @id @default(uuid(7)) @db.Uuid
+  title       Json
+  description Json
+  icon        ServiceIcon
+  image       Json?
+
+  status   ContentStatus @default(DRAFT)
+  position Int           @default(0)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, position])
+  @@map("services")
+}
+
+model Faq {
+  id       String @id @default(uuid(7)) @db.Uuid
+  question Json
+  answer   Json
+
+  status   ContentStatus @default(DRAFT)
+  position Int           @default(0)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, position])
+  @@map("faqs")
+}
+
+/// A review. Public submissions enter as PENDING and can never auto-publish.
+/// `reviewerPhone` is private moderation information and is never part of a
+/// public DTO.
+model Testimonial {
+  id     String @id @default(uuid(7)) @db.Uuid
+  name   Json
+  quote  Json
+  role   Json?
+  rating Int?
+
+  status TestimonialStatus @default(PENDING)
+  source TestimonialSource
+
+  reviewerPhone String? @map("reviewer_phone") @db.VarChar(32)
+  /// The name the reviewer typed, kept separately from the published display
+  /// name so moderation can shorten or correct it without losing the original.
+  reviewerName  String? @map("reviewer_name") @db.VarChar(120)
+
+  submittedAt DateTime  @default(now()) @map("submitted_at") @db.Timestamptz(6)
+  reviewedAt  DateTime? @map("reviewed_at") @db.Timestamptz(6)
+  position    Int       @default(0)
+
+  // [INVARIANT] CHECK: rating IS NULL OR rating BETWEEN 1 AND 5
+  @@index([status, position])
+  @@index([status, submittedAt(sort: Desc)])
+  @@map("testimonials")
+}
+
+/// A named set of opening hours. Exactly one may be active — a partial unique
+/// index on a constant expression enforces it, so a second active row is
+/// impossible rather than merely discouraged.
+model OpeningSchedule {
+  id       String        @id @default(uuid(7)) @db.Uuid
+  name     Json
+  isActive Boolean       @default(false) @map("is_active")
+  status   ContentStatus @default(DRAFT)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  days OpeningDay[]
+
+  // [INVARIANT] partial unique: ((true)) WHERE is_active
+  @@index([isActive])
+  @@map("opening_schedules")
+}
+
+model OpeningDay {
+  id         String          @id @default(uuid(7)) @db.Uuid
+  scheduleId String          @map("schedule_id") @db.Uuid
+  schedule   OpeningSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+
+  weekday Weekday
+  closed  Boolean @default(false)
+
+  periods OpeningPeriod[]
+
+  @@unique([scheduleId, weekday])
+  @@map("opening_days")
+}
+
+model OpeningPeriod {
+  id    String     @id @default(uuid(7)) @db.Uuid
+  dayId String     @map("day_id") @db.Uuid
+  day   OpeningDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+
+  opensAt  DateTime @map("opens_at") @db.Time(0)
+  closesAt DateTime @map("closes_at") @db.Time(0)
+  position Int      @default(0)
+
+  // [INVARIANT] CHECK: opens_at < closes_at
+  @@index([dayId, position])
+  @@map("opening_periods")
+}
+
+// =============================================================================
+// AUDIT
+// =============================================================================
+
+/// Append-only. UPDATE and DELETE are rejected by a trigger in the invariants
+/// migration — a log the application can rewrite is not evidence.
+///
+/// NOTE ON ACCOUNTABILITY: the approved decision is a single shared admin
+/// account, so `actorId` is the same value for every administrative action and
+/// this table cannot distinguish which staff member did what. Do not mistake
+/// the presence of an actor field for accountability. Per-person ADMIN accounts
+/// (identical permissions, no role matrix) would restore it.
+///
+/// `subject` is a denormalized human label captured at the time of the action,
+/// so the log still reads correctly after a rename or an archive.
+model AuditLog {
+  id String @id @default(uuid(7)) @db.Uuid
+
+  actorId    String?   @map("actor_id") @db.Uuid
+  actor      User?     @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  actorRole  UserRole? @map("actor_role")
+  /// Set when there is no actor — a failed sign-in records the attempted
+  /// identifier here instead.
+  actorLabel String?   @map("actor_label") @db.VarChar(254)
+
+  action   AuditAction
+  entity   AuditEntity
+  entityId String?     @map("entity_id") @db.Uuid
+  subject  String?     @db.VarChar(255)
+
+  at DateTime @default(now()) @db.Timestamptz(6)
+
+  ip        String? @db.VarChar(45)
+  userAgent String? @map("user_agent") @db.VarChar(512)
+  /// Before/after values for sensitive changes. Never a password, token or
+  /// provider secret.
+  metadata  Json?
+
+  @@index([at(sort: Desc), id(sort: Desc)])
+  @@index([entity, entityId, at(sort: Desc)])
+  @@index([actorId, at(sort: Desc)])
+  @@index([action, at(sort: Desc)])
+  @@map("audit_log")
+}

@@ -1,0 +1,117 @@
+import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import cookieParser from 'cookie-parser';
+import helmet from 'helmet';
+import { AppModule } from './app.module';
+import { APP_CONFIG, redacted, type AppConfig } from './core/config/app-config';
+import { AllExceptionsFilter } from './core/errors/all-exceptions.filter';
+import { requestIdMiddleware } from './core/http/request-id.middleware';
+import { validationExceptionFactory } from './core/http/validation.factory';
+
+/** Requests larger than this are refused before they reach a handler. */
+const BODY_LIMIT = '512kb';
+
+/**
+ * Applies every cross-cutting concern to an application instance.
+ *
+ * Exported so the integration tests exercise the SAME pipeline as production:
+ * request ids, helmet, CORS, the global prefix, the validation pipe and the
+ * exception filter. A test that assembled its own pipeline would pass while
+ * production rejected the same request.
+ */
+export function configureApp(app: NestExpressApplication, config: AppConfig): void {
+  app.use(requestIdMiddleware);
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'none'"],
+        },
+      },
+      crossOriginResourcePolicy: { policy: 'same-site' },
+      referrerPolicy: { policy: 'no-referrer' },
+      hsts: config.isProduction ? { maxAge: 31_536_000, includeSubDomains: true } : false,
+    }),
+  );
+
+  app.use(cookieParser());
+  app.useBodyParser('json', { limit: BODY_LIMIT });
+  app.useBodyParser('urlencoded', { limit: BODY_LIMIT, extended: true });
+
+  app.enableCors({
+    origin: config.cors.allowedOrigins,
+    credentials: true,
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Idempotency-Key',
+      config.csrf.headerName,
+      'x-request-id',
+    ],
+    exposedHeaders: ['x-request-id'],
+    maxAge: 600,
+  });
+
+  app.setGlobalPrefix('api/v1', {
+    exclude: [
+      { path: 'health', method: RequestMethod.GET },
+      { path: 'ready', method: RequestMethod.GET },
+    ],
+  });
+
+  /**
+   * `whitelist` + `forbidNonWhitelisted` is the mass-assignment defence: a body
+   * carrying an undeclared field is rejected outright rather than ignored.
+   */
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+      transformOptions: { enableImplicitConversion: false },
+      stopAtFirstError: false,
+      exceptionFactory: validationExceptionFactory,
+      validationError: { target: false, value: false },
+    }),
+  );
+
+  app.useGlobalFilters(new AllExceptionsFilter());
+
+  app.enableShutdownHooks();
+
+  if (config.isProduction) {
+    app.getHttpAdapter().getInstance().set('trust proxy', 1);
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  const logger = new Logger('Bootstrap');
+
+  // `rawBody` is required to verify the payment provider's webhook signature:
+  // a signature is computed over the exact bytes received, so the parsed object
+  // cannot be used to check it.
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    rawBody: true,
+    bufferLogs: false,
+  });
+
+  const config = app.get<AppConfig>(APP_CONFIG);
+  configureApp(app, config);
+
+  logger.log(`Environment: ${config.env}  topology: ${config.topology}`);
+  logger.log(`Config: ${JSON.stringify(redacted(config))}`);
+
+  await app.listen(config.port, '0.0.0.0');
+  logger.log(`Listening on ${config.apiUrl} (port ${config.port})`);
+}
+
+// Only run when executed directly, so importing this file from a test does not
+// start a server.
+if (require.main === module) {
+  void bootstrap();
+}

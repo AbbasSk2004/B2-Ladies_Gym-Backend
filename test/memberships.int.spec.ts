@@ -1,0 +1,553 @@
+import request from 'supertest';
+import { randomUUID } from 'node:crypto';
+import { hashPassword } from '../src/core/auth/password';
+import { MembershipsService } from '../src/domain/memberships/memberships.service';
+import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
+
+const API = '/api/v1';
+
+describe('memberships (integration)', () => {
+  let ctx: TestContext;
+  let memberships: MembershipsService;
+  let planId: string;
+  let adminCookies: string[];
+
+  const PLAN_PRICE_USD = 5500n; // $55.00
+  const PLAN_DAYS = 30;
+
+  beforeAll(async () => {
+    ctx = await createTestApp();
+    memberships = ctx.app.get(MembershipsService);
+  });
+
+  afterAll(async () => {
+    await ctx.close();
+  });
+
+  beforeEach(async () => {
+    await resetDatabase(ctx.prisma);
+
+    const plan = await ctx.prisma.membershipPlan.create({
+      data: {
+        name: { en: 'Special Offer', ar: 'عرض خاص' },
+        description: { en: 'Everything', ar: 'كل شيء' },
+        period: 'MONTHLY',
+        durationDays: PLAN_DAYS,
+        priceMinor: PLAN_PRICE_USD,
+        currencyCode: 'USD',
+        entitlementMode: 'INCLUDED',
+        includedPerCycle: null,
+        benefits: [],
+        limitations: [],
+        featured: true,
+        status: 'PUBLISHED',
+      },
+    });
+    planId = plan.id;
+
+    // The admin account has no signup endpoint; it is created directly, as the
+    // seed does.
+    const { hash, params } = await hashPassword('AdminPass!2345678');
+    const admin = await ctx.prisma.user.create({
+      data: {
+        role: 'ADMIN',
+        firstName: 'Studio',
+        fatherName: '',
+        familyName: 'Owner',
+        email: 'admin@test.example',
+        emailNormalized: 'admin@test.example',
+        phone: '+96170000000',
+        phoneNormalized: '+96170000000',
+        credential: {
+          create: {
+            passwordHash: hash,
+            params: params as unknown as object,
+          },
+        },
+      },
+    });
+    expect(admin.role).toBe('ADMIN');
+
+    const login = await request(ctx.app.getHttpServer())
+      .post(`${API}/admin/auth/login`)
+      .set(CSRF_HEADERS)
+      .send({ email: 'admin@test.example', password: 'AdminPass!2345678' });
+    expect(login.status).toBe(200);
+    adminCookies = login.headers['set-cookie'] as unknown as string[];
+  });
+
+  /** Registers a member through the real signup path and returns her session. */
+  async function signUpMember(phone: string) {
+    const response = await request(ctx.app.getHttpServer())
+      .post(`${API}/auth/signup`)
+      .set(CSRF_HEADERS)
+      .send({
+        firstName: 'Rita',
+        fatherName: 'Elias',
+        familyName: 'Khoury',
+        phone,
+        password: 'Str0ngPass!23',
+        confirmPassword: 'Str0ngPass!23',
+      });
+    expect(response.status).toBe(201);
+
+    const user = await ctx.prisma.user.findUniqueOrThrow({
+      where: { phoneNormalized: phone },
+      include: { member: true },
+    });
+
+    return {
+      memberId: user.member!.id,
+      cookies: response.headers['set-cookie'] as unknown as string[],
+    };
+  }
+
+  function requestMembership(cookies: string[], method: 'CASH' | 'WHISH' = 'CASH') {
+    return request(ctx.app.getHttpServer())
+      .post(`${API}/me/subscriptions`)
+      .set(CSRF_HEADERS)
+      .set('Cookie', cookies)
+      .send({ planId, method });
+  }
+
+  /* ================================================================== */
+  /* Historical snapshots                                                */
+  /* ================================================================== */
+
+  describe('historical snapshots', () => {
+    it('records what was bought, at the price it was bought for', async () => {
+      const member = await signUpMember('+96171111111');
+
+      const response = await requestMembership(member.cookies);
+      expect(response.status).toBe(201);
+
+      expect(response.body.priceAtPurchaseMinor).toBe(PLAN_PRICE_USD.toString());
+      expect(response.body.currencyAtPurchase).toBe('USD');
+      expect(response.body.durationDaysAtPurchase).toBe(PLAN_DAYS);
+      expect(response.body.planNameSnapshot).toEqual({ en: 'Special Offer', ar: 'عرض خاص' });
+      expect(response.body.entitlementSnapshot).toMatchObject({ mode: 'INCLUDED' });
+    });
+
+    it('does NOT let a later plan edit rewrite what a member already bought', async () => {
+      const member = await signUpMember('+96171111112');
+      const created = await requestMembership(member.cookies);
+      const subscriptionId = created.body.id as string;
+
+      // The gym reissues the catalogue: 45 days for $99.
+      await ctx.prisma.membershipPlan.update({
+        where: { id: planId },
+        data: { durationDays: 45, priceMinor: 9900n, name: { en: 'Renamed', ar: 'مُعاد' } },
+      });
+
+      const stored = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: subscriptionId },
+      });
+
+      expect(stored.durationDaysAtPurchase).toBe(PLAN_DAYS);
+      expect(stored.priceAtPurchaseMinor).toBe(PLAN_PRICE_USD);
+      expect(stored.planNameSnapshot).toEqual({ en: 'Special Offer', ar: 'عرض خاص' });
+    });
+
+    it('activates with the SNAPSHOT duration, not the live plan duration', async () => {
+      const member = await signUpMember('+96171111113');
+      const created = await requestMembership(member.cookies);
+      const subscriptionId = created.body.id as string;
+
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId },
+      });
+
+      // The plan changes to 45 days BEFORE the cash is confirmed.
+      await ctx.prisma.membershipPlan.update({
+        where: { id: planId },
+        data: { durationDays: 45 },
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: subscriptionId },
+      });
+
+      expect(activated.status).toBe('ACTIVE');
+      const days =
+        (activated.endsAt!.getTime() - activated.startsAt!.getTime()) / 86_400_000;
+      // 30 from the snapshot — not 45 from the edited plan.
+      expect(days).toBe(PLAN_DAYS);
+    });
+
+    it('keeps the entitlement snapshot even after the plan entitlement changes', async () => {
+      const member = await signUpMember('+96171111114');
+      const created = await requestMembership(member.cookies);
+
+      await ctx.prisma.membershipPlan.update({
+        where: { id: planId },
+        data: { entitlementMode: 'NONE', includedPerCycle: 3 },
+      });
+
+      const stored = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: created.body.id },
+      });
+      expect(stored.entitlementSnapshot).toMatchObject({
+        mode: 'INCLUDED',
+        includedPerCycle: null,
+      });
+    });
+  });
+
+  /* ================================================================== */
+  /* Renewal                                                             */
+  /* ================================================================== */
+
+  describe('renewal', () => {
+    it('chains a renewal from the end of the current period, and supersedes it', async () => {
+      const member = await signUpMember('+96171111121');
+
+      // First membership, paid at the desk.
+      const first = await requestMembership(member.cookies);
+      const firstPayment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: first.body.id },
+      });
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${firstPayment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const firstActive = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: first.body.id },
+      });
+      expect(firstActive.status).toBe('ACTIVE');
+
+      // Renew while the first is still running.
+      const renewal = await requestMembership(member.cookies);
+      expect(renewal.status).toBe(201);
+      expect(renewal.body.isRenewal).toBe(true);
+
+      const renewalPayment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: renewal.body.id },
+      });
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${renewalPayment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const renewalActive = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: renewal.body.id },
+      });
+      const firstAfter = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: first.body.id },
+      });
+
+      // The renewal starts exactly where the previous period ended...
+      expect(renewalActive.startsAt!.getTime()).toBe(firstActive.endsAt!.getTime());
+      // ...and the previous one is no longer ACTIVE, so the partial unique
+      // index holds and the member never has two live memberships.
+      expect(firstAfter.status).toBe('EXPIRED');
+
+      const activeCount = await ctx.prisma.subscription.count({
+        where: { memberId: member.memberId, status: 'ACTIVE' },
+      });
+      expect(activeCount).toBe(1);
+    });
+
+    it('allows one ACTIVE membership plus one pending request', async () => {
+      const member = await signUpMember('+96171111122');
+      const first = await requestMembership(member.cookies);
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: first.body.id },
+      });
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      await requestMembership(member.cookies).expect(201);
+    });
+
+    it('refuses a second pending request while one is in flight', async () => {
+      const member = await signUpMember('+96171111123');
+      await requestMembership(member.cookies).expect(201);
+
+      const second = await requestMembership(member.cookies);
+      expect(second.status).toBe(409);
+      expect(second.body.error.code).toBe('CONFLICT');
+    });
+
+    it('is idempotent: activating an already-active membership changes nothing', async () => {
+      const member = await signUpMember('+96171111124');
+      const created = await requestMembership(member.cookies);
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: created.body.id },
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const before = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: created.body.id },
+      });
+      // A duplicate settlement callback must not extend the period again.
+      const applied = await ctx.prisma.runInTransaction((tx) =>
+        memberships.activate(tx, created.body.id as string, null),
+      );
+      expect(applied).toBe(false);
+
+      const after = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: created.body.id },
+      });
+      expect(after.endsAt!.getTime()).toBe(before.endsAt!.getTime());
+    });
+  });
+
+  /* ================================================================== */
+  /* Expiry                                                              */
+  /* ================================================================== */
+
+  describe('expiry job', () => {
+    async function makeActiveMembership(phone: string, endsAt: Date) {
+      const member = await signUpMember(phone);
+      const created = await requestMembership(member.cookies);
+      const subscriptionId = created.body.id as string;
+
+      await ctx.prisma.subscription.update({
+        where: { id: subscriptionId },
+        data: { status: 'ACTIVE', startsAt: new Date(endsAt.getTime() - 30 * 86_400_000), endsAt },
+      });
+      return { ...member, subscriptionId };
+    }
+
+    it('lapses a membership whose period has ended', async () => {
+      const { subscriptionId } = await makeActiveMembership(
+        '+96171111131',
+        new Date(Date.now() - 60_000),
+      );
+
+      const affected = await memberships.expireDue();
+      expect(affected).toBe(1);
+
+      const after = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: subscriptionId },
+      });
+      expect(after.status).toBe('EXPIRED');
+    });
+
+    it('leaves a membership that has not ended alone', async () => {
+      await makeActiveMembership('+96171111132', new Date(Date.now() + 86_400_000));
+
+      expect(await memberships.expireDue()).toBe(0);
+    });
+
+    it('is idempotent — a second run changes nothing', async () => {
+      await makeActiveMembership('+96171111133', new Date(Date.now() - 60_000));
+
+      expect(await memberships.expireDue()).toBe(1);
+      expect(await memberships.expireDue()).toBe(0);
+    });
+
+    it('emits exactly one expiry notification however many times it runs', async () => {
+      const { memberId } = await makeActiveMembership(
+        '+96171111134',
+        new Date(Date.now() - 60_000),
+      );
+
+      await memberships.expireDue();
+      await memberships.expireDue();
+      await memberships.expireDue();
+
+      const notifications = await ctx.prisma.notification.count({
+        where: { memberId, type: 'MEMBERSHIP_EXPIRED' },
+      });
+      expect(notifications).toBe(1);
+    });
+
+    it('reports a lapsed membership as lapsed even before the job runs', async () => {
+      const { cookies } = await makeActiveMembership(
+        '+96171111135',
+        new Date(Date.now() - 60_000),
+      );
+
+      // The job has NOT run. The stored status still says ACTIVE.
+      const response = await request(ctx.app.getHttpServer())
+        .get(`${API}/me/subscriptions/current`)
+        .set('Cookie', cookies);
+
+      expect(response.status).toBe(200);
+      expect(response.body.status).toBe('ACTIVE');
+      // ...but the derived flag tells the truth, so the UI cannot mislead.
+      expect(response.body.isLapsed).toBe(true);
+      expect(response.body.daysRemaining).toBeLessThanOrEqual(0);
+    });
+
+    it('warns a member whose membership is about to end', async () => {
+      const { memberId } = await makeActiveMembership(
+        '+96171111136',
+        new Date(Date.now() + 2 * 86_400_000),
+      );
+
+      expect(await memberships.remindExpiring()).toBe(1);
+
+      const notifications = await ctx.prisma.notification.count({
+        where: { memberId, type: 'MEMBERSHIP_EXPIRING' },
+      });
+      expect(notifications).toBe(1);
+
+      // Re-running does not duplicate it.
+      await memberships.remindExpiring();
+      expect(
+        await ctx.prisma.notification.count({
+          where: { memberId, type: 'MEMBERSHIP_EXPIRING' },
+        }),
+      ).toBe(1);
+    });
+  });
+
+  /* ================================================================== */
+  /* Cash settlement                                                     */
+  /* ================================================================== */
+
+  describe('cash settlement', () => {
+    it('settles and activates in one step', async () => {
+      const member = await signUpMember('+96171111141');
+      const created = await requestMembership(member.cookies);
+
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: created.body.id },
+      });
+      expect(payment.status).toBe('PENDING_CASH');
+
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const settled = await ctx.prisma.payment.findUniqueOrThrow({ where: { id: payment.id } });
+      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
+        where: { id: created.body.id },
+      });
+
+      expect(settled.status).toBe('PAID');
+      expect(settled.paidAt).not.toBeNull();
+      expect(activated.status).toBe('ACTIVE');
+    });
+
+    it('refuses a second cash confirmation with 409', async () => {
+      const member = await signUpMember('+96171111142');
+      const created = await requestMembership(member.cookies);
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: created.body.id },
+      });
+
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies)
+        .expect(204);
+
+      const second = await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', adminCookies);
+
+      expect(second.status).toBe(409);
+      expect(second.body.error.code).toBe('PAYMENT_ALREADY_SETTLED');
+    });
+  });
+
+  /* ================================================================== */
+  /* Authorization                                                       */
+  /* ================================================================== */
+
+  describe('authorization', () => {
+    it('refuses an anonymous caller', async () => {
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS)
+        .send({ planId, method: 'CASH' });
+      expect(response.status).toBe(401);
+    });
+
+    it('refuses a member calling an admin endpoint', async () => {
+      const member = await signUpMember('+96171111151');
+      const created = await requestMembership(member.cookies);
+      const payment = await ctx.prisma.payment.findFirstOrThrow({
+        where: { subscriptionId: created.body.id },
+      });
+
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${payment.id}/cash-confirm`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', member.cookies);
+
+      expect(response.status).toBe(401);
+
+      // And nothing changed.
+      const still = await ctx.prisma.payment.findUniqueOrThrow({ where: { id: payment.id } });
+      expect(still.status).toBe('PENDING_CASH');
+    });
+
+    it('never reads a member id from the request body', async () => {
+      const attacker = await signUpMember('+96171111152');
+      const victim = await signUpMember('+96171111153');
+
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', attacker.cookies)
+        .send({ planId, method: 'CASH', memberId: victim.memberId });
+
+      // The extra field is rejected outright rather than silently ignored.
+      expect(response.status).toBe(422);
+      expect(
+        await ctx.prisma.subscription.count({ where: { memberId: victim.memberId } }),
+      ).toBe(0);
+    });
+
+    it('refuses an unknown plan', async () => {
+      const member = await signUpMember('+96171111154');
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', member.cookies)
+        .send({ planId: randomUUID(), method: 'CASH' });
+
+      expect(response.status).toBe(404);
+    });
+
+    it('refuses a draft plan that is not for sale', async () => {
+      const draft = await ctx.prisma.membershipPlan.create({
+        data: {
+          name: { en: 'Draft', ar: 'مسودة' },
+          description: { en: 'x', ar: 'س' },
+          period: 'MONTHLY',
+          durationDays: 30,
+          priceMinor: 100n,
+          currencyCode: 'USD',
+          entitlementMode: 'NONE',
+          benefits: [],
+          limitations: [],
+          status: 'DRAFT',
+        },
+      });
+
+      const member = await signUpMember('+96171111155');
+      const response = await request(ctx.app.getHttpServer())
+        .post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS)
+        .set('Cookie', member.cookies)
+        .send({ planId: draft.id, method: 'CASH' });
+
+      expect(response.status).toBe(404);
+    });
+  });
+});

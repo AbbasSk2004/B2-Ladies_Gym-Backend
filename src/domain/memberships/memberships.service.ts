@@ -1,0 +1,670 @@
+import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import type { MembershipStatus, PaymentMethod } from '@prisma/client';
+import { AuditService } from '../../core/audit/audit.service';
+import { AppError, errors } from '../../core/errors/app-error';
+import { ErrorCode } from '../../core/errors/error-codes';
+import { PrismaService } from '../../core/prisma/prisma.service';
+import { CatalogService } from '../catalog/catalog.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
+import { PaymentsService } from '../payments/payments.service';
+
+const EXPIRY_WARNING_DAYS = 5;
+const MS_PER_DAY = 86_400_000;
+
+/**
+ * Which subscription the UI should talk about when a member has several.
+ *
+ * Declared once, outside the service, because both the single and batched
+ * lookups below select by it and the two answers must not disagree.
+ */
+const CURRENT_PRIORITY: MembershipStatus[] = [
+  'ACTIVE',
+  'PENDING_APPROVAL',
+  'PENDING_PAYMENT',
+  'EXPIRED',
+  'CANCELLED',
+];
+
+export interface SubscriptionView {
+  id: string;
+  planId: string;
+  planNameSnapshot: unknown;
+  status: MembershipStatus;
+  priceAtPurchaseMinor: string;
+  currencyAtPurchase: string;
+  durationDaysAtPurchase: number;
+  entitlementSnapshot: unknown;
+  requestedAt: string;
+  startsAt: string | null;
+  endsAt: string | null;
+  approvedAt: string | null;
+  approvedBy: string | null;
+  isRenewal: boolean;
+  paymentId: string | null;
+
+  /**
+   * Derived at read time, NOT stored.
+   *
+   * The expiry job runs every ten minutes, so between two runs a row can still
+   * say ACTIVE after its period has ended. Reporting the stored status alone
+   * would let the UI show an active membership to someone whose access has
+   * already lapsed. The predicate is computed on every read so a late — or
+   * entirely missed — job can never mislead a member or the desk.
+   */
+  isLapsed: boolean;
+  isExpiringSoon: boolean;
+  daysRemaining: number | null;
+}
+
+export interface Actor {
+  userId: string;
+  role: 'ADMIN' | 'MEMBER';
+  ip?: string;
+  userAgent?: string;
+}
+
+@Injectable()
+export class MembershipsService implements OnModuleInit {
+  private readonly logger = new Logger(MembershipsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly catalog: CatalogService,
+    private readonly payments: PaymentsService,
+    private readonly notifications: NotificationsService,
+    private readonly audit: AuditService,
+    private readonly paymentEvents: PaymentEvents,
+  ) {}
+
+  /* ------------------------------------------------------------------ */
+  /* Reacting to settled payments                                        */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Activates a membership once its payment settles.
+   *
+   * This is the other half of the seam described in `payment-events.ts`:
+   * `payments` announces, this module listens, and neither imports the other.
+   *
+   * The handler is deliberately thin. All the rules — the one-ACTIVE-per-member
+   * index, the snapshotted duration, expiring the previous period first — already
+   * live in `activate`, and it is idempotent, so a replayed or duplicate
+   * announcement is a no-op rather than a second period.
+   *
+   * If this throws, `PaymentEvents` logs it and reconciliation re-announces the
+   * settlement on its next run. A membership that was paid for must not be able
+   * to stay inactive because one listener failed once.
+   */
+  onModuleInit(): void {
+    this.paymentEvents.onSettled((event) => this.onPaymentSettled(event));
+  }
+
+  private async onPaymentSettled(event: PaymentSettledEvent): Promise<void> {
+    if (event.purpose !== 'MEMBERSHIP' || !event.subscriptionId) return;
+
+    await this.prisma.runInTransaction(async (tx) => {
+      await this.activate(tx, event.subscriptionId as string, null);
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Requesting                                                          */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Opens a membership request.
+   *
+   * The plan is snapshotted NOW. Editing the catalogue later cannot change what
+   * this member bought — which is the audit's central finding about the
+   * frontend re-reading the live plan's duration at activation.
+   *
+   * Cash waits for the desk; an online payment waits for verification. The
+   * subscription status mirrors that, and is never derived from payment state
+   * at read time.
+   */
+  async request(
+    memberId: string,
+    planId: string,
+    method: PaymentMethod,
+    actor: Actor,
+    idempotencyKey?: string | null,
+  ): Promise<SubscriptionView> {
+    try {
+      return await this.createRequest(memberId, planId, method, actor, idempotencyKey ?? null);
+    } catch (error) {
+      /**
+       * A repeated `Idempotency-Key` returns the ORIGINAL result.
+       *
+       * The database decides this, not a read-then-write check — two concurrent
+       * retries would both pass a check and both create an obligation. The
+       * losing transaction is rolled back by a unique index, and the key is then
+       * resolved to whatever the winner created.
+       *
+       * Which index fires depends on how far the loser got: the payment key's
+       * own index, or the one-live-pending-subscription index it hits first. It
+       * does not matter — the lookup below asks the question that does: did this
+       * key already produce a payment? If it did, this is a replay. If it did
+       * not, the error was a genuine conflict and is rethrown untouched.
+       */
+      if (idempotencyKey) {
+        const replay = await this.replayIdempotentRequest(error, idempotencyKey);
+        if (replay) return replay;
+      }
+      throw error;
+    }
+  }
+
+  private async createRequest(
+    memberId: string,
+    planId: string,
+    method: PaymentMethod,
+    actor: Actor,
+    idempotencyKey: string | null,
+  ): Promise<SubscriptionView> {
+    const plan = await this.catalog.requireSellable(planId);
+
+    return this.prisma.runInTransaction(async (tx) => {
+      const currentActive = await tx.subscription.findFirst({
+        where: { memberId, status: 'ACTIVE' },
+        select: { id: true },
+      });
+
+      const now = new Date();
+      const subscription = await tx.subscription.create({
+        data: {
+          memberId,
+          planId: plan.id,
+          // ---- the snapshot ----
+          planNameSnapshot: plan.name as Prisma.InputJsonValue,
+          priceAtPurchaseMinor: plan.priceMinor,
+          currencyAtPurchaseCode: plan.currencyCode,
+          durationDaysAtPurchase: plan.durationDays,
+          entitlementSnapshot: {
+            mode: plan.entitlementMode,
+            includedPerCycle: plan.includedPerCycle,
+            perClassPriceMinor: plan.perClassPriceMinor?.toString() ?? null,
+          } as Prisma.InputJsonValue,
+          // ---- state ----
+          status: method === 'CASH' ? 'PENDING_APPROVAL' : 'PENDING_PAYMENT',
+          requestedAt: now,
+          isRenewal: currentActive !== null,
+        },
+        select: { id: true },
+      });
+
+      const payment = await this.payments.createObligation(tx, {
+        memberId,
+        purpose: 'MEMBERSHIP',
+        amountMinor: plan.priceMinor,
+        currencyCode: plan.currencyCode,
+        method,
+        subscriptionId: subscription.id,
+        idempotencyKey,
+      });
+
+      await this.audit.record(
+        {
+          action: 'MEMBERSHIP_CREATED',
+          entity: 'MEMBERSHIP',
+          entityId: subscription.id,
+          subject: typeof plan.name === 'object' && plan.name !== null
+            ? String((plan.name as Record<string, string>)['en'] ?? '')
+            : null,
+          actorId: actor.userId,
+          actorRole: actor.role,
+          ip: actor.ip ?? null,
+          userAgent: actor.userAgent ?? null,
+          metadata: {
+            planId: plan.id,
+            method,
+            amountMinor: plan.priceMinor.toString(),
+            currency: plan.currencyCode,
+          },
+        },
+        tx,
+      );
+
+      const created = await tx.subscription.findUniqueOrThrow({
+        where: { id: subscription.id },
+        include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+      });
+
+      return this.toView(created, created.payments[0]?.id ?? payment.id);
+    });
+  }
+
+  /**
+   * Resolves a repeated Idempotency-Key to the result it already produced.
+   *
+   * Returns null when the failure was something other than the key's unique
+   * index, so the caller rethrows the original error rather than masking a real
+   * conflict as a successful replay.
+   */
+  private async replayIdempotentRequest(
+    error: unknown,
+    idempotencyKey: string,
+  ): Promise<SubscriptionView | null> {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+      return null;
+    }
+
+    const existing = await this.payments.findByIdempotencyKey(idempotencyKey);
+    if (!existing?.subscriptionId) return null;
+
+    const subscription = await this.prisma.subscription.findUnique({
+      where: { id: existing.subscriptionId },
+    });
+    if (!subscription) return null;
+
+    this.logger.debug(`Idempotent replay of a membership request`);
+    return this.toView(subscription, existing.id);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Reading                                                             */
+  /* ------------------------------------------------------------------ */
+
+  async listForMember(memberId: string): Promise<SubscriptionView[]> {
+    const subscriptions = await this.prisma.subscription.findMany({
+      where: { memberId },
+      orderBy: { requestedAt: 'desc' },
+      include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+    });
+    return subscriptions.map((s) => this.toView(s, s.payments[0]?.id ?? null));
+  }
+
+  /**
+   * The subscription the UI should talk about: priority first, newest within
+   * each status. Mirrors the frontend's `selectCurrentSubscription`.
+   */
+  async currentForMember(memberId: string): Promise<SubscriptionView | null> {
+    const current = await this.currentForMembers([memberId]);
+    return current.get(memberId) ?? null;
+  }
+
+  /**
+   * The same answer for many members, in one query.
+   *
+   * The floor needs this: a page of visits each wants to say whether the member's
+   * membership is running, and asking one member at a time would be a query per
+   * row for a badge that is a courtesy. `currentForMember` delegates here so the
+   * priority rule below exists once and the single and batched answers cannot
+   * drift apart.
+   */
+  async currentForMembers(memberIds: string[]): Promise<Map<string, SubscriptionView>> {
+    const unique = [...new Set(memberIds)];
+    if (unique.length === 0) return new Map();
+
+    const subscriptions = await this.prisma.subscription.findMany({
+      where: { memberId: { in: unique } },
+      // Newest first, so the first row seen for a (member, status) pair is the
+      // one to keep.
+      orderBy: { requestedAt: 'desc' },
+      include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+    });
+
+    const current = new Map<string, SubscriptionView>();
+    for (const status of CURRENT_PRIORITY) {
+      for (const subscription of subscriptions) {
+        if (subscription.status !== status) continue;
+        if (current.has(subscription.memberId)) continue;
+        current.set(
+          subscription.memberId,
+          this.toView(subscription, subscription.payments[0]?.id ?? null),
+        );
+      }
+    }
+
+    return current;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Activation                                                          */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Moves a subscription to ACTIVE.
+   *
+   * Two properties this must hold, both enforced by the database rather than by
+   * care:
+   *
+   *  1. At most one ACTIVE subscription per member. The current one is expired
+   *     BEFORE the new one is activated — the reverse order violates the partial
+   *     unique index. That failure is a feature: it catches an activation that
+   *     would otherwise leave a member with two live memberships.
+   *
+   *  2. The period is computed from `durationDaysAtPurchase`, never from the
+   *     live plan. A catalogue edit cannot retroactively change the length of a
+   *     membership someone already paid for.
+   *
+   * Idempotent: activating an already-ACTIVE subscription is a no-op, so a
+   * duplicate settlement callback cannot apply the period twice.
+   */
+  async activate(
+    tx: Prisma.TransactionClient,
+    subscriptionId: string,
+    actorId: string | null,
+  ): Promise<boolean> {
+    const subscription = await tx.subscription.findUnique({
+      where: { id: subscriptionId },
+    });
+    if (!subscription) throw errors.notFound('subscription');
+    if (subscription.status === 'ACTIVE') return false;
+    if (subscription.status === 'CANCELLED') {
+      throw new AppError(ErrorCode.INVALID_STATE, { context: { status: 'CANCELLED' } });
+    }
+
+    // Serialise concurrent activations for this member. Without this, two
+    // simultaneous settlements both read the same old end date and produce
+    // overlapping periods.
+    await tx.$queryRaw`
+      SELECT id FROM subscriptions
+      WHERE member_id = CAST(${subscription.memberId} AS uuid)
+      FOR UPDATE
+    `;
+
+    const now = new Date();
+    const current = await tx.subscription.findFirst({
+      where: { memberId: subscription.memberId, status: 'ACTIVE', id: { not: subscriptionId } },
+      orderBy: { endsAt: 'desc' },
+    });
+
+    if (current) {
+      await tx.subscription.update({
+        where: { id: current.id },
+        data: { status: 'EXPIRED' },
+      });
+    }
+
+    const chainedEnd = current?.endsAt ?? null;
+    const start = chainedEnd && chainedEnd.getTime() > now.getTime() ? chainedEnd : now;
+    const endsAt = new Date(start.getTime() + subscription.durationDaysAtPurchase * MS_PER_DAY);
+
+    await tx.subscription.update({
+      where: { id: subscriptionId },
+      data: {
+        status: 'ACTIVE',
+        startsAt: start,
+        endsAt,
+        approvedAt: now,
+        approvedById: actorId,
+      },
+    });
+
+    await this.audit.record(
+      {
+        action: 'MEMBERSHIP_APPROVED',
+        entity: 'MEMBERSHIP',
+        entityId: subscriptionId,
+        actorId,
+        actorRole: actorId ? 'ADMIN' : null,
+        metadata: {
+          startsAt: start.toISOString(),
+          endsAt: endsAt.toISOString(),
+          durationDays: subscription.durationDaysAtPurchase,
+          chainedFrom: current?.id ?? null,
+        },
+      },
+      tx,
+    );
+
+    await this.notifications.push(tx, {
+      memberId: subscription.memberId,
+      type: 'MEMBERSHIP_APPROVED',
+      dedupeKey: subscriptionId,
+      data: { subscriptionId, subject: subscription.planNameSnapshot as Prisma.InputJsonValue },
+    });
+
+    return true;
+  }
+
+  /** Activates a subscription whose payment has already settled. */
+  async approve(subscriptionId: string, actor: Actor): Promise<void> {
+    const subscription = await this.prisma.subscription.findUnique({
+      where: { id: subscriptionId },
+      include: { payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
+    });
+    if (!subscription) throw errors.notFound('subscription');
+    if (subscription.status !== 'PENDING_APPROVAL') {
+      throw new AppError(ErrorCode.INVALID_STATE, { context: { status: subscription.status } });
+    }
+
+    const payment = subscription.payments[0];
+    if (!payment || payment.status !== 'PAID') {
+      throw new AppError(ErrorCode.INVALID_STATE, {
+        message: 'Membership cannot be approved before its payment is settled',
+        context: { paymentStatus: payment?.status ?? null },
+      });
+    }
+
+    await this.prisma.runInTransaction(async (tx) => {
+      await this.activate(tx, subscriptionId, actor.userId);
+    });
+  }
+
+  /**
+   * Cash handed over at the desk: settle the payment and activate, atomically.
+   *
+   * Both halves must commit together. A payment recorded as PAID whose
+   * membership never activated is the worst state in this system — the money is
+   * on the books and the member is locked out.
+   */
+  async confirmCash(paymentId: string, actor: Actor): Promise<{ subscriptionId: string } | null> {
+    const settled = await this.prisma.runInTransaction(async (tx) => {
+      const result = await this.payments.settleCash(tx, paymentId, actor.userId);
+
+      if (result.subscriptionId) {
+        await this.activate(tx, result.subscriptionId, actor.userId);
+      }
+
+      await this.audit.record(
+        {
+          action: 'PAYMENT_CASH_MARKED_PAID',
+          entity: 'PAYMENT',
+          entityId: paymentId,
+          actorId: actor.userId,
+          actorRole: actor.role,
+          ip: actor.ip ?? null,
+          userAgent: actor.userAgent ?? null,
+        },
+        tx,
+      );
+
+      return result;
+    });
+
+    /**
+     * A class place is confirmed through the same announcement the online path
+     * uses, so both ways of paying for a class converge on one piece of logic.
+     *
+     * Without this, cash taken at the desk would mark the payment PAID and leave
+     * the place `APPROVED` — the member would have paid and still not be booked.
+     * Emitted after the commit, like every other settlement.
+     *
+     * A membership is deliberately NOT announced here: its activation already
+     * happened inside the transaction above, where it belongs.
+     */
+    if (settled.enrollmentId) {
+      await this.paymentEvents.emitSettled({
+        paymentId: settled.id,
+        purpose: settled.purpose,
+        memberId: settled.memberId,
+        subscriptionId: settled.subscriptionId,
+        enrollmentId: settled.enrollmentId,
+        provider: settled.provider,
+        amountMinor: settled.amountMinor,
+        currencyCode: settled.currencyCode,
+        settledAt: new Date(),
+      });
+    }
+
+    return settled.subscriptionId ? { subscriptionId: settled.subscriptionId } : null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Cancelling                                                          */
+  /* ------------------------------------------------------------------ */
+
+  async cancel(subscriptionId: string, actor: Actor): Promise<void> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const subscription = await tx.subscription.findUnique({
+        where: { id: subscriptionId },
+        include: { payments: true },
+      });
+      if (!subscription) throw errors.notFound('subscription');
+      if (subscription.status === 'CANCELLED') return;
+
+      await tx.subscription.update({
+        where: { id: subscriptionId },
+        data: { status: 'CANCELLED' },
+      });
+
+      // An unpaid obligation dies with the membership; a settled one is left
+      // alone so the money stays on the books until a refund is recorded.
+      await tx.payment.updateMany({
+        where: {
+          subscriptionId,
+          status: { in: ['REQUIRED', 'PENDING', 'PENDING_CASH'] },
+        },
+        data: { status: 'CANCELLED' },
+      });
+
+      await this.audit.record(
+        {
+          action: 'MEMBERSHIP_CANCELLED',
+          entity: 'MEMBERSHIP',
+          entityId: subscriptionId,
+          actorId: actor.userId,
+          actorRole: actor.role,
+          ip: actor.ip ?? null,
+          userAgent: actor.userAgent ?? null,
+        },
+        tx,
+      );
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Expiry — a scheduled job, never a side effect of a read             */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * Expires lapsed memberships.
+   *
+   * Idempotent: it is a single conditional UPDATE, so running it twice changes
+   * nothing, and a missed run is harmless because the next one catches up. The
+   * advisory lock lives in the job wrapper.
+   */
+  async expireDue(now: Date = new Date()): Promise<number> {
+    const due = await this.prisma.subscription.findMany({
+      where: { status: 'ACTIVE', endsAt: { lte: now } },
+      select: { id: true, memberId: true, planNameSnapshot: true },
+    });
+    if (due.length === 0) return 0;
+
+    await this.prisma.runInTransaction(async (tx) => {
+      await tx.subscription.updateMany({
+        where: { id: { in: due.map((d) => d.id) } },
+        data: { status: 'EXPIRED' },
+      });
+
+      for (const subscription of due) {
+        await this.notifications.push(tx, {
+          memberId: subscription.memberId,
+          type: 'MEMBERSHIP_EXPIRED',
+          dedupeKey: subscription.id,
+          data: {
+            subscriptionId: subscription.id,
+            subject: subscription.planNameSnapshot as Prisma.InputJsonValue,
+          },
+        });
+      }
+    });
+
+    this.logger.log(`Expired ${due.length} membership(s)`);
+    return due.length;
+  }
+
+  /** Warns members whose membership ends within the warning window. */
+  async remindExpiring(now: Date = new Date()): Promise<number> {
+    const horizon = new Date(now.getTime() + EXPIRY_WARNING_DAYS * MS_PER_DAY);
+
+    const expiring = await this.prisma.subscription.findMany({
+      where: { status: 'ACTIVE', endsAt: { gt: now, lte: horizon } },
+      select: { id: true, memberId: true, planNameSnapshot: true, endsAt: true },
+    });
+    if (expiring.length === 0) return 0;
+
+    await this.prisma.runInTransaction(async (tx) => {
+      for (const subscription of expiring) {
+        await this.notifications.push(tx, {
+          memberId: subscription.memberId,
+          type: 'MEMBERSHIP_EXPIRING',
+          dedupeKey: subscription.id,
+          data: {
+            subscriptionId: subscription.id,
+            subject: subscription.planNameSnapshot as Prisma.InputJsonValue,
+          },
+        });
+      }
+    });
+
+    return expiring.length;
+  }
+
+  /* ------------------------------------------------------------------ */
+
+  private toView(
+    subscription: {
+      id: string;
+      planId: string;
+      planNameSnapshot: unknown;
+      status: MembershipStatus;
+      priceAtPurchaseMinor: bigint;
+      currencyAtPurchaseCode: string;
+      durationDaysAtPurchase: number;
+      entitlementSnapshot: unknown;
+      requestedAt: Date;
+      startsAt: Date | null;
+      endsAt: Date | null;
+      approvedAt: Date | null;
+      approvedById: string | null;
+      isRenewal: boolean;
+    },
+    paymentId: string | null,
+  ): SubscriptionView {
+    const now = Date.now();
+    const endsAt = subscription.endsAt;
+    const isActive = subscription.status === 'ACTIVE';
+
+    const daysRemaining =
+      endsAt === null ? null : Math.ceil((endsAt.getTime() - now) / MS_PER_DAY);
+
+    return {
+      id: subscription.id,
+      planId: subscription.planId,
+      planNameSnapshot: subscription.planNameSnapshot,
+      status: subscription.status,
+      priceAtPurchaseMinor: subscription.priceAtPurchaseMinor.toString(),
+      currencyAtPurchase: subscription.currencyAtPurchaseCode,
+      durationDaysAtPurchase: subscription.durationDaysAtPurchase,
+      entitlementSnapshot: subscription.entitlementSnapshot,
+      requestedAt: subscription.requestedAt.toISOString(),
+      startsAt: subscription.startsAt?.toISOString() ?? null,
+      endsAt: endsAt?.toISOString() ?? null,
+      approvedAt: subscription.approvedAt?.toISOString() ?? null,
+      approvedBy: subscription.approvedById,
+      isRenewal: subscription.isRenewal,
+      paymentId,
+      isLapsed: isActive && endsAt !== null && endsAt.getTime() <= now,
+      isExpiringSoon:
+        isActive &&
+        daysRemaining !== null &&
+        daysRemaining >= 0 &&
+        daysRemaining <= EXPIRY_WARNING_DAYS,
+      daysRemaining,
+    };
+  }
+}

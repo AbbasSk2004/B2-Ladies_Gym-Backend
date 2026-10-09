@@ -1,0 +1,105 @@
+import { ErrorCode } from './error-codes';
+
+/**
+ * PostgreSQL constraint and index names the application reacts to.
+ *
+ * A database constraint is only useful if the application can tell the user
+ * something sensible when it fires. The names are declared here — and used
+ * verbatim in the invariants migration — so the two cannot drift. There is an
+ * integration test that asserts every name below still exists in the database.
+ *
+ * Most of these are PARTIAL unique indexes, which is why they cannot be
+ * expressed in schema.prisma and live in hand-written SQL.
+ */
+export const DbConstraint = {
+  /* ---- users ---- */
+  USERS_PHONE_NORMALIZED_KEY: 'users_phone_normalized_key',
+  USERS_EMAIL_NORMALIZED_KEY: 'users_email_normalized_key',
+
+  /* ---- lockers ---- */
+  /** [INVARIANT] (locker_key_id) WHERE released_at IS NULL */
+  LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY: 'locker_assignments_one_open_per_key',
+  LOCKERS_LABEL_KEY: 'locker_keys_label_key',
+
+  /* ---- attendance ---- */
+  /** [INVARIANT] (member_id) WHERE checked_out_at IS NULL */
+  ATTENDANCE_ONE_OPEN_PER_MEMBER: 'attendance_one_open_per_member',
+
+  /* ---- classes ---- */
+  /** [INVARIANT] (session_id, member_id) WHERE status <> 'CANCELLED' */
+  ENROLLMENTS_ONE_LIVE_PER_MEMBER_SESSION: 'enrollments_one_live_per_member_session',
+
+  /* ---- payments ---- */
+  PAYMENTS_IDEMPOTENCY_KEY: 'payments_idempotency_key_key',
+  PAYMENTS_PROVIDER_REFERENCE_KEY: 'payments_provider_reference_key',
+  PAYMENT_EVENTS_PROVIDER_EVENT_KEY: 'payment_events_provider_provider_event_id_key',
+  PAYMENT_ATTEMPTS_PROVIDER_REFERENCE_KEY: 'payment_attempts_provider_provider_reference_key',
+  /** [INVARIANT] (enrollment_id) WHERE enrollment_id IS NOT NULL */
+  PAYMENTS_ONE_PER_ENROLLMENT: 'payments_one_obligation_per_enrollment',
+
+  /* ---- subscriptions ---- */
+  /** [INVARIANT] (member_id) WHERE status = 'ACTIVE' */
+  SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER: 'subscriptions_one_active_per_member',
+  /** [INVARIANT] (member_id) WHERE status IN ('PENDING_PAYMENT','PENDING_APPROVAL') */
+  SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER: 'subscriptions_one_pending_per_member',
+
+  /* ---- progress ---- */
+  WEIGHT_ENTRIES_MEMBER_DATE_KEY: 'weight_entries_member_id_date_key',
+
+  /* ---- notifications ---- */
+  NOTIFICATIONS_DEDUPE_KEY: 'notifications_member_id_type_dedupe_key_key',
+
+  /* ---- CMS ---- */
+  /** [INVARIANT] ((true)) WHERE is_active */
+  OPENING_SCHEDULES_SINGLE_ACTIVE: 'opening_schedules_single_active',
+  OPENING_DAYS_SCHEDULE_WEEKDAY_KEY: 'opening_days_schedule_id_weekday_key',
+} as const;
+
+export type DbConstraint = (typeof DbConstraint)[keyof typeof DbConstraint];
+
+/**
+ * A unique-violation constraint name and the error the caller should receive.
+ * Anything not listed maps to a generic CONFLICT rather than leaking the
+ * constraint name, which would disclose schema internals.
+ */
+export const CONSTRAINT_TO_ERROR: Record<string, ErrorCode> = {
+  [DbConstraint.USERS_PHONE_NORMALIZED_KEY]: ErrorCode.PHONE_ALREADY_USED,
+  [DbConstraint.USERS_EMAIL_NORMALIZED_KEY]: ErrorCode.EMAIL_ALREADY_USED,
+  [DbConstraint.LOCKERS_LABEL_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY]: ErrorCode.LOCKER_NOT_AVAILABLE,
+  [DbConstraint.ATTENDANCE_ONE_OPEN_PER_MEMBER]: ErrorCode.CONFLICT,
+  [DbConstraint.ENROLLMENTS_ONE_LIVE_PER_MEMBER_SESSION]: ErrorCode.ALREADY_ENROLLED,
+  [DbConstraint.PAYMENTS_IDEMPOTENCY_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.PAYMENTS_PROVIDER_REFERENCE_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.PAYMENT_EVENTS_PROVIDER_EVENT_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.PAYMENT_ATTEMPTS_PROVIDER_REFERENCE_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.PAYMENTS_ONE_PER_ENROLLMENT]: ErrorCode.CONFLICT,
+  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER]: ErrorCode.CONFLICT,
+  [DbConstraint.SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER]: ErrorCode.CONFLICT,
+  [DbConstraint.WEIGHT_ENTRIES_MEMBER_DATE_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.NOTIFICATIONS_DEDUPE_KEY]: ErrorCode.CONFLICT,
+  [DbConstraint.OPENING_SCHEDULES_SINGLE_ACTIVE]: ErrorCode.CONFLICT,
+  [DbConstraint.OPENING_DAYS_SCHEDULE_WEEKDAY_KEY]: ErrorCode.CONFLICT,
+};
+
+/**
+ * Human-safe messages for constraint violations. These are still never shown to
+ * a member — the frontend renders its own copy from the code — but they make a
+ * log line readable.
+ */
+export const CONSTRAINT_MESSAGE: Partial<Record<DbConstraint, string>> = {
+  [DbConstraint.USERS_PHONE_NORMALIZED_KEY]: 'That phone number is already registered',
+  [DbConstraint.USERS_EMAIL_NORMALIZED_KEY]: 'That email address is already registered',
+  [DbConstraint.LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY]: 'That locker key is already with a member',
+  [DbConstraint.ATTENDANCE_ONE_OPEN_PER_MEMBER]: 'That member is already checked in',
+  [DbConstraint.ENROLLMENTS_ONE_LIVE_PER_MEMBER_SESSION]:
+    'That member already has a place in this class',
+  [DbConstraint.PAYMENTS_ONE_PER_ENROLLMENT]:
+    'That place already has a payment obligation',
+  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER]:
+    'That member already has an active membership',
+  [DbConstraint.SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER]:
+    'That member already has a membership request in progress',
+  [DbConstraint.OPENING_SCHEDULES_SINGLE_ACTIVE]:
+    'Another opening schedule is already active',
+};
