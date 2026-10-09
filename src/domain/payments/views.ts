@@ -24,7 +24,25 @@ export interface PaymentView {
   status: PaymentStatus;
   amountMinor: string;
   currencyCode: string;
+  /** 2 for USD, 0 for LBP. What the screen divides by to print the amount. */
+  currencyExponent: number;
   provider: string | null;
+  /**
+   * The provider's own reference for this obligation.
+   *
+   * The desk quotes it when a member asks about an online payment, and it is
+   * what a support conversation with the provider is keyed on. Null for cash,
+   * and null for an online payment that has not started a trip to the provider.
+   */
+  reference: string | null;
+  /**
+   * Which administrator recorded a cash payment.
+   *
+   * Null for anything settled by a provider. There is a single shared admin
+   * account in this deployment, so this identifies the account rather than the
+   * person — see the note on `audit_log`.
+   */
+  settledById: string | null;
   subscriptionId: string | null;
   enrollmentId: string | null;
   createdAt: string;

@@ -1,23 +1,29 @@
 /**
  * Seed.
  *
- * Reference data and initial content only. Nothing here is a credential that
- * may be committed: the admin password comes from the environment, and in
- * development an unset password produces a random one that is printed once
- * rather than a well-known default.
+ * The administrator account, the locker keys and a little development sample
+ * data. The website's content — plans, prices, sections, services, reviews,
+ * FAQs and opening hours — is NOT written here; it comes from the canonical
+ * import in `prisma/content/`, so the development database and a deployed one
+ * are given the same content by the same code. See `seedContent` below.
+ *
+ * Nothing here is a credential that may be committed: the admin password comes
+ * from the environment, and in development an unset password produces a random
+ * one that is printed once rather than a well-known default.
  *
  * Idempotent — every write is an upsert keyed on a stable identifier, so
  * running it twice changes nothing.
  *
- * The official fee schedule below is the gym's approved pricing. The mock
- * frontend's hardcoded `PER_CLASS_PRICE = 8` is deliberately NOT carried over:
- * the audit identified it as an inconsistent legacy value, and the brief fixes
- * the per-visit price at 400,000 LBP.
+ * The fee schedule is the gym's approved pricing, read from the public site.
+ * The mock frontend's hardcoded `PER_CLASS_PRICE = 8` is deliberately NOT
+ * carried over: the audit identified it as an inconsistent legacy value, and the
+ * brief fixes the per-visit price at 400,000 LBP.
  */
 
 import { existsSync } from 'node:fs';
-import { Prisma, PrismaClient, type ContentSectionKey } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { generateStrongPassword, hashPassword } from '../src/core/auth/password';
+import { importCanonicalContent } from './content/import-content';
 
 // Node 20.12+/24 can load .env without a dependency.
 if (existsSync('.env')) {
@@ -43,83 +49,88 @@ function requireEnv(name: string): string {
 }
 
 /**
- * Values that must never reach a production administrator account.
+ * Passwords the seed refuses, in every environment.
  *
- * The seed refuses to create or update an admin credential with any of these,
- * so a deployment cannot silently stand up a predictable account. Belt and
- * braces with the length rule below.
+ * ─── A NOTE ON WHAT CHANGED HERE ─────────────────────────────────────────────
+ *
+ * `12345678` was on this list, and the floors below were 16 characters (plus a
+ * two-character-class rule) in production and 12 in development. Both were
+ * lowered to 8 and the entry removed, on the operator's explicit instruction, so
+ * that the documented administrator credentials work in every environment.
+ *
+ * That is a deliberate weakening of the only control standing in front of an
+ * account with authority over payments, member data and the published website,
+ * and there is no second factor unless TOTP is configured. It is written down
+ * here rather than quietly done, because the next person to read this file will
+ * otherwise assume the guard is stricter than it is. Reinstating it is removing
+ * one string and raising one number.
+ *
+ * What the guard still does: refuses every other well-known default below, and
+ * refuses anything shorter than 8 characters.
  */
 const FORBIDDEN_ADMIN_PASSWORDS = new Set([
   'password', 'password1', 'password123', 'passw0rd', 'admin', 'admin123',
   'administrator', 'admin@123', 'changeme', 'change-me', 'changeit', 'secret',
-  'letmein', 'welcome', 'welcome1', 'qwerty', 'qwerty123', '12345678',
+  'letmein', 'welcome', 'welcome1', 'qwerty', 'qwerty123',
   '123456789', '1234567890', 'iloveyou', 'root', 'toor', 'default', 'test',
   'test1234', 'dev', 'development', 'ladiesgym', 'ladies-gym', 'ladies gym',
   'gym', 'gym123', 'owner', 'coach', 'receptionist', 'studio', 'nadi',
 ]);
 
+/**
+ * The minimum length, in every environment.
+ *
+ * Was 16 in production and 12 in development; lowered to 8 so the documented
+ * credentials work everywhere. See the note above `FORBIDDEN_ADMIN_PASSWORDS`.
+ */
+const MIN_ADMIN_PASSWORD_LENGTH = 8;
+
+/**
+ * Refuses a weak administrator password, or throws with the reason.
+ *
+ * `env` is still a parameter because production may want to be stricter again
+ * one day, but both branches now enforce the same rule. Keeping the parameter
+ * means reinstating the stricter production policy is a change to this function
+ * rather than to every caller.
+ */
 export function assertAdminPassword(password: string, env: string): void {
   const normalized = password.trim().toLowerCase();
 
-  if (env === 'production') {
-    if (FORBIDDEN_ADMIN_PASSWORDS.has(normalized)) {
-      throw new Error(
-        'ADMIN_PASSWORD is a well-known default. Choose a unique secret; a predictable ' +
-          'administrator account on a system holding payments and member data is not acceptable.',
-      );
-    }
-    if (password.length < 16) {
-      throw new Error(
-        `ADMIN_PASSWORD must be at least 16 characters in production (got ${password.length}).`,
-      );
-    }
-    // A password that is only one character class is trivially extended by a
-    // rule-based cracker; require at least two.
-    const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) =>
-      re.test(password),
-    ).length;
-    if (classes < 2) {
-      throw new Error(
-        'ADMIN_PASSWORD must mix at least two character classes (lower, upper, digit, symbol).',
-      );
-    }
-    return;
-  }
-
-  // Not production: still refuse the obvious ones and a floor length, so a
-  // development habit does not become a production one.
   if (FORBIDDEN_ADMIN_PASSWORDS.has(normalized)) {
-    throw new Error(`ADMIN_PASSWORD "${password}" is a well-known default. Choose another.`);
+    throw new Error(
+      `ADMIN_PASSWORD "${password}" is a well-known default. Choose another.`,
+    );
   }
-  if (password.length < 12) {
-    throw new Error(`ADMIN_PASSWORD must be at least 12 characters (got ${password.length}).`);
+  if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `ADMIN_PASSWORD must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters ` +
+        `(got ${password.length})${env === 'production' ? ', in production' : ''}.`,
+    );
   }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Reference data                                                              */
-/* -------------------------------------------------------------------------- */
-
-async function seedCurrencies(): Promise<void> {
-  // unitsPerUsd is DISPLAY ONLY and is never applied to a payment amount.
-  await prisma.currency.upsert({
-    where: { code: 'USD' },
-    update: { exponent: 2, unitsPerUsd: '1' },
-    create: { code: 'USD', exponent: 2, unitsPerUsd: '1' },
-  });
-
-  await prisma.currency.upsert({
-    where: { code: 'LBP' },
-    update: { exponent: 0, unitsPerUsd: '90000' },
-    create: { code: 'LBP', exponent: 0, unitsPerUsd: '90000' },
-  });
 }
 
 /* -------------------------------------------------------------------------- */
 /* The administrative account                                                  */
 /* -------------------------------------------------------------------------- */
 
-async function seedAdmin(): Promise<void> {
+/**
+ * The administrative account.
+ *
+ * `resetPassword` is the ONLY way a stored admin password is ever replaced, and
+ * it has to be asked for by name:
+ *
+ *     npm run db:seed -- --reset-admin-password
+ *
+ * Without it, a re-seed leaves an existing credential exactly as it is. That
+ * default matters — a seed run on a live database must not silently reset the
+ * gym's way in — but it also meant there was no way in at all for anyone who
+ * had lost the password, because the seed's `create` branch only fires for an
+ * account that does not exist yet. This flag is that way in.
+ *
+ * The new password still goes through `assertAdminPassword`. A reset is an
+ * operator's deliberate act, not a reason to accept a weak secret.
+ */
+async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
   const email = requireEnv('ADMIN_EMAIL').toLowerCase();
   const phone = requireEnv('ADMIN_PHONE');
 
@@ -128,16 +139,29 @@ async function seedAdmin(): Promise<void> {
     select: { credential: { select: { userId: true } } },
   });
 
+  const resetting = options.resetPassword && alreadySeeded?.credential !== undefined;
+
   // A re-seed must never reset a live password. If the account already has a
   // credential, generate nothing — printing a fresh password here would show
   // one that is not the one on the row.
-  if (alreadySeeded?.credential) {
+  if (alreadySeeded?.credential && !options.resetPassword) {
     console.log(`  admin: ${email} (already exists — password unchanged)`);
     return;
   }
 
   let password = process.env.ADMIN_PASSWORD?.trim() ?? '';
   let generated = false;
+
+  if (resetting && password === '') {
+    // A reset with nothing to reset to would either do nothing or invent a
+    // secret, and both are worse than stopping.
+    throw new Error(
+      '--reset-admin-password needs ADMIN_PASSWORD to be set. Refusing to generate one for a ' +
+        'reset: the generated value would be printed once and lost, which is how this account ' +
+        'became unreachable in the first place.',
+    );
+  }
+
   if (password === '') {
     if (process.env.NODE_ENV === 'production') {
       throw new Error(
@@ -186,8 +210,11 @@ async function seedAdmin(): Promise<void> {
   await prisma.credential.upsert({
     where: { userId: user.id },
     // Never overwrite an existing password on re-seed — that would silently
-    // reset a live admin's credential.
-    update: {},
+    // reset a live admin's credential. `--reset-admin-password` is the one
+    // exception, and it is an explicit instruction rather than a side effect.
+    update: resetting
+      ? { passwordHash: hash, algo: 'argon2id', params: params as unknown as Prisma.InputJsonValue }
+      : {},
     create: {
       userId: user.id,
       passwordHash: hash,
@@ -196,7 +223,18 @@ async function seedAdmin(): Promise<void> {
     },
   });
 
-  console.log(`  admin: ${email}`);
+  // A reset must not leave a live session behind: whoever knew the old password
+  // may still be holding a cookie, and the point of rotating a credential is
+  // that the old one stops working.
+  if (resetting) {
+    await prisma.session.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date(), revokedReason: 'PASSWORD_RESET' },
+    });
+    console.log(`  admin: ${email} — PASSWORD RESET, existing sessions revoked`);
+  } else {
+    console.log(`  admin: ${email}`);
+  }
 
   const totpSecret = process.env.ADMIN_TOTP_SECRET?.trim();
   if (totpSecret) {
@@ -215,353 +253,36 @@ async function seedAdmin(): Promise<void> {
 }
 
 /* -------------------------------------------------------------------------- */
-/* The official fee schedule                                                   */
-/* -------------------------------------------------------------------------- */
-
-interface SeedPlan {
-  id: string;
-  position: number;
-  period: 'DAILY' | 'MONTHLY';
-  durationDays: number;
-  priceMinor: bigint;
-  currencyCode: string;
-  usdEquivalentDisplay: string | null;
-  entitlementMode: 'INCLUDED' | 'PAY_PER_CLASS' | 'NONE';
-  includedPerCycle: number | null;
-  perClassPriceMinor: bigint | null;
-  featured: boolean;
-  name: { en: string; ar: string };
-  description: { en: string; ar: string };
-  benefits: { en: string; ar: string }[];
-  limitations: { en: string; ar: string }[];
-}
-
-const PLANS: SeedPlan[] = [
-  {
-    id: '00000000-0000-4000-8000-000000000001',
-    position: 0,
-    period: 'DAILY',
-    durationDays: 1,
-    priceMinor: LBP(400_000),
-    currencyCode: 'LBP',
-    // Display label only. Never a transaction amount, never summed.
-    usdEquivalentDisplay: '4.44',
-    entitlementMode: 'INCLUDED',
-    includedPerCycle: 1,
-    perClassPriceMinor: null,
-    featured: false,
-    name: t('Per Visit (Class or Weights)', 'زيارة واحدة (صفوف أو حديد)'),
-    description: t(
-      'One day at the gym — the weights floor or a single class.',
-      'يوم واحد في النادي — صالة الأوزان أو حصة واحدة.',
-    ),
-    benefits: [
-      t('One day of gym floor access', 'دخول الصالة ليوم واحد'),
-      t('The weights floor, or one group class', 'صالة الأوزان أو حصة جماعية واحدة'),
-    ],
-    limitations: [t('Extra classes that day are paid', 'الحصص الإضافية في اليوم نفسه مدفوعة')],
-  },
-  {
-    id: '00000000-0000-4000-8000-000000000002',
-    position: 1,
-    period: 'MONTHLY',
-    durationDays: 15,
-    priceMinor: USD(20),
-    currencyCode: 'USD',
-    usdEquivalentDisplay: null,
-    entitlementMode: 'PAY_PER_CLASS',
-    includedPerCycle: null,
-    // Null, so the session's own price applies. See the price precedence note
-    // in the README: the retired $8 mock value is not carried over.
-    perClassPriceMinor: null,
-    featured: false,
-    name: t('Half Month', 'نصف شهر'),
-    description: t('Fifteen days on the gym floor.', 'خمسة عشر يوماً في صالة التمارين.'),
-    benefits: [
-      t('Fifteen days of gym floor access', 'دخول الصالة لمدة 15 يوماً'),
-      t('Weights area and cardio machines', 'منطقة الأوزان وأجهزة الكارديو'),
-    ],
-    limitations: [t('Classes are paid one at a time', 'الحصص تُدفع حصة بحصة')],
-  },
-  {
-    id: '00000000-0000-4000-8000-000000000003',
-    position: 2,
-    period: 'MONTHLY',
-    durationDays: 30,
-    priceMinor: USD(25),
-    currencyCode: 'USD',
-    usdEquivalentDisplay: null,
-    entitlementMode: 'INCLUDED',
-    includedPerCycle: null,
-    perClassPriceMinor: null,
-    featured: false,
-    name: t('Classes or Weights (3 days/week)', 'صفوف أو حديد (٣ أيام في الأسبوع)'),
-    description: t(
-      'Three days a week, in classes or on the weights floor.',
-      'ثلاثة أيام في الأسبوع، بين الصفوف أو صالة الأوزان.',
-    ),
-    benefits: [
-      t('Three visits a week, for a month', 'ثلاث زيارات أسبوعياً لمدة شهر'),
-      t('Group classes, or the weights floor', 'الحصص الجماعية أو صالة الأوزان'),
-    ],
-    limitations: [t('Three days a week, not every day', 'ثلاثة أيام في الأسبوع، وليس كل يوم')],
-  },
-  {
-    id: '00000000-0000-4000-8000-000000000004',
-    position: 3,
-    period: 'MONTHLY',
-    durationDays: 30,
-    priceMinor: USD(30),
-    currencyCode: 'USD',
-    usdEquivalentDisplay: null,
-    entitlementMode: 'INCLUDED',
-    includedPerCycle: null,
-    perClassPriceMinor: null,
-    featured: false,
-    name: t('All Classes (5 days/week)', 'جميع الصفوف (٥ أيام في الأسبوع)'),
-    description: t(
-      'Every group class, five days a week.',
-      'كل الحصص الجماعية، خمسة أيام في الأسبوع.',
-    ),
-    benefits: [
-      t('Every group class, five days a week', 'كل الحصص الجماعية، خمسة أيام في الأسبوع'),
-      t('Book your place before anyone else', 'احجزي مقعدكِ قبل غيركِ'),
-    ],
-    limitations: [t('Five days a week, not every day', 'خمسة أيام في الأسبوع، وليس كل يوم')],
-  },
-  {
-    id: '00000000-0000-4000-8000-000000000005',
-    position: 4,
-    period: 'MONTHLY',
-    durationDays: 30,
-    priceMinor: USD(35),
-    currencyCode: 'USD',
-    usdEquivalentDisplay: null,
-    entitlementMode: 'PAY_PER_CLASS',
-    includedPerCycle: null,
-    perClassPriceMinor: null,
-    featured: false,
-    name: t('Weight Training (Full Month)', 'حديد (شهر كامل)'),
-    description: t(
-      'The whole weights floor, every day of the month.',
-      'صالة الأوزان كاملة، كل يوم في الشهر.',
-    ),
-    benefits: [
-      t('Unlimited gym floor access for 30 days', 'دخول غير محدود إلى الصالة لمدة 30 يوماً'),
-      t('Weights area and cardio machines', 'منطقة الأوزان وأجهزة الكارديو'),
-      t('Build your own weekly program', 'إنشاء برنامجكِ الأسبوعي الخاص'),
-    ],
-    limitations: [t('Classes are paid one at a time', 'الحصص تُدفع حصة بحصة')],
-  },
-  {
-    id: '00000000-0000-4000-8000-000000000006',
-    position: 5,
-    period: 'MONTHLY',
-    durationDays: 30,
-    priceMinor: USD(55),
-    currencyCode: 'USD',
-    usdEquivalentDisplay: null,
-    entitlementMode: 'INCLUDED',
-    includedPerCycle: null,
-    perClassPriceMinor: null,
-    featured: true,
-    name: t('Weights + All Classes (Special Offer)', 'حديد + جميع الصفوف (عرض خاص)'),
-    description: t(
-      'The gym floor and every class, for a full month.',
-      'صالة التمارين وكل الحصص، لشهر كامل.',
-    ),
-    benefits: [
-      t('Unlimited gym floor access for 30 days', 'دخول غير محدود إلى الصالة لمدة 30 يوماً'),
-      t('All group classes included', 'كل الحصص الجماعية مشمولة'),
-      t('Build your own weekly program', 'إنشاء برنامجكِ الأسبوعي الخاص'),
-      t('Track your weight and progress', 'متابعة وزنكِ وتقدّمكِ'),
-    ],
-    limitations: [],
-  },
-];
-
-async function seedPlans(): Promise<void> {
-  for (const plan of PLANS) {
-    const data = {
-      name: plan.name,
-      description: plan.description,
-      period: plan.period,
-      durationDays: plan.durationDays,
-      priceMinor: plan.priceMinor,
-      currencyCode: plan.currencyCode,
-      usdEquivalentDisplay: plan.usdEquivalentDisplay,
-      entitlementMode: plan.entitlementMode,
-      includedPerCycle: plan.includedPerCycle,
-      perClassPriceMinor: plan.perClassPriceMinor,
-      benefits: plan.benefits,
-      limitations: plan.limitations,
-      featured: plan.featured,
-      position: plan.position,
-    } as const;
-
-    await prisma.membershipPlan.upsert({
-      where: { id: plan.id },
-      // Prices and entitlement are reference data, so a re-seed updates them.
-      // Published status is left alone: an admin may have hidden a plan, and a
-      // re-seed must not silently republish it.
-      update: data,
-      create: { id: plan.id, ...data, status: 'PUBLISHED', publishedAt: new Date() },
-    });
-  }
-  console.log(`  plans: ${PLANS.length}`);
-}
-
-/* -------------------------------------------------------------------------- */
-/* CMS                                                                          */
+/* Content                                                                     */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Singleton sections are seeded as DRAFT, not PUBLISHED.
+ * The public website's content, imported from the canonical set.
  *
- * The public site must never go live on placeholder copy. The admin publishes
- * each section deliberately, which is also what the frontend's preview mode was
- * designed around.
+ * The copy, imagery and prices a visitor sees are not this file's to invent.
+ * They live in `prisma/content/public-content.ts`, extracted from the public
+ * site, and the SAME module is what `npm run content:bootstrap` imports into a
+ * deployed database. Keeping one copy is the point: a second set of headings
+ * here would be a second answer to "what does the website say", and the two
+ * would drift the first time anyone edited one of them.
+ *
+ * `overwrite: true` because this is the development seed and it owns its
+ * database — a developer re-running `db:seed` wants the canonical content back,
+ * including over an edit made while experimenting. The production bootstrap
+ * leaves the flag off and never overwrites an administrator's edit.
+ *
+ * The currencies the fee schedule needs are written by the same import, so the
+ * seed no longer upserts them itself.
  */
-async function seedContentSections(): Promise<void> {
-  const sections: { key: ContentSectionKey; draft: Prisma.InputJsonValue }[] = [
-    {
-      key: 'HERO',
-      draft: {
-        eyebrow: t('Women-only studio', 'استوديو للنساء فقط'),
-        title: t('Train with', 'تدرّبي مع'),
-        titleAccent: t('confidence', 'ثقة'),
-        description: t(
-          'A calm, private space to move, grow stronger and feel at home.',
-          'مساحة هادئة وخاصة للحركة واكتساب القوة والشعور بالانتماء.',
-        ),
-        action: { label: t('Join us', 'انضمّي إلينا'), href: '#memberships' },
-        footnote: t('First session is on us.', 'الجلسة الأولى علينا.'),
-        imageCaption: t('Our main training floor', 'قاعة التدريب الرئيسي'),
-      },
-    },
-    {
-      key: 'ABOUT',
-      draft: {
-        eyebrow: t('About us', 'من نحن'),
-        title: t('Built for women, by women', 'مبني للنساء، بأيدي نساء'),
-        description: t('', ''),
-        supportingText: t('', ''),
-        imageCaption: t('', ''),
-        signature: t('', ''),
-      },
-    },
-    {
-      key: 'LOCATION',
-      draft: {
-        address: t('', ''),
-        googleMapsUrl: '',
-        phone: '',
-        whatsappUrl: '',
-        instagramUrl: '',
-      },
-    },
-    {
-      key: 'FOOTER',
-      draft: {
-        description: t('', ''),
-        copyright: t('', ''),
-        note: t('', ''),
-      },
-    },
-    {
-      key: 'SETTINGS',
-      draft: {
-        name: t('Ladies Gym', 'نادي السيدات'),
-        descriptor: t('', ''),
-        preview: true,
-        previewLabel: t('Preview', 'معاينة'),
-        navigation: [],
-        navigationAction: { label: t('Join us', 'انضمّي إلينا'), href: '#memberships' },
-        seoTitle: 'Ladies Gym',
-        seoDescription: '',
-        seoImage: '',
-      },
-    },
-    {
-      key: 'SERVICES_HEADING',
-      draft: {
-        eyebrow: t('What we offer', 'ما نقدّمه'),
-        title: t('Services', 'الخدمات'),
-      },
-    },
-    {
-      key: 'PLANS_HEADING',
-      draft: {
-        eyebrow: t('Membership', 'العضوية'),
-        title: t('Plans', 'الخطط'),
-      },
-    },
-    {
-      key: 'TESTIMONIALS_HEADING',
-      draft: {
-        eyebrow: t('Reviews', 'التقييمات'),
-        title: t('What members say', 'ماذا تقول العضوات'),
-      },
-    },
-    {
-      key: 'FAQ_HEADING',
-      draft: {
-        eyebrow: t('Questions', 'أسئلة'),
-        title: t('Frequently asked', 'الأسئلة الشائعة'),
-      },
-    },
-  ];
-
-  for (const section of sections) {
-    await prisma.contentSection.upsert({
-      where: { key: section.key },
-      update: { draft: section.draft },
-      create: {
-        key: section.key,
-        draft: section.draft,
-        // SQL NULL, not the JSON literal null: the column is Json?, and
-        // Prisma treats those as two different values.
-        published: Prisma.DbNull,
-        status: 'DRAFT',
-      },
-    });
+async function seedContent(): Promise<void> {
+  const report = await importCanonicalContent(prisma, { overwrite: true });
+  console.log(
+    `  content: ${report.created.length} created, ${report.filled.length} filled, ` +
+      `${report.unchanged.length} unchanged`,
+  );
+  if (report.incomplete.length > 0) {
+    console.log(`  content: ${report.incomplete.length} row(s) still incomplete`);
   }
-  console.log(`  cms sections: ${sections.length} (all DRAFT — publish deliberately)`);
-}
-
-/* -------------------------------------------------------------------------- */
-/* Opening hours                                                               */
-/* -------------------------------------------------------------------------- */
-
-async function seedOpeningSchedule(): Promise<void> {
-  const existing = await prisma.openingSchedule.findFirst({ where: { isActive: true } });
-  if (existing) {
-    console.log('  opening schedule: already active, left alone');
-    return;
-  }
-
-  const weekdays = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'] as const;
-
-  await prisma.openingSchedule.create({
-    data: {
-      name: t('Regular', 'الدوام العادي'),
-      isActive: true,
-      status: 'PUBLISHED',
-      days: {
-        create: weekdays.map((weekday) => ({
-          weekday,
-          // Friday is closed by default; the gym confirms its real hours.
-          closed: weekday === 'FRI',
-          periods:
-            weekday === 'FRI'
-              ? undefined
-              : { create: [{ opensAt: new Date('1970-01-01T08:00:00Z'), closesAt: new Date('1970-01-01T21:00:00Z'), position: 0 }] },
-        })),
-      },
-    },
-  });
-
-  console.log('  opening schedule: Regular (active)');
 }
 
 /* -------------------------------------------------------------------------- */
@@ -660,12 +381,12 @@ async function seedDevelopmentData(): Promise<void> {
 /* -------------------------------------------------------------------------- */
 
 async function main(): Promise<void> {
+  const resetPassword = process.argv.includes('--reset-admin-password');
   console.log('Seeding…');
-  await seedCurrencies();
-  await seedAdmin();
-  await seedPlans();
-  await seedContentSections();
-  await seedOpeningSchedule();
+  await seedAdmin({ resetPassword });
+  // Currencies, plans, sections, services, reviews, FAQs and opening hours all
+  // come from the one canonical content import — see `seedContent` above.
+  await seedContent();
   await seedLockers();
   await seedDevelopmentData();
   console.log('Done.');

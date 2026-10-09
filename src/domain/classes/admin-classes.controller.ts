@@ -18,6 +18,7 @@ import { PaginationQuery, resolvePage, type Page } from '../../core/http/paginat
 import { ClassesService, type ClassActor } from './classes.service';
 import {
   AdminAddEnrollmentDto,
+  AdminEnrollmentQueryDto,
   CreateClassDto,
   SetClassStatusDto,
   UpdateClassDto,
@@ -122,6 +123,25 @@ export class AdminClassesController {
 @Controller('admin/enrollments')
 export class AdminEnrollmentsController {
   constructor(private readonly enrollments: EnrollmentsService) {}
+
+  /**
+   * Every place, newest first.
+   *
+   * The admin aggregate needs the whole set across classes — a member's detail
+   * screen counts her classes, and a payment links back to its place — so this
+   * exists alongside the per-class route rather than replacing it.
+   */
+  @Get()
+  async list(@Query() query: AdminEnrollmentQueryDto): Promise<Page<AdminEnrollmentView>> {
+    const { page, pageSize, skip } = resolvePage(query);
+    return this.enrollments.listAll({
+      page,
+      pageSize,
+      skip,
+      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+      ...(query.memberId ? { memberId: query.memberId } : {}),
+    });
+  }
 
   @Get(':id')
   async get(@Param('id', ParseUUIDPipe) id: string): Promise<AdminEnrollmentDetailView> {

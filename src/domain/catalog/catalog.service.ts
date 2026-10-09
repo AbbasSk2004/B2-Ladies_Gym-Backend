@@ -11,6 +11,14 @@ export interface PlanView {
   durationDays: number;
   priceMinor: string;
   currency: string;
+  /**
+   * 2 for USD, 0 for LBP. What the screen divides by to print the amount.
+   *
+   * Sent rather than looked up: a consumer that had to know the exponent itself
+   * would either hard-code a rate table — a second place the same fact lives,
+   * and a second place it can be wrong — or print 5500 cents as $5,500.
+   */
+  currencyExponent: number;
   usdEquivalentDisplay: string | null;
   entitlementMode: EntitlementMode;
   includedPerCycle: number | null;
@@ -35,12 +43,16 @@ export class CatalogService {
     const plans = await this.prisma.membershipPlan.findMany({
       where: { status },
       orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+      include: { currency: { select: { exponent: true } } },
     });
     return plans.map((plan) => this.toView(plan));
   }
 
   async getById(id: string): Promise<PlanView> {
-    const plan = await this.prisma.membershipPlan.findUnique({ where: { id } });
+    const plan = await this.prisma.membershipPlan.findUnique({
+      where: { id },
+      include: { currency: { select: { exponent: true } } },
+    });
     if (!plan) throw errors.notFound('plan');
     return this.toView(plan);
   }
@@ -62,6 +74,7 @@ export class CatalogService {
     durationDays: number;
     priceMinor: bigint;
     currencyCode: string;
+    currency: { exponent: number };
     usdEquivalentDisplay: unknown;
     entitlementMode: EntitlementMode;
     includedPerCycle: number | null;
@@ -79,6 +92,7 @@ export class CatalogService {
       durationDays: plan.durationDays,
       priceMinor: plan.priceMinor.toString(),
       currency: plan.currencyCode,
+      currencyExponent: plan.currency.exponent,
       usdEquivalentDisplay:
         plan.usdEquivalentDisplay === null || plan.usdEquivalentDisplay === undefined
           ? null

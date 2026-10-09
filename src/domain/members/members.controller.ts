@@ -5,7 +5,7 @@ import type { SessionUser } from '../../core/auth/session.service';
 import { resolvePage, type Page } from '../../core/http/pagination';
 import { PaginationQuery } from '../../core/http/pagination';
 import { MembersService, type MemberDetailView, type MemberView } from './members.service';
-import { CreateMemberDto, SetMemberStatusDto } from './dto/member.dto';
+import { CreateMemberDto, SetMemberStatusDto, UpdateMemberDto } from './dto/member.dto';
 
 function actorFrom(user: SessionUser, req: Request) {
   return {
@@ -41,6 +41,24 @@ export class MembersController {
     @Req() req: Request,
   ): Promise<MemberView> {
     return this.members.create(body, actorFrom(user, req));
+  }
+
+  /**
+   * A desk correction to a member's record.
+   *
+   * Status is deliberately not part of this route: suspending an account closes
+   * its sessions and is its own audited action (`PATCH :id/status`), so it
+   * cannot happen as a side effect of fixing a phone number.
+   */
+  @Patch(':id')
+  @HttpCode(HttpStatus.OK)
+  async update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateMemberDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<MemberView> {
+    return this.members.update(id, body, actorFrom(user, req));
   }
 
   @Patch(':id/status')

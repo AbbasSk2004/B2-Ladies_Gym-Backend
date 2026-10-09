@@ -2,6 +2,19 @@ import { Injectable } from '@nestjs/common';
 import type { AuditAction, AuditEntity, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
+/** One line of the audit trail, as the admin screen reads it. */
+export interface AuditLogView {
+  id: string;
+  adminId: string | null;
+  /** The account's own label when there is no actor row — a failed sign-in. */
+  actorLabel: string | null;
+  action: AuditAction;
+  entity: AuditEntity;
+  entityId: string | null;
+  subject: string | null;
+  at: string;
+}
+
 export interface AuditEntry {
   action: AuditAction;
   entity: AuditEntity;
@@ -53,5 +66,61 @@ export class AuditService {
     tx?: Prisma.TransactionClient,
   ): Promise<void> {
     await this.record({ ...entry, actorId: actor.userId, actorRole: actor.role }, tx);
+  }
+
+  /**
+   * The audit trail, newest first.
+   *
+   * Read only through this method so the shape the admin screen receives is
+   * decided in one place. `ip`, `userAgent` and `metadata` are deliberately not
+   * part of the view: the screen shows what happened and by whom, and the rest
+   * is forensic detail that belongs in the log rather than on a dashboard.
+   *
+   * Its own index covers the order: `(at DESC, id DESC)` was created in the init
+   * migration, so this is an index scan rather than a sort of the whole table.
+   */
+  async list(query: {
+    page: number;
+    pageSize: number;
+    skip: number;
+    action?: AuditAction;
+  }): Promise<{ items: AuditLogView[]; total: number; page: number; pageSize: number }> {
+    const where = query.action ? { action: query.action } : {};
+
+    const [rows, total] = await Promise.all([
+      this.prisma.auditLog.findMany({
+        where,
+        orderBy: [{ at: 'desc' }, { id: 'desc' }],
+        skip: query.skip,
+        take: query.pageSize,
+        select: {
+          id: true,
+          actorId: true,
+          actorLabel: true,
+          action: true,
+          entity: true,
+          entityId: true,
+          subject: true,
+          at: true,
+        },
+      }),
+      this.prisma.auditLog.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        adminId: row.actorId,
+        actorLabel: row.actorLabel,
+        action: row.action,
+        entity: row.entity,
+        entityId: row.entityId,
+        subject: row.subject,
+        at: row.at.toISOString(),
+      })),
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+    };
   }
 }

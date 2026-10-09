@@ -27,6 +27,8 @@ export interface ClassSessionView {
 
   priceMinor: string;
   currencyCode: string;
+  /** 2 for USD, 0 for LBP. What the screen divides by to print the amount. */
+  currencyExponent: number;
   notes: string | null;
 
   createdAt: string;

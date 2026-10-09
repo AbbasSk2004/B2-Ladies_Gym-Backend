@@ -4,6 +4,7 @@ import type { MembershipStatus, PaymentMethod } from '@prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
+import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { CatalogService } from '../catalog/catalog.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -34,6 +35,8 @@ export interface SubscriptionView {
   status: MembershipStatus;
   priceAtPurchaseMinor: string;
   currencyAtPurchase: string;
+  /** 2 for USD, 0 for LBP. What the screen divides by to print the amount. */
+  currencyExponent: number;
   durationDaysAtPurchase: number;
   entitlementSnapshot: unknown;
   requestedAt: string;
@@ -56,6 +59,13 @@ export interface SubscriptionView {
   isLapsed: boolean;
   isExpiringSoon: boolean;
   daysRemaining: number | null;
+}
+
+/** A subscription as the memberships screen reads it: with whose it is. */
+export interface AdminSubscriptionView extends SubscriptionView {
+  memberId: string;
+  /** The member's display name, resolved server-side to avoid a row lookup each. */
+  memberName: string;
 }
 
 export interface Actor {
@@ -228,7 +238,10 @@ export class MembershipsService implements OnModuleInit {
 
       const created = await tx.subscription.findUniqueOrThrow({
         where: { id: subscription.id },
-        include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+        include: {
+          currency: { select: { exponent: true } },
+          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+        },
       });
 
       return this.toView(created, created.payments[0]?.id ?? payment.id);
@@ -255,6 +268,7 @@ export class MembershipsService implements OnModuleInit {
 
     const subscription = await this.prisma.subscription.findUnique({
       where: { id: existing.subscriptionId },
+      include: { currency: { select: { exponent: true } } },
     });
     if (!subscription) return null;
 
@@ -270,9 +284,71 @@ export class MembershipsService implements OnModuleInit {
     const subscriptions = await this.prisma.subscription.findMany({
       where: { memberId },
       orderBy: { requestedAt: 'desc' },
-      include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+      include: {
+          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+          currency: { select: { exponent: true } }, 
+        },
     });
     return subscriptions.map((s) => this.toView(s, s.payments[0]?.id ?? null));
+  }
+
+  /**
+   * Every subscription, for the memberships screen.
+   *
+   * Paginated, because this is the collection that grows fastest: one row per
+   * period a member ever bought, for every member. The admin screen reads a page
+   * at a time rather than the whole history of the gym.
+   *
+   * The member's name travels with the row so the list does not need a second
+   * request per line to say whose membership it is — the N+1 the frontend's
+   * local store never had to think about.
+   */
+  async listAll(query: {
+    page: number;
+    pageSize: number;
+    skip: number;
+    status?: MembershipStatus;
+    memberId?: string;
+  }): Promise<Page<AdminSubscriptionView>> {
+    const where = {
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.memberId ? { memberId: query.memberId } : {}),
+    };
+
+    const [rows, total] = await Promise.all([
+      this.prisma.subscription.findMany({
+        where,
+        orderBy: { requestedAt: 'desc' },
+        skip: query.skip,
+        take: query.pageSize,
+        include: {
+          currency: { select: { exponent: true } },
+          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+          member: { select: { user: { select: { displayName: true, firstName: true, fatherName: true, familyName: true } } } },
+        },
+      }),
+      this.prisma.subscription.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((subscription) => ({
+        ...this.toView(subscription, subscription.payments[0]?.id ?? null),
+        memberId: subscription.memberId,
+        memberName:
+          subscription.member.user.displayName ??
+          [
+            subscription.member.user.firstName,
+            subscription.member.user.fatherName,
+            subscription.member.user.familyName,
+          ]
+            .filter(Boolean)
+            .join(' '),
+      })),
+      page: query.page,
+      pageSize: query.pageSize,
+      total,
+      hasMore: query.skip + rows.length < total,
+    };
   }
 
   /**
@@ -302,7 +378,10 @@ export class MembershipsService implements OnModuleInit {
       // Newest first, so the first row seen for a (member, status) pair is the
       // one to keep.
       orderBy: { requestedAt: 'desc' },
-      include: { payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
+      include: {
+          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
+          currency: { select: { exponent: true } }, 
+        },
     });
 
     const current = new Map<string, SubscriptionView>();
@@ -624,6 +703,7 @@ export class MembershipsService implements OnModuleInit {
       status: MembershipStatus;
       priceAtPurchaseMinor: bigint;
       currencyAtPurchaseCode: string;
+      currency: { exponent: number };
       durationDaysAtPurchase: number;
       entitlementSnapshot: unknown;
       requestedAt: Date;
@@ -649,6 +729,7 @@ export class MembershipsService implements OnModuleInit {
       status: subscription.status,
       priceAtPurchaseMinor: subscription.priceAtPurchaseMinor.toString(),
       currencyAtPurchase: subscription.currencyAtPurchaseCode,
+      currencyExponent: subscription.currency.exponent,
       durationDaysAtPurchase: subscription.durationDaysAtPurchase,
       entitlementSnapshot: subscription.entitlementSnapshot,
       requestedAt: subscription.requestedAt.toISOString(),

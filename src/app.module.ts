@@ -12,6 +12,7 @@ import { PrismaModule } from './core/prisma/prisma.module';
 import { AttendanceModule } from './domain/attendance/attendance.module';
 import { CatalogModule } from './domain/catalog/catalog.module';
 import { ClassesModule } from './domain/classes/classes.module';
+import { ContentModule } from './domain/content/content.module';
 import { IdentityModule } from './domain/identity/identity.module';
 import { LockersModule } from './domain/lockers/lockers.module';
 import { MembersModule } from './domain/members/members.module';
@@ -51,6 +52,7 @@ import { ProgressModule } from './domain/progress/progress.module';
     HealthModule,
     IdentityModule,
     CatalogModule,
+    ContentModule,
     MembersModule,
     PaymentsModule,
     NotificationsModule,

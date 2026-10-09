@@ -1,4 +1,5 @@
-import { Controller, Get, HttpCode, HttpStatus, Logger } from '@nestjs/common';
+import { Controller, Get, HttpCode, HttpStatus, Logger, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { Public } from '../auth/auth.decorators';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -31,7 +32,10 @@ export class HealthController {
   }
 
   @Get('ready')
-  async readiness(): Promise<{ status: 'ok' | 'unavailable'; database: boolean }> {
+  async readiness(@Res({ passthrough: true }) response: Response): Promise<{
+    status: 'ok' | 'unavailable';
+    database: boolean;
+  }> {
     try {
       await this.prisma.ping();
       return { status: 'ok', database: true };
@@ -41,6 +45,16 @@ export class HealthController {
         'Readiness check failed: database unreachable',
         error instanceof Error ? error.stack : String(error),
       );
+
+      // 503, not 200-with-a-sad-body.
+      //
+      // The status code is the whole point of a readiness probe: an orchestrator
+      // or load balancer reads it and stops sending traffic. A 200 carrying
+      // `{"status":"unavailable"}` reads as "ready, but moody" to every probe
+      // that is not this application's own client, and the instance keeps
+      // receiving requests it cannot serve. The body stays, because a human
+      // reading curl output should not have to know the status code.
+      response.status(HttpStatus.SERVICE_UNAVAILABLE);
       return { status: 'unavailable', database: false };
     }
   }

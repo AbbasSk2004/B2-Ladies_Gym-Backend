@@ -106,7 +106,12 @@ async function bootstrap(): Promise<void> {
   logger.log(`Environment: ${config.env}  topology: ${config.topology}`);
   logger.log(`Config: ${JSON.stringify(redacted(config))}`);
 
-  await app.listen(config.port, '0.0.0.0');
+  // '::' rather than '0.0.0.0': a dual-stack bind answers both address
+  // families, so `localhost` reaches this server whether the machine resolves it
+  // to 127.0.0.1 or to ::1. `0.0.0.0` is IPv4 only, and on a machine whose hosts
+  // file points `localhost` at ::1 the connection is refused with no hint as to
+  // why — a browser hides nothing here, unlike curl, which quietly retries IPv4.
+  await app.listen(config.port, '::');
   logger.log(`Listening on ${config.apiUrl} (port ${config.port})`);
 }
 

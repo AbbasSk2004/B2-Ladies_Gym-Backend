@@ -1,0 +1,364 @@
+import request from 'supertest';
+import { hashPassword } from '../src/core/auth/password';
+import { importCanonicalContent } from '../prisma/content/import-content';
+import { CANONICAL_PLANS } from '../prisma/content/public-content';
+import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
+
+const API = '/api/v1';
+
+/**
+ * Phase 10.2 — the endpoints the admin portal needed and did not have.
+ *
+ * The screens are ordinary listings and one form. What is worth proving is the
+ * four things that would be wrong quietly:
+ *
+ *   1. A listing that is ADMIN-only but is not. The audit trail names people and
+ *      the subscription list names whose membership is unpaid.
+ *   2. A filter applied in the browser instead of the database. With paginated
+ *      lists that is a wrong answer, not a slow one — the test asserts the
+ *      filter narrows the TOTAL, which it can only do server-side.
+ *   3. A phone change that skips the normalised column. Sign-in resolves an
+ *      account by that column, so a change that updates only `phone` locks the
+ *      member out while looking like it worked.
+ *   4. A birth year that leaves a full birth date behind. The database allows
+ *      one or the other and not both.
+ */
+describe('admin portal endpoints (integration)', () => {
+  let ctx: TestContext;
+  let adminCookies: string[];
+
+  beforeAll(async () => {
+    ctx = await createTestApp();
+  });
+
+  afterAll(async () => {
+    await ctx.close();
+  });
+
+  beforeEach(async () => {
+    await resetDatabase(ctx.prisma);
+
+    const { hash, params } = await hashPassword('AdminPass!2345678');
+    await ctx.prisma.user.create({
+      data: {
+        role: 'ADMIN',
+        firstName: 'Studio',
+        fatherName: '',
+        familyName: 'Owner',
+        email: 'admin@test.example',
+        emailNormalized: 'admin@test.example',
+        phone: '+96170000000',
+        phoneNormalized: '+96170000000',
+        credential: { create: { passwordHash: hash, params: params as unknown as object } },
+      },
+    });
+
+    const login = await request(ctx.app.getHttpServer())
+      .post(`${API}/admin/auth/login`)
+      .set(CSRF_HEADERS)
+      .send({ email: 'admin@test.example', password: 'AdminPass!2345678' });
+    expect(login.status).toBe(200);
+    adminCookies = login.headers['set-cookie'] as unknown as string[];
+
+    await importCanonicalContent(ctx.prisma, { overwrite: true });
+  });
+
+  const asAdmin = (method: 'get' | 'post' | 'patch', path: string) =>
+    request(ctx.app.getHttpServer())
+      [method](`${API}${path}`)
+      .set('Cookie', adminCookies)
+      .set(CSRF_HEADERS);
+
+  /** A member, created the way the desk creates one. */
+  async function createMember(overrides: Record<string, unknown> = {}) {
+    const response = await asAdmin('post', '/admin/members').send({
+      displayName: 'Layla Haddad',
+      firstName: 'Layla',
+      fatherName: '',
+      familyName: 'Haddad',
+      phone: '+96170123456',
+      ...overrides,
+    });
+    expect(response.status).toBe(201);
+    return response.body as { id: string; userId: string };
+  }
+
+  /* ====================================================================== */
+  /* Authorization                                                           */
+  /* ====================================================================== */
+
+  it('refuses every new listing without an admin session', async () => {
+    const attempts = [
+      () => request(ctx.app.getHttpServer()).get(`${API}/admin/audit-log`),
+      () => request(ctx.app.getHttpServer()).get(`${API}/admin/subscriptions`),
+      () => request(ctx.app.getHttpServer()).get(`${API}/admin/enrollments`),
+      () => request(ctx.app.getHttpServer()).get(`${API}/admin/profile`),
+      () => request(ctx.app.getHttpServer()).patch(`${API}/admin/members/00000000-0000-4000-8000-0000000009ff`).set(CSRF_HEADERS).send({ note: 'x' }),
+    ];
+    for (const attempt of attempts) {
+      expect((await attempt()).status).toBe(401);
+    }
+  });
+
+  it('lets the administrator edit only their own account', async () => {
+    // The id comes from the session: there is no field in the body that could
+    // point this at another account.
+    const response = await asAdmin('post', '/admin/profile').send({
+      name: 'Unrelated Administrator',
+    });
+    expect(response.status).toBe(200);
+    expect(response.body.name).toBe('Unrelated Administrator');
+
+    const admin = await ctx.prisma.user.findFirstOrThrow({ where: { role: 'ADMIN' } });
+    expect(admin.displayName).toBe('Unrelated Administrator');
+    // The three name parts are untouched: the portal has one field, and writing
+    // it into a part column would mean splitting a string to fill columns
+    // nothing reads separately.
+    expect(admin.firstName).toBe('Studio');
+  });
+
+  /* ====================================================================== */
+  /* The audit trail                                                         */
+  /* ====================================================================== */
+
+  it('pages the audit trail and filters by action in the database', async () => {
+    // Something to find. The sign-in above already wrote one SIGN_IN.
+    await createMember();
+
+    const all = await asAdmin('get', '/admin/audit-log');
+    expect(all.status).toBe(200);
+    expect(all.body.total).toBeGreaterThan(1);
+    expect(all.body.pageSize).toBeGreaterThan(0);
+
+    const signIns = await asAdmin('get', '/admin/audit-log?action=SIGN_IN');
+    expect(signIns.status).toBe(200);
+    expect(signIns.body.items.length).toBeGreaterThan(0);
+    expect(
+      (signIns.body.items as { action: string }[]).every((row) => row.action === 'SIGN_IN'),
+    ).toBe(true);
+    // The filter narrowed the TOTAL, which is the one thing a browser-side
+    // filter on a paginated list can never do.
+    expect(signIns.body.total).toBeLessThan(all.body.total);
+
+    const bogus = await asAdmin('get', '/admin/audit-log?action=NOT_AN_ACTION');
+    expect(bogus.status).toBe(422);
+
+    // The log carries no IP, user agent or metadata.
+    const serialised = JSON.stringify(all.body);
+    expect(serialised).not.toContain('userAgent');
+    expect(serialised).not.toContain('"ip"');
+  });
+
+  /* ====================================================================== */
+  /* Memberships                                                             */
+  /* ====================================================================== */
+
+  it('lists every subscription with whose it is, and filters by status', async () => {
+    const member = await createMember();
+    const bought = await asAdmin('post', '/admin/subscriptions').send({
+      memberId: member.id,
+      planId: CANONICAL_PLANS[0]!.id,
+      method: 'CASH',
+    });
+    expect(bought.status).toBe(201);
+
+    const list = await asAdmin('get', '/admin/subscriptions');
+    expect(list.status).toBe(200);
+    expect(list.body.total).toBe(1);
+
+    const row = (list.body.items as { memberName: string; priceAtPurchaseMinor: string; currencyExponent: number }[])[0]!;
+    // The member's name travels with the row, so the list needs no second
+    // request per line.
+    expect(row.memberName).toBe('Layla Haddad');
+    // 400,000 LBP, in pounds, at the exponent the response itself carries.
+    expect(row.priceAtPurchaseMinor).toBe('400000');
+    expect(row.currencyExponent).toBe(0);
+
+    const pending = await asAdmin('get', '/admin/subscriptions?status=PENDING_APPROVAL');
+    expect(pending.body.total).toBe(1);
+    const none = await asAdmin('get', '/admin/subscriptions?status=CANCELLED');
+    expect(none.body.total).toBe(0);
+  });
+
+  /* ====================================================================== */
+  /* The member form                                                         */
+  /* ====================================================================== */
+
+  it('writes a corrected phone to both columns, so sign-in still resolves', async () => {
+    const member = await createMember();
+
+    const updated = await asAdmin('patch', `/admin/members/${member.id}`).send({
+      displayName: 'Layla Haddad',
+      firstName: 'Layla',
+      fatherName: '',
+      familyName: 'Haddad',
+      phone: '+961 71 999 888',
+    });
+    expect(updated.status).toBe(200);
+
+    const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    expect(user.phone).toBe('+961 71 999 888');
+    // The normalised column is what sign-in looks an account up by. A change
+    // that updated only `phone` would strand her.
+    expect(user.phoneNormalized).not.toBe('+96170123456');
+    expect(user.phoneNormalized).toContain('96171999888');
+  });
+
+  it('refuses a phone another account already holds', async () => {
+    await createMember();
+    const second = await createMember({ phone: '+96170333444', displayName: 'Nadia Salem' });
+
+    const clash = await asAdmin('patch', `/admin/members/${second.id}`).send({
+      phone: '+96170123456',
+    });
+    expect(clash.status).toBe(409);
+    expect(clash.body.error.code).toBe('PHONE_ALREADY_USED');
+  });
+
+  it('clears a full birth date when the desk records a bare year', async () => {
+    const member = await createMember();
+
+    // The database allows a date or a year and not both, so this is the write
+    // that would fail if the year were set without clearing the date.
+    await ctx.prisma.member.update({
+      where: { id: member.id },
+      data: { birthDate: new Date('1994-03-02') },
+    });
+
+    const updated = await asAdmin('patch', `/admin/members/${member.id}`).send({
+      birthYear: 1994,
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.birthYear).toBe(1994);
+
+    const row = await ctx.prisma.member.findUniqueOrThrow({ where: { id: member.id } });
+    expect(row.birthYear).toBe(1994);
+    expect(row.birthDate).toBeNull();
+  });
+
+  it('keeps the exact name string the desk typed, including a one-word name', async () => {
+    // The columns hold parts, but the desk types one string. A name that does
+    // not split must not come back mangled.
+    const created = await createMember({
+      displayName: 'Madonna',
+      firstName: 'Madonna',
+      fatherName: '',
+      familyName: 'Madonna',
+      phone: '+96170555666',
+    });
+
+    const list = await asAdmin('get', '/admin/members?q=Madonna');
+    const row = (list.body.items as { id: string; displayName: string }[]).find(
+      (item) => item.id === created.id,
+    );
+    expect(row?.displayName).toBe('Madonna');
+  });
+
+  it('leaves the fields a partial correction did not mention', async () => {
+    const member = await createMember();
+    await asAdmin('patch', `/admin/members/${member.id}`).send({ note: 'Prefers mornings' });
+
+    const before = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    await asAdmin('patch', `/admin/members/${member.id}`).send({ emergencyContact: '+96170000001' });
+
+    const after = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    expect(after.phone).toBe(before.phone);
+    expect(after.displayName).toBe(before.displayName);
+
+    const row = await ctx.prisma.member.findUniqueOrThrow({ where: { id: member.id } });
+    expect(row.note).toBe('Prefers mornings');
+    expect(row.emergencyContact).toBe('+96170000001');
+  });
+
+  /* ====================================================================== */
+  /* Enrollments                                                             */
+  /* ====================================================================== */
+
+  it('lists every place across classes, and narrows to one class on request', async () => {
+    const first = await asAdmin('post', '/admin/classes').send({
+      title: { en: 'Pilates', ar: 'بيلاتس' },
+      description: { en: 'Mat work.', ar: 'تمارين أرضية.' },
+      coachLabel: { en: 'Coach', ar: 'مدرّبة' },
+      startsAt: new Date(Date.now() + 86_400_000).toISOString(),
+      durationMinutes: 60,
+      enrollmentDeadline: new Date(Date.now() + 43_200_000).toISOString(),
+      minParticipants: 1,
+      maxParticipants: 8,
+      priceMinor: '1500',
+      currencyCode: 'USD',
+    });
+    expect(first.status).toBe(201);
+
+    const second = await asAdmin('post', '/admin/classes').send({
+      title: { en: 'Boxing', ar: 'ملاكمة' },
+      description: { en: 'Pads.', ar: 'وسائد.' },
+      coachLabel: { en: 'Coach', ar: 'مدرّبة' },
+      startsAt: new Date(Date.now() + 172_800_000).toISOString(),
+      durationMinutes: 45,
+      enrollmentDeadline: new Date(Date.now() + 86_400_000).toISOString(),
+      minParticipants: 1,
+      maxParticipants: 8,
+      priceMinor: '1500',
+      currencyCode: 'USD',
+    });
+    expect(second.status).toBe(201);
+
+    // Two classes published so a place can be taken.
+    for (const id of [first.body.id, second.body.id]) {
+      await asAdmin('post', `/admin/classes/${id}/status`).send({ status: 'OPEN' });
+    }
+
+    // A place needs an entitlement. The $55 plan includes every class, so the
+    // desk sells it first and the two reservations below are plan-covered — and
+    // therefore raise no fee, which is the rule this also exercises.
+    const member = await createMember();
+    const sold = await asAdmin('post', '/admin/subscriptions').send({
+      memberId: member.id,
+      planId: CANONICAL_PLANS[5]!.id,
+      method: 'CASH',
+    });
+    expect(sold.status).toBe(201);
+    await ctx.prisma.payment.updateMany({ where: {}, data: { status: 'PAID', paidAt: new Date() } });
+    const approved = await asAdmin('post', `/admin/subscriptions/${sold.body.id}/approve`);
+    // Approve answers 204: the activation succeeded and there is no body to return.
+    expect(approved.status).toBe(204);
+
+    for (const id of [first.body.id, second.body.id]) {
+      const placed = await asAdmin('post', `/admin/classes/${id}/enrollments`).send({
+        memberId: member.id,
+      });
+      expect(placed.status).toBe(201);
+    }
+
+    const all = await asAdmin('get', '/admin/enrollments');
+    expect(all.status).toBe(200);
+    expect(all.body.total).toBe(2);
+
+    const oneClass = await asAdmin('get', `/admin/enrollments?sessionId=${first.body.id}`);
+    expect(oneClass.body.total).toBe(1);
+    expect((oneClass.body.items as { sessionId: string }[])[0]!.sessionId).toBe(first.body.id);
+
+    // A place is ACCEPTED the moment it is reserved. The obsolete PENDING and
+    // APPROVED values are gone, and nothing reintroduces them.
+    expect(
+      (all.body.items as { status: string }[]).every((row) => row.status === 'ACCEPTED'),
+    ).toBe(true);
+  });
+
+  /* ====================================================================== */
+  /* Currencies                                                              */
+  /* ====================================================================== */
+
+  it('serves the currency exponents through the same endpoint both portals read', async () => {
+    const response = await request(ctx.app.getHttpServer()).get(`${API}/currencies`);
+    expect(response.status).toBe(200);
+
+    const byCode = Object.fromEntries(
+      (response.body as { code: string; exponent: number }[]).map((row) => [row.code, row.exponent]),
+    );
+    // What the fee schedule needs: 400,000 LBP has no decimal places, $55 has
+    // two. No rate table is kept anywhere else.
+    expect(byCode['LBP']).toBe(0);
+    expect(byCode['USD']).toBe(2);
+  });
+});

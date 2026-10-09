@@ -602,7 +602,10 @@ const PAYMENT_SELECT = {
   status: true,
   amountMinor: true,
   currencyCode: true,
+  currency: { select: { exponent: true } },
   provider: true,
+  providerReference: true,
+  settledById: true,
   subscriptionId: true,
   enrollmentId: true,
   createdAt: true,
@@ -667,7 +670,10 @@ interface PaymentRow {
   status: PaymentStatus;
   amountMinor: bigint;
   currencyCode: string;
+  currency: { exponent: number };
   provider: string | null;
+  providerReference: string | null;
+  settledById: string | null;
   subscriptionId: string | null;
   enrollmentId: string | null;
   createdAt: Date;
@@ -685,7 +691,10 @@ function toPaymentView(payment: PaymentRow): PaymentView {
     status: payment.status,
     amountMinor: payment.amountMinor.toString(),
     currencyCode: payment.currencyCode,
+    currencyExponent: payment.currency.exponent,
     provider: payment.provider,
+    reference: payment.providerReference,
+    settledById: payment.settledById,
     subscriptionId: payment.subscriptionId,
     enrollmentId: payment.enrollmentId,
     createdAt: payment.createdAt.toISOString(),

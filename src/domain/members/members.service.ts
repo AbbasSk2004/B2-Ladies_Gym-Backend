@@ -18,6 +18,8 @@ export interface MemberView {
   email: string | null;
   status: string;
   memberSince: string;
+  createdAt: string;
+  updatedAt: string;
   birthDate: string | null;
   birthYear: number | null;
   goalWeightKg: string | null;
@@ -39,6 +41,8 @@ export interface MemberSummary {
 }
 
 export interface CreateMemberInput {
+  /** The desk's exact name string, when it was not split into parts. */
+  displayName?: string;
   firstName: string;
   fatherName?: string;
   familyName: string;
@@ -48,6 +52,21 @@ export interface CreateMemberInput {
   note?: string;
   goalWeightKg?: number;
   birthDate?: string;
+}
+
+/** A desk correction. Omitted fields are left exactly as they are. */
+export interface UpdateMemberInput {
+  /** The desk's exact name string, when it was not split into parts. */
+  displayName?: string;
+  firstName?: string;
+  fatherName?: string;
+  familyName?: string;
+  phone?: string;
+  email?: string;
+  emergencyContact?: string;
+  note?: string;
+  goalWeightKg?: number;
+  birthYear?: number;
 }
 
 @Injectable()
@@ -170,7 +189,8 @@ export class MembersService {
           firstName: input.firstName,
           fatherName: input.fatherName ?? '',
           familyName: input.familyName,
-          displayName: `${input.firstName} ${input.familyName}`.trim(),
+          displayName:
+            input.displayName?.trim() || `${input.firstName} ${input.familyName}`.trim(),
           phone: input.phone.trim(),
           phoneNormalized,
           email: input.email?.trim() ?? null,
@@ -205,6 +225,135 @@ export class MembersService {
     });
 
     return this.toView(created, created.user);
+  }
+
+  /**
+   * A correction to a member's record, from the desk.
+   *
+   * Name parts are stored as three columns, so the desk's single "full name"
+   * field is split before it arrives here — this method takes the parts.
+   *
+   * A phone change is treated as an identity change rather than a text edit: it
+   * is re-normalised, refused if another account already holds it, and written
+   * to `phone` and `phone_normalized` together. Leaving those two out of step
+   * would break sign-in, which resolves an account by the normalised column.
+   *
+   * `birthYear` clears `birthDate`. The database allows one or the other and
+   * not both, and refusing the write would make the desk's form unusable for
+   * the members whose birthday was recorded in full.
+   */
+  async update(
+    memberId: string,
+    input: UpdateMemberInput,
+    actor: { userId: string; role: 'ADMIN'; ip?: string; userAgent?: string },
+  ): Promise<MemberView> {
+    const member = await this.prisma.member.findUnique({
+      where: { id: memberId },
+      select: { id: true, userId: true },
+    });
+    if (!member) throw errors.notFound('member');
+
+    const userData: Record<string, unknown> = {};
+    const memberData: Record<string, unknown> = {};
+
+    for (const field of ['firstName', 'fatherName', 'familyName'] as const) {
+      if (input[field] !== undefined) userData[field] = input[field];
+    }
+
+    if (input.phone !== undefined) {
+      const phoneNormalized = normalizePhone(input.phone);
+      if (phoneNormalized === null) throw errors.validation({ phone: ['isPhone'] });
+
+      const clash = await this.prisma.user.findFirst({
+        where: { phoneNormalized, id: { not: member.userId } },
+        select: { id: true },
+      });
+      if (clash) throw new AppError(ErrorCode.PHONE_ALREADY_USED);
+
+      userData['phone'] = input.phone.trim();
+      userData['phoneNormalized'] = phoneNormalized;
+    }
+
+    if (input.email !== undefined) {
+      const email = input.email.trim();
+      if (email === '') {
+        // An empty string is how the form says "she has no email". A member may
+        // hold a complete account without one.
+        userData['email'] = null;
+        userData['emailNormalized'] = null;
+      } else {
+        const emailNormalized = email.toLowerCase();
+        const clash = await this.prisma.user.findFirst({
+          where: { emailNormalized, id: { not: member.userId } },
+          select: { id: true },
+        });
+        if (clash) throw new AppError(ErrorCode.EMAIL_ALREADY_USED);
+        userData['email'] = email;
+        userData['emailNormalized'] = emailNormalized;
+      }
+    }
+
+    if (input.emergencyContact !== undefined) {
+      memberData['emergencyContact'] = input.emergencyContact.trim() === ''
+        ? null
+        : input.emergencyContact.trim();
+    }
+    if (input.note !== undefined) {
+      memberData['note'] = input.note.trim() === '' ? null : input.note;
+    }
+    if (input.goalWeightKg !== undefined) memberData['goalWeightKg'] = input.goalWeightKg;
+    if (input.birthYear !== undefined) {
+      memberData['birthYear'] = input.birthYear;
+      memberData['birthDate'] = null;
+    }
+
+    const updated = await this.prisma.runInTransaction(async (tx) => {
+      // The display name is what a board and a visit show. It is recomposed from
+      // whichever parts this edit supplied, so a corrected surname is reflected
+      // everywhere rather than only on the detail screen.
+      const nameFields = ['firstName', 'fatherName', 'familyName'] as const;
+      // An explicit display name wins: re-splitting a corrected name would undo
+      // the correction for a name whose parts are not separated by spaces.
+      if (input.displayName !== undefined) {
+        userData['displayName'] = input.displayName.trim() || null;
+      } else if (nameFields.some((field) => userData[field] !== undefined)) {
+        const current = await tx.user.findUniqueOrThrow({
+          where: { id: member.userId },
+          select: { firstName: true, fatherName: true, familyName: true },
+        });
+        const parts = nameFields.map((field) => (userData[field] ?? current[field]) as string);
+        userData['displayName'] = parts.filter(Boolean).join(' ').trim() || null;
+      }
+
+      if (Object.keys(userData).length > 0) {
+        await tx.user.update({ where: { id: member.userId }, data: userData });
+      }
+      if (Object.keys(memberData).length > 0) {
+        await tx.member.update({ where: { id: memberId }, data: memberData });
+      }
+
+      await this.audit.record(
+        {
+          action: 'MEMBER_UPDATED',
+          entity: 'MEMBER',
+          entityId: memberId,
+          subject: null,
+          actorId: actor.userId,
+          actorRole: actor.role,
+          ip: actor.ip ?? null,
+          userAgent: actor.userAgent ?? null,
+          metadata: { fields: Object.keys({ ...userData, ...memberData }) },
+        },
+        tx,
+      );
+
+      return tx.member.findUniqueOrThrow({
+        where: { id: memberId },
+        include: { user: { include: { credential: { select: { userId: true } } } } },
+      });
+    });
+
+    return this.toView(updated, updated.user);
   }
 
   /** Suspension is an account-level state; it never rewrites history. */
@@ -340,6 +489,8 @@ export class MembersService {
       email: user.email,
       status: user.status,
       memberSince: member.memberSince.toISOString(),
+      createdAt: member.createdAt.toISOString(),
+      updatedAt: member.updatedAt.toISOString(),
       birthDate: member.birthDate?.toISOString().slice(0, 10) ?? null,
       birthYear: member.birthYear,
       goalWeightKg: member.goalWeightKg === null ? null : String(member.goalWeightKg),

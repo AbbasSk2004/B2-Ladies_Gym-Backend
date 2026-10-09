@@ -1,0 +1,640 @@
+import { Transform, Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Length,
+  Max,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+import type { ServiceIcon } from '@prisma/client';
+
+const trim = ({ value }: { value: unknown }): unknown =>
+  typeof value === 'string' ? value.trim() : value;
+
+/**
+ * Bilingual copy. Both languages are required wherever the public section
+ * requires them, because a heading present in only one is a blank section for
+ * half the visitors — the same reason the database has a CHECK for it.
+ */
+export class ContentTextDto {
+  @Transform(trim)
+  @IsString()
+  @Length(1, 240)
+  en!: string;
+
+  @Transform(trim)
+  @IsString()
+  @Length(1, 240)
+  ar!: string;
+}
+
+/** A paragraph. Long enough for an FAQ answer or a section's supporting text. */
+export class ContentLongTextDto {
+  @Transform(trim)
+  @IsString()
+  @Length(1, 2000)
+  en!: string;
+
+  @Transform(trim)
+  @IsString()
+  @Length(1, 2000)
+  ar!: string;
+}
+
+/** A link or button. `href` is a fragment, a path, or an absolute URL. */
+export class ContentActionDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  label!: ContentTextDto;
+
+  @Transform(trim)
+  @IsString()
+  @Length(1, 500)
+  href!: string;
+}
+
+export class ContentImageDto {
+  @Transform(trim)
+  @IsString()
+  @Length(1, 500)
+  src!: string;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  alt!: ContentTextDto;
+
+  @IsInt()
+  @Min(1)
+  @Max(20_000)
+  width!: number;
+
+  @IsInt()
+  @Min(1)
+  @Max(20_000)
+  height!: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(80)
+  objectPosition?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(80)
+  objectPositionRtl?: string;
+
+  /** True while the picture is a design sample. The site marks it as one. */
+  @IsOptional()
+  @IsBoolean()
+  demo?: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Singleton sections                                                          */
+/* -------------------------------------------------------------------------- */
+
+export class HeroContentDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  eyebrow!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  title!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  titleAccent!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentActionDto)
+  action!: ContentActionDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  footnote!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  imageCaption!: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentImageDto)
+  image?: ContentImageDto;
+}
+
+export class AboutContentDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  eyebrow!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  title!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  supportingText!: ContentLongTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  imageCaption!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  signature!: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentImageDto)
+  image?: ContentImageDto;
+}
+
+/**
+ * The gym's whereabouts.
+ *
+ * Every field is optional, and the section is publishable while all of them are
+ * empty — that is the live site's current state, and a page that says "address
+ * to follow" is better than one that shows an address nobody confirmed.
+ */
+export class LocationContentDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  address?: ContentLongTextDto;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  googleMapsUrl?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  latitude?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  longitude?: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(40)
+  phone?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  whatsappUrl?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  instagramUrl?: string;
+}
+
+export class FooterContentDto {
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  copyright!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  note!: ContentTextDto;
+}
+
+/**
+ * Site identity, SEO and the navigation.
+ *
+ * `seoImage` is a path or URL, checked as a URL only when it is absolute, so the
+ * site's own `/images/...` assets remain valid.
+ */
+export class SiteMetaDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  descriptor!: ContentTextDto;
+
+  @IsBoolean()
+  preview!: boolean;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  previewLabel!: ContentLongTextDto;
+
+  @IsArray()
+  @ArrayMaxSize(12)
+  @ValidateNested({ each: true })
+  @Type(() => ContentActionDto)
+  navigation!: ContentActionDto[];
+
+  @ValidateNested()
+  @Type(() => ContentActionDto)
+  navigationAction!: ContentActionDto;
+
+  @Transform(trim)
+  @IsString()
+  @Length(1, 200)
+  seoTitle!: string;
+
+  @Transform(trim)
+  @IsString()
+  @Length(1, 400)
+  seoDescription!: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  seoImage?: string;
+}
+
+/** The four section headings the CMS edits. */
+export class SectionHeadingDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  eyebrow!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  title!: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description?: ContentLongTextDto;
+}
+
+/** Which sections exist once. Used for the publish/unpublish routes. */
+export const SINGLETON_SECTIONS = ['hero', 'about', 'location', 'footer', 'settings'] as const;
+export type SingletonSection = (typeof SINGLETON_SECTIONS)[number];
+
+export class SingletonSectionParamDto {
+  @IsIn(SINGLETON_SECTIONS)
+  section!: SingletonSection;
+}
+
+/** The headings, which publish with the collections they introduce. */
+export const HEADING_KEYS = ['services', 'plans', 'testimonials', 'faq'] as const;
+export type HeadingKey = (typeof HEADING_KEYS)[number];
+
+export class HeadingKeyParamDto {
+  @IsIn(HEADING_KEYS)
+  key!: HeadingKey;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Collections                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/** The state a collection item is in. ARCHIVED retires it without deleting it. */
+export const ITEM_STATUSES = ['DRAFT', 'PUBLISHED', 'HIDDEN', 'ARCHIVED'] as const;
+export const TESTIMONIAL_STATUSES = ['PENDING', 'PUBLISHED', 'HIDDEN', 'ARCHIVED'] as const;
+
+export class SetStatusDto {
+  @IsIn(ITEM_STATUSES)
+  status!: (typeof ITEM_STATUSES)[number];
+}
+
+export class SetTestimonialStatusDto {
+  @IsIn(TESTIMONIAL_STATUSES)
+  status!: (typeof TESTIMONIAL_STATUSES)[number];
+}
+
+export class ReorderDto {
+  /** Every id in the collection, in the order it should read. */
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  orderedIds!: string[];
+}
+
+export class CreateServiceDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  title!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @IsIn(['strength', 'movement', 'guidance'])
+  icon!: ServiceIcon;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentImageDto)
+  image?: ContentImageDto;
+}
+
+export class UpdateServiceDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  title?: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description?: ContentLongTextDto;
+
+  @IsOptional()
+  @IsIn(['strength', 'movement', 'guidance'])
+  icon?: ServiceIcon;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentImageDto)
+  image?: ContentImageDto;
+}
+
+/**
+ * A public plan. The same row the website advertises and the one a purchase
+ * snapshots, which is why this DTO is the only place a price may be set.
+ *
+ * `price` is in MAJOR units — 55, or 400000 — because that is what the form
+ * shows. The service converts it to minor units once, using the currency's
+ * exponent, so the amount the card prints and the amount the payment charges
+ * are the same integer.
+ *
+ * A client can never send a currency the currency table does not hold: the
+ * foreign key refuses it. It can never send an entitled-class count without
+ * saying classes are included, which the service checks.
+ */
+export class CreatePlanDto {
+  @IsIn(['daily', 'monthly'])
+  type!: 'daily' | 'monthly';
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1_000_000_000)
+  price!: number;
+
+  @Transform(trim)
+  @IsString()
+  @Length(3, 3)
+  currency!: string;
+
+  /** How long one paid period lasts. A day pass is 1. */
+  @IsInt()
+  @Min(1)
+  @Max(3650)
+  durationDays!: number;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  billingPeriod!: ContentTextDto;
+
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  features!: ContentTextDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  limitations?: ContentTextDto[];
+
+  @IsBoolean()
+  featured!: boolean;
+
+  /**
+   * What the plan does about group classes.
+   *
+   * Optional, and defaulting to PAY_PER_CLASS rather than NONE. The two failure
+   * modes are not symmetrical: defaulting to INCLUDED would give away classes
+   * nobody granted, and defaulting to NONE would refuse a member a class she is
+   * willing to pay for. PAY_PER_CLASS does neither — it promises nothing free
+   * and blocks nobody.
+   */
+  @IsOptional()
+  @IsIn(['INCLUDED', 'PAY_PER_CLASS', 'NONE'])
+  entitlementMode?: 'INCLUDED' | 'PAY_PER_CLASS' | 'NONE';
+
+  /** Only meaningful for INCLUDED. Null means unlimited within the period. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  includedPerCycle?: number | null;
+}
+
+/** A partial edit. Omitted fields are left exactly as they are. */
+export class UpdatePlanDto {
+  @IsOptional()
+  @IsIn(['daily', 'monthly'])
+  type?: 'daily' | 'monthly';
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name?: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description?: ContentLongTextDto;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1_000_000_000)
+  price?: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Length(3, 3)
+  currency?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(3650)
+  durationDays?: number;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  billingPeriod?: ContentTextDto;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  features?: ContentTextDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  limitations?: ContentTextDto[];
+
+  @IsOptional()
+  @IsBoolean()
+  featured?: boolean;
+
+  @IsOptional()
+  @IsIn(['INCLUDED', 'PAY_PER_CLASS', 'NONE'])
+  entitlementMode?: 'INCLUDED' | 'PAY_PER_CLASS' | 'NONE';
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  includedPerCycle?: number | null;
+}
+
+export class CreateFaqDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  question!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  answer!: ContentLongTextDto;
+}
+
+export class UpdateFaqDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  question?: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  answer?: ContentLongTextDto;
+}
+
+/**
+ * A review written by the desk.
+ *
+ * `rating` is a whole star from 1 to 5, matching the database's CHECK. The
+ * reviewer's phone is accepted here because a desk-entered review may carry one
+ * for follow-up, and it is never part of a public response.
+ */
+export class CreateTestimonialDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  quote!: ContentLongTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  role?: ContentTextDto;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating?: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(40)
+  reviewerPhone?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Opening hours                                                               */
+/* -------------------------------------------------------------------------- */
+
+export class OpeningPeriodDto {
+  /** "09:00" — a wall-clock time, 24-hour. */
+  @Transform(trim)
+  @IsString()
+  @Length(5, 5)
+  opensAt!: string;
+
+  @Transform(trim)
+  @IsString()
+  @Length(5, 5)
+  closesAt!: string;
+}
+
+export class OpeningDayDto {
+  @IsIn(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'])
+  weekday!: 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' | 'SUN';
+
+  @IsBoolean()
+  closed!: boolean;
+
+  @IsArray()
+  @ArrayMaxSize(6)
+  @ValidateNested({ each: true })
+  @Type(() => OpeningPeriodDto)
+  periods!: OpeningPeriodDto[];
+}
+
+export class CreateScheduleDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name!: ContentTextDto;
+}
+
+export class UpdateScheduleDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name?: ContentTextDto;
+
+  /** The whole week, replaced. A partial week would leave stale days behind. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(7)
+  @ValidateNested({ each: true })
+  @Type(() => OpeningDayDto)
+  days?: OpeningDayDto[];
+}

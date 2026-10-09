@@ -13,9 +13,11 @@ import type {
   ConfirmPasswordResetDto,
   SignInDto,
   SignUpDto,
+  UpdateAdminProfileDto,
   UpdateProfileDto,
 } from './dto/auth.dto';
-import type { MemberProfileView, SessionView } from './views';
+import type { AdminProfileView, MemberProfileView, SessionView } from './views';
+export type { AdminProfileView };
 
 export interface RequestMeta {
   ip?: string;
@@ -491,6 +493,95 @@ export class IdentityService {
   /* ------------------------------------------------------------------ */
   /* Profile                                                             */
   /* ------------------------------------------------------------------ */
+
+  /**
+   * The administrator's own account.
+   *
+   * `lastLoginAt` is read from the most recent session rather than stored on the
+   * user: a session row already records when it was issued, and a second column
+   * holding the same fact is a second column that can disagree with it.
+   */
+  async getAdminProfile(userId: string): Promise<AdminProfileView> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { sessions: { orderBy: { issuedAt: 'desc' }, take: 1, select: { issuedAt: true } } },
+    });
+    if (!user) throw errors.notFound('user');
+    if (user.role !== 'ADMIN') throw new AppError(ErrorCode.FORBIDDEN);
+
+    return {
+      id: user.id,
+      role: user.role,
+      name: user.displayName ?? [user.firstName, user.fatherName, user.familyName].filter(Boolean).join(' '),
+      email: user.email,
+      phone: user.phone,
+      createdAt: user.createdAt.toISOString(),
+      lastLoginAt: user.sessions[0]?.issuedAt.toISOString() ?? null,
+    };
+  }
+
+  /**
+   * A correction to the administrator's own details.
+   *
+   * The name goes to `display_name` and leaves the three name parts alone — see
+   * the note on `UpdateAdminProfileDto`. A phone change is an identity change,
+   * so it is normalised, refused if another account holds it, and written to
+   * both columns together.
+   */
+  async updateAdminProfile(
+    userId: string,
+    input: UpdateAdminProfileDto,
+    meta: RequestMeta,
+  ): Promise<AdminProfileView> {
+    const data: Record<string, unknown> = {};
+
+    if (input.name !== undefined) data['displayName'] = input.name;
+
+    if (input.email !== undefined) {
+      const emailNormalized = normalizeEmail(input.email);
+      const clash = await this.prisma.user.findFirst({
+        where: { emailNormalized, id: { not: userId } },
+        select: { id: true },
+      });
+      if (clash) throw new AppError(ErrorCode.EMAIL_ALREADY_USED);
+      data['email'] = input.email.trim();
+      data['emailNormalized'] = emailNormalized;
+    }
+
+    if (input.phone !== undefined) {
+      const phoneNormalized = normalizePhone(input.phone);
+      if (phoneNormalized === null) throw errors.validation({ phone: ['isPhone'] });
+
+      const clash = await this.prisma.user.findFirst({
+        where: { phoneNormalized, id: { not: userId } },
+        select: { id: true },
+      });
+      if (clash) throw new AppError(ErrorCode.PHONE_ALREADY_USED);
+
+      data['phone'] = input.phone.trim();
+      data['phoneNormalized'] = phoneNormalized;
+    }
+
+    if (Object.keys(data).length > 0) {
+      await this.prisma.runInTransaction(async (tx) => {
+        await tx.user.update({ where: { id: userId }, data });
+        await this.audit.record(
+          {
+            action: 'PROFILE_UPDATED',
+            entity: 'PROFILE',
+            entityId: userId,
+            actorId: userId,
+            actorRole: 'ADMIN',
+            ip: meta.ip ?? null,
+            userAgent: meta.userAgent ?? null,
+          },
+          tx,
+        );
+      });
+    }
+
+    return this.getAdminProfile(userId);
+  }
 
   async getProfile(userId: string): Promise<MemberProfileView> {
     const user = await this.prisma.user.findUnique({

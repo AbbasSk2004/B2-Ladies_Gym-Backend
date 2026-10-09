@@ -71,9 +71,10 @@ export async function resetDatabase(prisma: PrismaService): Promise<void> {
       "locker_assignments", "locker_keys", "attendance",
       "class_enrollments", "class_sessions",
       "payments", "payment_attempts", "payment_events",
-      "subscriptions", "membership_plans",
+      "subscriptions", "membership_plans", "training_packages",
       "weight_entries", "notifications",
       "opening_periods", "opening_days", "opening_schedules",
+      "content_sections", "services", "faqs", "testimonials",
       "audit_log", "sessions", "password_reset_codes", "credentials",
       "members", "users", "currencies"
     RESTART IDENTITY CASCADE

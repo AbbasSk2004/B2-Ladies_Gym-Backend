@@ -14,6 +14,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import type { ClassSessionStatus, PaymentMethod } from '@prisma/client';
+import { PaginationQuery } from '../../../core/http/pagination';
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
@@ -206,4 +207,21 @@ export class AdminAddEnrollmentDto {
   @IsOptional()
   @IsIn(['CASH', 'WHISH'], { message: 'isIn' })
   method?: PaymentMethod;
+}
+
+/**
+ * The enrollments screen's query.
+ *
+ * Both filters are applied by the database — see the note on
+ * `AdminSubscriptionQueryDto`: filtering a page in the browser gives a wrong
+ * answer, not a slow one.
+ */
+export class AdminEnrollmentQueryDto extends PaginationQuery {
+  @IsOptional()
+  @IsUUID()
+  sessionId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  memberId?: string;
 }

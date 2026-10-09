@@ -4,6 +4,7 @@ import type { ClassSessionStatus, EnrollmentStatus, PaymentMethod, PaymentStatus
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode, JoinBlockedReason } from '../../core/errors/error-codes';
+import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
@@ -766,6 +767,7 @@ export class EnrollmentsService implements OnModuleInit {
             status: true,
             priceMinor: true,
             currencyCode: true,
+            currency: { select: { exponent: true } },
             notes: true,
             createdAt: true,
             cancelledAt: true,
@@ -801,6 +803,7 @@ export class EnrollmentsService implements OnModuleInit {
             status: true,
             priceMinor: true,
             currencyCode: true,
+            currency: { select: { exponent: true } },
             notes: true,
             createdAt: true,
             cancelledAt: true,
@@ -840,6 +843,57 @@ export class EnrollmentsService implements OnModuleInit {
     }));
   }
 
+  /**
+   * Every place, across every class.
+   *
+   * The admin aggregate needs the whole set: the members screen counts a
+   * member's classes, the payments screen links a payment back to its place, and
+   * the class screen shows one session's. Asking per session would be a request
+   * per class in the list.
+   *
+   * `sessionId` narrows it to one class when the caller already knows which.
+   */
+  async listAll(query: {
+    page: number;
+    pageSize: number;
+    skip: number;
+    sessionId?: string;
+    memberId?: string;
+  }): Promise<Page<AdminEnrollmentView>> {
+    const where = {
+      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+      ...(query.memberId ? { memberId: query.memberId } : {}),
+    };
+
+    const [rows, total] = await Promise.all([
+      this.prisma.classEnrollment.findMany({
+        where,
+        orderBy: [{ requestedAt: 'desc' }, { id: 'desc' }],
+        skip: query.skip,
+        take: query.pageSize,
+        select: { ...ENROLLMENT_SELECT, member: { select: { id: true, user: true } } },
+      }),
+      this.prisma.classEnrollment.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((row) => ({
+        ...this.toView(row),
+        member: row.member
+          ? {
+              id: row.member.id,
+              displayName: row.member.user.displayName ?? '',
+              phone: row.member.user.phone,
+            }
+          : null,
+      })),
+      page: query.page,
+      pageSize: query.pageSize,
+      total,
+      hasMore: query.skip + rows.length < total,
+    };
+  }
+
   async getForAdmin(enrollmentId: string): Promise<AdminEnrollmentDetailView> {
     const row = await this.prisma.classEnrollment.findUnique({
       where: { id: enrollmentId },
@@ -861,6 +915,7 @@ export class EnrollmentsService implements OnModuleInit {
             status: true,
             priceMinor: true,
             currencyCode: true,
+            currency: { select: { exponent: true } },
             notes: true,
             createdAt: true,
             cancelledAt: true,
@@ -922,6 +977,7 @@ export class EnrollmentsService implements OnModuleInit {
     status: ClassSessionStatus;
     priceMinor: bigint;
     currencyCode: string;
+    currency: { exponent: number };
     notes: string | null;
     createdAt: Date;
     cancelledAt: Date | null;
@@ -944,6 +1000,7 @@ export class EnrollmentsService implements OnModuleInit {
       status: session.status,
       priceMinor: session.priceMinor.toString(),
       currencyCode: session.currencyCode,
+      currencyExponent: session.currency.exponent,
       notes: session.notes,
       createdAt: session.createdAt.toISOString(),
       cancelledAt: session.cancelledAt?.toISOString() ?? null,

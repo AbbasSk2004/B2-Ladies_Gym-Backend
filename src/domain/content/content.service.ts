@@ -1,0 +1,1361 @@
+import { Injectable, Logger } from '@nestjs/common';
+import type { ContentSectionKey, MembershipPeriod, Prisma, Weekday } from '@prisma/client';
+import { instanceToPlain } from 'class-transformer';
+import { AuditService } from '../../core/audit/audit.service';
+import { errors } from '../../core/errors/app-error';
+import { PrismaService } from '../../core/prisma/prisma.service';
+import type {
+  AboutContentDto,
+  CreateFaqDto,
+  CreatePlanDto,
+  CreateScheduleDto,
+  CreateServiceDto,
+  CreateTestimonialDto,
+  FooterContentDto,
+  HeadingKey,
+  HeroContentDto,
+  LocationContentDto,
+  SectionHeadingDto,
+  SingletonSection,
+  SiteMetaDto,
+  UpdateFaqDto,
+  UpdatePlanDto,
+  UpdateScheduleDto,
+  UpdateServiceDto,
+} from './dto/content.dto';
+import { RevalidationService, type RevalidationTag } from './revalidation.service';
+import type {
+  AdminContentView,
+  FaqItemView,
+  MembershipPlanItemView,
+  OpeningScheduleView,
+  PublicFaqView,
+  PublicHomeContentView,
+  PublicMembershipPlanView,
+  PublicOpeningDayView,
+  PublicServiceView,
+  PublicTestimonialView,
+  PublicTrainingPackageView,
+  SectionBlockView,
+  ServiceItemView,
+  TestimonialItemView,
+} from './views';
+
+/** Who is making the change. Recorded in the audit log, never trusted for permissions. */
+export interface ContentActor {
+  userId: string;
+  role: 'ADMIN';
+  ip?: string;
+  userAgent?: string;
+}
+
+/** Maps the admin's section name onto the row that stores it. */
+const SINGLETON_KEY: Record<SingletonSection, ContentSectionKey> = {
+  hero: 'HERO',
+  about: 'ABOUT',
+  location: 'LOCATION',
+  footer: 'FOOTER',
+  settings: 'SETTINGS',
+};
+
+/** Maps a heading's name onto the row that stores it. */
+const HEADING_KEY: Record<HeadingKey, ContentSectionKey> = {
+  services: 'SERVICES_HEADING',
+  plans: 'PLANS_HEADING',
+  testimonials: 'TESTIMONIALS_HEADING',
+  faq: 'FAQ_HEADING',
+};
+
+/**
+ * Which cached pages a change invalidates.
+ *
+ * `home-page` accompanies everything, because the home page renders every
+ * section — changing the FAQ changes the page the visitor is looking at.
+ */
+const REVALIDATE: Record<ContentSectionKey, RevalidationTag[]> = {
+  HERO: ['home-page'],
+  ABOUT: ['about', 'home-page'],
+  LOCATION: ['location', 'home-page'],
+  FOOTER: ['footer', 'home-page'],
+  SETTINGS: ['home-page'],
+  SERVICES_HEADING: ['services', 'home-page'],
+  PLANS_HEADING: ['membership-plans', 'home-page'],
+  TESTIMONIALS_HEADING: ['testimonials', 'home-page'],
+  FAQ_HEADING: ['faq', 'home-page'],
+  VISIT_HEADING: ['location', 'home-page'],
+  CTA: ['home-page'],
+};
+
+const WEEKDAY_ORDER: Weekday[] = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+
+/**
+ * The website's content: what the public site reads, and what the CMS writes.
+ *
+ * ─── ONE CATALOGUE, NOT TWO ──────────────────────────────────────────────────
+ *
+ * `membership_plans` is both the public price card and the sellable plan. There
+ * is deliberately no separate marketing table: the failure mode of two is a card
+ * advertising one amount and a checkout charging another, and no test can catch
+ * it because both sides are "correct" on their own. The CMS edits the row the
+ * website renders and the row a purchase snapshots.
+ *
+ * Editing a price here does not touch a membership that has already been sold.
+ * `subscriptions` carries its own snapshot precisely so that this screen is safe
+ * to use.
+ *
+ * ─── PUBLIC READS ────────────────────────────────────────────────────────────
+ *
+ * Only `published` is ever served. A draft is not filtered out of the response,
+ * it is never read: the query selects `published`, so a section an administrator
+ * is still writing cannot leak by being briefly PUBLISHED-adjacent. A section
+ * that is not currently published is omitted from the payload entirely, which is
+ * what "hidden from the site" means.
+ */
+@Injectable()
+export class ContentService {
+  private readonly logger = new Logger(ContentService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly revalidation: RevalidationService,
+  ) {}
+
+  /* ======================================================================== */
+  /* Public read                                                              */
+  /* ======================================================================== */
+
+  async getPublicHome(): Promise<PublicHomeContentView> {
+    const [
+      sections,
+      services,
+      plans,
+      packages,
+      reviews,
+      faqs,
+      schedule,
+    ] = await Promise.all([
+      this.prisma.contentSection.findMany(),
+      this.prisma.service.findMany({
+        where: { status: 'PUBLISHED' },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+      }),
+      this.prisma.membershipPlan.findMany({
+        where: { status: 'PUBLISHED' },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        include: { currency: true },
+      }),
+      this.prisma.trainingPackage.findMany({
+        where: { status: 'PUBLISHED' },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        include: { currency: true },
+      }),
+      this.prisma.testimonial.findMany({
+        where: { status: 'PUBLISHED' },
+        orderBy: [{ position: 'asc' }, { submittedAt: 'asc' }],
+      }),
+      this.prisma.faq.findMany({
+        where: { status: 'PUBLISHED' },
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+      }),
+      this.prisma.openingSchedule.findFirst({
+        where: { isActive: true, status: 'PUBLISHED' },
+        include: { days: { include: { periods: { orderBy: { position: 'asc' } } } } },
+      }),
+    ]);
+
+    const byKey = new Map(sections.map((section) => [section.key, section]));
+    const published = (key: ContentSectionKey): unknown | undefined => {
+      const section = byKey.get(key);
+      if (!section || section.status !== 'PUBLISHED' || section.published === null) {
+        return undefined;
+      }
+      return section.published;
+    };
+
+    const settings = published('SETTINGS');
+    if (settings === undefined) {
+      // Without the site's identity there is no page to build. Said plainly,
+      // because the cause is almost always a database that has not had the
+      // content imported into it.
+      throw errors.notFound(
+        'published site settings (run `npm run content:bootstrap`)',
+      );
+    }
+
+    const planViews: PublicMembershipPlanView[] = plans.map((plan) => ({
+      id: plan.id,
+      period: toPlanPeriod(plan.period),
+      name: plan.name,
+      description: plan.description,
+      priceMinor: plan.priceMinor.toString(),
+      currencyCode: plan.currencyCode,
+      currencyExponent: plan.currency.exponent,
+      usdEquivalentDisplay:
+        plan.usdEquivalentDisplay === null ? null : plan.usdEquivalentDisplay.toFixed(2),
+      billingPeriod: plan.billingPeriod,
+      benefits: plan.benefits,
+      limitations: plan.limitations,
+      featured: plan.featured,
+      entitlementMode: plan.entitlementMode,
+      includedPerCycle: plan.includedPerCycle,
+      durationDays: plan.durationDays,
+      position: plan.position,
+    }));
+
+    const packageViews: PublicTrainingPackageView[] = packages.map((bundle) => ({
+      id: bundle.id,
+      name: bundle.name,
+      description: bundle.description,
+      sessions: bundle.sessions,
+      priceMinor: bundle.priceMinor.toString(),
+      currencyCode: bundle.currencyCode,
+      currencyExponent: bundle.currency.exponent,
+      billingPeriod: bundle.billingPeriod,
+      benefits: bundle.benefits,
+      position: bundle.position,
+    }));
+
+    const serviceViews: PublicServiceView[] = services.map((service) => ({
+      id: service.id,
+      title: service.title,
+      description: service.description,
+      icon: service.icon,
+      image: service.image,
+      position: service.position,
+    }));
+
+    const reviewViews: PublicTestimonialView[] = reviews.map((review) => ({
+      id: review.id,
+      // `reviewerPhone` and `reviewerName` are moderation data and are not part
+      // of this view at all — there is no field here to leak through.
+      name: review.name,
+      quote: review.quote,
+      role: review.role,
+      rating: review.rating,
+      position: review.position,
+    }));
+
+    const faqViews: PublicFaqView[] = faqs.map((faq) => ({
+      id: faq.id,
+      question: faq.question,
+      answer: faq.answer,
+      position: faq.position,
+    }));
+
+    const openingHours: PublicOpeningDayView[] = (schedule?.days ?? [])
+      .slice()
+      .sort((a, b) => WEEKDAY_ORDER.indexOf(a.weekday) - WEEKDAY_ORDER.indexOf(b.weekday))
+      .map((day) => ({
+        weekday: day.weekday,
+        closed: day.closed,
+        periods: day.periods.map((period) => ({
+          // "HH:MM". A wall-clock time with no date — the column is a Postgres
+          // TIME, so serialising it with a fabricated date would invent one.
+          opensAt: toClockTime(period.opensAt),
+          closesAt: toClockTime(period.closesAt),
+        })),
+      }));
+
+    const plansByPeriod: Record<'daily' | 'monthly', PublicMembershipPlanView[]> = {
+      daily: planViews.filter((plan) => plan.period === 'daily'),
+      monthly: planViews.filter((plan) => plan.period === 'monthly'),
+    };
+
+    const heading = (key: ContentSectionKey): Record<string, unknown> =>
+      (published(key) as Record<string, unknown> | undefined) ?? {};
+
+    return {
+      site: toSiteView(settings),
+      hero: published('HERO') ?? null,
+      about: published('ABOUT') ?? null,
+      services: { ...heading('SERVICES_HEADING'), items: serviceViews },
+      serviceItems: serviceViews,
+      memberships: {
+        ...heading('PLANS_HEADING'),
+        plans: plansByPeriod,
+        packages: {
+          title: (heading('PLANS_HEADING') as { packagesTitle?: unknown }).packagesTitle ?? null,
+          description:
+            (heading('PLANS_HEADING') as { packagesDescription?: unknown })
+              .packagesDescription ?? null,
+          items: packageViews,
+        },
+      },
+      plans: plansByPeriod,
+      packages: packageViews,
+      visit: {
+        ...heading('VISIT_HEADING'),
+        openingHours,
+        location: published('LOCATION') ?? {},
+      },
+      openingHours,
+      location: published('LOCATION') ?? {},
+      testimonials: { ...heading('TESTIMONIALS_HEADING'), items: reviewViews },
+      reviewItems: reviewViews,
+      cta: published('CTA') ?? null,
+      faq: { ...heading('FAQ_HEADING'), items: faqViews },
+      faqItems: faqViews,
+      footer: published('FOOTER') ?? null,
+    };
+  }
+
+  /* ======================================================================== */
+  /* Admin read                                                               */
+  /* ======================================================================== */
+
+  async getAdminContent(): Promise<AdminContentView> {
+    const [sections, services, plans, reviews, faqs, schedules] = await Promise.all([
+      this.prisma.contentSection.findMany(),
+      this.prisma.service.findMany({
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+      }),
+      this.prisma.membershipPlan.findMany({
+        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+        include: { currency: true },
+      }),
+      this.prisma.testimonial.findMany({
+        orderBy: [{ position: 'asc' }, { submittedAt: 'asc' }],
+      }),
+      this.prisma.faq.findMany({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
+      this.prisma.openingSchedule.findMany({
+        orderBy: { createdAt: 'asc' },
+        include: { days: { include: { periods: { orderBy: { position: 'asc' } } } } },
+      }),
+    ]);
+
+    const byKey = new Map(sections.map((section) => [section.key, section]));
+
+    const block = (key: ContentSectionKey): SectionBlockView => {
+      const section = byKey.get(key);
+      if (!section) {
+        // Every section is created by the content bootstrap. A missing one means
+        // the database has not been imported into, and saying so is more useful
+        // than rendering an editor that would write to nowhere.
+        throw errors.notFound(`content section ${key} (run \`npm run content:bootstrap\`)`);
+      }
+      return {
+        draft: section.draft,
+        published: section.published,
+        status: section.status,
+        updatedAt: section.updatedAt.toISOString(),
+        publishedAt: section.publishedAt?.toISOString() ?? null,
+      };
+    };
+
+    const headingOf = (key: ContentSectionKey): unknown => {
+      const section = byKey.get(key);
+      if (!section) {
+        throw errors.notFound(`content section ${key} (run \`npm run content:bootstrap\`)`);
+      }
+      return section.draft;
+    };
+
+    const serviceViews: ServiceItemView[] = services.map((service) => ({
+      id: service.id,
+      title: service.title,
+      description: service.description,
+      icon: service.icon,
+      image: service.image,
+      status: service.status,
+      position: service.position,
+      updatedAt: service.updatedAt.toISOString(),
+    }));
+
+    const planViews: MembershipPlanItemView[] = plans.map((plan) => ({
+      id: plan.id,
+      type: toPlanPeriod(plan.period),
+      name: plan.name,
+      description: plan.description,
+      price: toMajorUnits(plan.priceMinor, plan.currency.exponent),
+      currency: plan.currencyCode,
+      durationDays: plan.durationDays,
+      billingPeriod: plan.billingPeriod,
+      features: plan.benefits,
+      featured: plan.featured,
+      status: plan.status,
+      position: plan.position,
+      updatedAt: plan.updatedAt.toISOString(),
+    }));
+
+    const reviewViews: TestimonialItemView[] = reviews.map((review) => ({
+      id: review.id,
+      name: review.name,
+      quote: review.quote,
+      role: review.role,
+      rating: review.rating,
+      status: review.status,
+      source: review.source,
+      reviewerPhone: review.reviewerPhone,
+      submittedAt: review.submittedAt.toISOString(),
+      reviewedAt: review.reviewedAt?.toISOString() ?? null,
+      position: review.position,
+    }));
+
+    const faqViews: FaqItemView[] = faqs.map((faq) => ({
+      id: faq.id,
+      question: faq.question,
+      answer: faq.answer,
+      status: faq.status,
+      position: faq.position,
+      updatedAt: faq.updatedAt.toISOString(),
+    }));
+
+    const scheduleViews: OpeningScheduleView[] = schedules.map((schedule) => ({
+      id: schedule.id,
+      name: schedule.name,
+      days: schedule.days
+        .slice()
+        .sort((a, b) => WEEKDAY_ORDER.indexOf(a.weekday) - WEEKDAY_ORDER.indexOf(b.weekday))
+        .map((day) => ({
+          weekday: day.weekday,
+          closed: day.closed,
+          periods: day.periods.map((period) => ({
+            id: period.id,
+            opensAt: toClockTime(period.opensAt),
+            closesAt: toClockTime(period.closesAt),
+          })),
+        })),
+      active: schedule.isActive,
+      status: schedule.status,
+      updatedAt: schedule.updatedAt.toISOString(),
+    }));
+
+    return {
+      hero: block('HERO'),
+      about: block('ABOUT'),
+      location: block('LOCATION'),
+      footer: block('FOOTER'),
+      settings: block('SETTINGS'),
+      services: serviceViews,
+      plans: planViews,
+      testimonials: reviewViews,
+      faqs: faqViews,
+      schedules: scheduleViews,
+      servicesHeading: headingOf('SERVICES_HEADING'),
+      plansHeading: headingOf('PLANS_HEADING'),
+      testimonialsHeading: headingOf('TESTIMONIALS_HEADING'),
+      faqHeading: headingOf('FAQ_HEADING'),
+    };
+  }
+
+  /* ======================================================================== */
+  /* Singleton sections                                                       */
+  /* ======================================================================== */
+
+  async saveSection(
+    section: SingletonSection,
+    payload: HeroContentDto | AboutContentDto | LocationContentDto | FooterContentDto | SiteMetaDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    const key = SINGLETON_KEY[section];
+
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.contentSection.findUnique({ where: { key } });
+      if (!existing) throw errors.notFound(`content section ${key}`);
+
+      await tx.contentSection.update({
+        where: { key },
+        // The draft is replaced whole: this is the section's payload, and a
+        // merge would leave a field the editor removed still published.
+        data: { draft: json(payload), updatedById: actor.userId },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        // The section's identity IS its enum key; there is no uuid to record.
+        entityId: null,
+        subject: key,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    // Deliberately NOT revalidated: saving a draft does not change what the
+    // public site serves, and invalidating on every keystroke-save would throw
+    // away a warm cache for nothing.
+    return this.getAdminContent();
+  }
+
+  async publishSection(
+    section: SingletonSection,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    const key = SINGLETON_KEY[section];
+    const now = new Date();
+
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.contentSection.findUnique({ where: { key } });
+      if (!existing) throw errors.notFound(`content section ${key}`);
+
+      await tx.contentSection.update({
+        where: { key },
+        data: {
+          published: json(existing.draft),
+          status: 'PUBLISHED',
+          publishedAt: now,
+          updatedById: actor.userId,
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_PUBLISHED',
+        entity: 'CONTENT',
+        // The section's identity IS its enum key; there is no uuid to record.
+        entityId: null,
+        subject: key,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    // After the commit, never inside it.
+    await this.revalidation.request(REVALIDATE[key]);
+    return this.getAdminContent();
+  }
+
+  async unpublishSection(
+    section: SingletonSection,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    const key = SINGLETON_KEY[section];
+
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.contentSection.findUnique({ where: { key } });
+      if (!existing) throw errors.notFound(`content section ${key}`);
+
+      // HIDDEN, not DRAFT. The published snapshot is kept so republishing does
+      // not require the draft to have survived, and so the editor's "unpublished
+      // changes" comparison still means something.
+      await tx.contentSection.update({
+        where: { key },
+        data: { status: 'HIDDEN', updatedById: actor.userId },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_UNPUBLISHED',
+        entity: 'CONTENT',
+        // The section's identity IS its enum key; there is no uuid to record.
+        entityId: null,
+        subject: key,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE[key]);
+    return this.getAdminContent();
+  }
+
+  /**
+   * Saves a section heading.
+   *
+   * MERGES rather than replaces, unlike the singleton sections above. Two
+   * headings carry a field the heading editor has no control for — the services
+   * section's standfirst note, and the personal-training group's own title and
+   * description — and the public page renders both. Replacing the payload would
+   * silently delete them the first time an administrator edited the eyebrow.
+   */
+  async saveHeading(
+    key: HeadingKey,
+    heading: SectionHeadingDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    const sectionKey = HEADING_KEY[key];
+
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.contentSection.findUnique({ where: { key: sectionKey } });
+      if (!existing) throw errors.notFound(`content section ${sectionKey}`);
+
+      const current = (existing.draft ?? {}) as Record<string, unknown>;
+      const merged: Record<string, unknown> = { ...current };
+      for (const [field, value] of Object.entries(heading)) {
+        if (value !== undefined) merged[field] = value;
+      }
+
+      await tx.contentSection.update({
+        where: { key: sectionKey },
+        data: { draft: json(merged), updatedById: actor.userId },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: null,
+        subject: sectionKey,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* Services                                                                 */
+  /* ======================================================================== */
+
+  async createService(input: CreateServiceDto, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const last = await tx.service.findFirst({ orderBy: { position: 'desc' } });
+      const created = await tx.service.create({
+        data: {
+          title: json(input.title),
+          description: json(input.description),
+          icon: input.icon,
+          image: input.image === undefined ? undefined : json(input.image),
+          // DRAFT: a new card is not on the site until someone publishes it.
+          status: 'DRAFT',
+          position: (last?.position ?? -1) + 1,
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: created.id,
+        subject: input.title.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async updateService(
+    id: string,
+    patch: UpdateServiceDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.service.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('service');
+
+      await tx.service.update({
+        where: { id },
+        data: {
+          ...(patch.title ? { title: json(patch.title) } : {}),
+          ...(patch.description ? { description: json(patch.description) } : {}),
+          ...(patch.icon ? { icon: patch.icon } : {}),
+          ...(patch.image ? { image: json(patch.image) } : {}),
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: patch.title?.en ?? null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async setServiceStatus(
+    id: string,
+    status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.service.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('service');
+      await tx.service.update({ where: { id }, data: { status } });
+      await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
+    });
+
+    if (status === 'PUBLISHED' || status === 'HIDDEN' || status === 'ARCHIVED') {
+      await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
+    }
+    return this.getAdminContent();
+  }
+
+  async reorderServices(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
+    await this.reorder('service', orderedIds, actor);
+    await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* Membership plans                                                         */
+  /* ======================================================================== */
+
+  async createPlan(input: CreatePlanDto, actor: ContentActor): Promise<AdminContentView> {
+    const currency = await this.prisma.currency.findUnique({ where: { code: input.currency } });
+    if (!currency) {
+      // The amount has no meaning without a currency this system knows the
+      // exponent of, so the plan cannot be priced at all.
+      throw errors.validation({ currency: ['unknownCurrency'] });
+    }
+
+    if (input.entitlementMode === 'INCLUDED' && input.includedPerCycle === 0) {
+      throw errors.validation({ includedPerCycle: ['mustBePositive'] });
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const last = await tx.membershipPlan.findFirst({ orderBy: { position: 'desc' } });
+      const created = await tx.membershipPlan.create({
+        data: {
+          name: json(input.name),
+          description: json(input.description),
+          period: toPlanEnum(input.type),
+          durationDays: input.durationDays,
+          priceMinor: toMinorUnits(input.price, currency.exponent),
+          currencyCode: currency.code,
+          usdEquivalentDisplay: null,
+          entitlementMode: input.entitlementMode ?? 'PAY_PER_CLASS',
+          includedPerCycle:
+            (input.entitlementMode ?? 'PAY_PER_CLASS') === 'INCLUDED'
+              ? (input.includedPerCycle ?? null)
+              : null,
+          perClassPriceMinor: null,
+          benefits: json(input.features),
+          limitations: json(input.limitations ?? []),
+          billingPeriod: json(input.billingPeriod),
+          featured: input.featured,
+          status: 'DRAFT',
+          position: (last?.position ?? -1) + 1,
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: created.id,
+        subject: input.name.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async updatePlan(
+    id: string,
+    patch: UpdatePlanDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.membershipPlan.findUnique({
+        where: { id },
+        include: { currency: true },
+      });
+      if (!existing) throw errors.notFound('plan');
+
+      // Re-pricing in a different currency means the stored minor amount must be
+      // recomputed against the NEW exponent, or 55 would become 55 cents.
+      let priceMinor: bigint | undefined;
+      let currencyCode: string | undefined;
+      if (patch.currency !== undefined && patch.currency !== existing.currencyCode) {
+        const currency = await tx.currency.findUnique({ where: { code: patch.currency } });
+        if (!currency) throw errors.validation({ currency: ['unknownCurrency'] });
+        currencyCode = currency.code;
+        priceMinor = toMinorUnits(
+          patch.price ?? toMajorUnits(existing.priceMinor, existing.currency.exponent),
+          currency.exponent,
+        );
+      } else if (patch.price !== undefined) {
+        priceMinor = toMinorUnits(patch.price, existing.currency.exponent);
+      }
+
+      const nextMode = patch.entitlementMode ?? existing.entitlementMode;
+
+      await tx.membershipPlan.update({
+        where: { id },
+        data: {
+          ...(patch.name ? { name: json(patch.name) } : {}),
+          ...(patch.description ? { description: json(patch.description) } : {}),
+          ...(patch.type ? { period: toPlanEnum(patch.type) } : {}),
+          ...(patch.durationDays !== undefined ? { durationDays: patch.durationDays } : {}),
+          ...(priceMinor !== undefined ? { priceMinor } : {}),
+          ...(currencyCode !== undefined ? { currencyCode } : {}),
+          ...(patch.features ? { benefits: json(patch.features) } : {}),
+          ...(patch.limitations ? { limitations: json(patch.limitations) } : {}),
+          ...(patch.billingPeriod ? { billingPeriod: json(patch.billingPeriod) } : {}),
+          ...(patch.featured !== undefined ? { featured: patch.featured } : {}),
+          ...(patch.entitlementMode ? { entitlementMode: patch.entitlementMode } : {}),
+          // An allowance without the mode that gives it meaning is dropped
+          // rather than stored as a number nothing reads.
+          ...(patch.includedPerCycle !== undefined || patch.entitlementMode
+            ? {
+                includedPerCycle:
+                  nextMode === 'INCLUDED'
+                    ? (patch.includedPerCycle ?? existing.includedPerCycle)
+                    : null,
+              }
+            : {}),
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: patch.name?.en ?? null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    // A sold membership is untouched by this: it holds its own price, duration
+    // and entitlement snapshot from the moment it was bought.
+    return this.getAdminContent();
+  }
+
+  async setPlanStatus(
+    id: string,
+    status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.membershipPlan.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('plan');
+
+      if (status === 'PUBLISHED' && isEmptyJson(existing.billingPeriod)) {
+        // The plan card prints this label under the price. Publishing without it
+        // would put a blank line where "per month" belongs.
+        throw errors.validation({ billingPeriod: ['isNotEmpty'] });
+      }
+
+      await tx.membershipPlan.update({
+        where: { id },
+        data: {
+          status,
+          ...(status === 'PUBLISHED' && existing.publishedAt === null
+            ? { publishedAt: new Date() }
+            : {}),
+        },
+      });
+
+      await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
+    });
+
+    if (status !== 'DRAFT') {
+      await this.revalidation.request(REVALIDATE.PLANS_HEADING);
+    }
+    return this.getAdminContent();
+  }
+
+  async reorderPlans(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
+    await this.reorder('membershipPlan', orderedIds, actor);
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* FAQs                                                                     */
+  /* ======================================================================== */
+
+  async createFaq(input: CreateFaqDto, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const last = await tx.faq.findFirst({ orderBy: { position: 'desc' } });
+      const created = await tx.faq.create({
+        data: {
+          question: json(input.question),
+          answer: json(input.answer),
+          status: 'DRAFT',
+          position: (last?.position ?? -1) + 1,
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: created.id,
+        subject: input.question.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async updateFaq(id: string, patch: UpdateFaqDto, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.faq.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('faq');
+
+      await tx.faq.update({
+        where: { id },
+        data: {
+          ...(patch.question ? { question: json(patch.question) } : {}),
+          ...(patch.answer ? { answer: json(patch.answer) } : {}),
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: patch.question?.en ?? null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async setFaqStatus(
+    id: string,
+    status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.faq.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('faq');
+      await tx.faq.update({ where: { id }, data: { status } });
+      await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
+    });
+
+    if (status !== 'DRAFT') {
+      await this.revalidation.request(REVALIDATE.FAQ_HEADING);
+    }
+    return this.getAdminContent();
+  }
+
+  async reorderFaqs(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
+    await this.reorder('faq', orderedIds, actor);
+    await this.revalidation.request(REVALIDATE.FAQ_HEADING);
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* Reviews                                                                  */
+  /* ======================================================================== */
+
+  async createTestimonial(
+    input: CreateTestimonialDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const last = await tx.testimonial.findFirst({ orderBy: { position: 'desc' } });
+      const created = await tx.testimonial.create({
+        data: {
+          name: json(input.name),
+          quote: json(input.quote),
+          role: input.role === undefined ? undefined : json(input.role),
+          rating: input.rating ?? null,
+          // A review written by the desk is published on the desk's authority;
+          // a review arriving from a public form is a different path and still
+          // lands PENDING. There is no public submission form today.
+          status: 'PUBLISHED',
+          source: 'ADMIN',
+          reviewerPhone: input.reviewerPhone ?? null,
+          reviewedAt: new Date(),
+          position: (last?.position ?? -1) + 1,
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'TESTIMONIAL',
+        entityId: created.id,
+        subject: input.name.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.TESTIMONIALS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /**
+   * Approves a review that arrived from a public submission.
+   *
+   * Its own endpoint rather than a status write, because approval is the moment
+   * a member's words become public and it deserves its own line in the log.
+   */
+  async approveTestimonial(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.testimonial.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('review');
+
+      await tx.testimonial.update({
+        where: { id },
+        data: { status: 'PUBLISHED', reviewedAt: new Date() },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'TESTIMONIAL_APPROVED',
+        entity: 'TESTIMONIAL',
+        entityId: id,
+        subject: null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.TESTIMONIALS_HEADING);
+    return this.getAdminContent();
+  }
+
+  async setTestimonialStatus(
+    id: string,
+    status: 'PENDING' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.testimonial.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('review');
+
+      await tx.testimonial.update({
+        where: { id },
+        data: { status, reviewedAt: status === 'PENDING' ? existing.reviewedAt : new Date() },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: status === 'HIDDEN' ? 'TESTIMONIAL_HIDDEN' : 'CONTENT_SAVED',
+        entity: 'TESTIMONIAL',
+        entityId: id,
+        subject: null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.TESTIMONIALS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* Opening hours                                                            */
+  /* ======================================================================== */
+
+  async createSchedule(input: CreateScheduleDto, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const created = await tx.openingSchedule.create({
+        data: {
+          name: json(input.name),
+          // Never active on creation. The database allows exactly one active
+          // schedule, and a second one arriving active would collide with the
+          // first rather than error usefully.
+          isActive: false,
+          status: 'DRAFT',
+          days: {
+            create: WEEKDAY_ORDER.map((weekday) => ({ weekday, closed: false })),
+          },
+        },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: created.id,
+        subject: input.name.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async updateSchedule(
+    id: string,
+    patch: UpdateScheduleDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.openingSchedule.findUnique({
+        where: { id },
+        include: { days: true },
+      });
+      if (!existing) throw errors.notFound('opening schedule');
+
+      if (patch.name) {
+        await tx.openingSchedule.update({ where: { id }, data: { name: json(patch.name) } });
+      }
+
+      if (patch.days) {
+        for (const day of patch.days) {
+          const stored = existing.days.find((candidate) => candidate.weekday === day.weekday);
+          if (!stored) continue;
+
+          // Periods are replaced whole. A time block the editor removed must
+          // actually go, and a diff would leave it behind.
+          await tx.openingPeriod.deleteMany({ where: { dayId: stored.id } });
+          await tx.openingDay.update({
+            where: { id: stored.id },
+            data: {
+              closed: day.closed,
+              periods: day.closed
+                ? undefined
+                : {
+                    create: day.periods.map((period, index) => ({
+                      opensAt: toTimeOfDay(period.opensAt),
+                      closesAt: toTimeOfDay(period.closesAt),
+                      position: index,
+                    })),
+                  },
+            },
+          });
+        }
+      }
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: patch.name?.en ?? null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    // An inactive schedule changes nothing the public sees, so there is nothing
+    // to invalidate until it is activated.
+    return this.getAdminContent();
+  }
+
+  /**
+   * Makes one schedule the active one.
+   *
+   * Deactivation and activation are a single transaction because the database
+   * holds a partial unique index that allows only one active row — doing it in
+   * two steps would fail on the index rather than on the rule.
+   */
+  async activateSchedule(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.openingSchedule.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('opening schedule');
+
+      await tx.openingSchedule.updateMany({
+        where: { isActive: true, NOT: { id } },
+        data: { isActive: false },
+      });
+      await tx.openingSchedule.update({
+        where: { id },
+        data: { isActive: true, status: 'PUBLISHED' },
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_PUBLISHED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: 'opening schedule',
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.LOCATION);
+    return this.getAdminContent();
+  }
+
+  async deleteSchedule(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.openingSchedule.findUnique({ where: { id } });
+      if (!existing) throw errors.notFound('opening schedule');
+
+      if (existing.isActive) {
+        // Deleting the live schedule would leave the public page with no hours
+        // at all. Activate another first.
+        throw errors.invalidState({ reason: 'scheduleIsActive' });
+      }
+
+      await tx.openingSchedule.delete({ where: { id } });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_ARCHIVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: 'opening schedule',
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
+  /* Shared helpers                                                           */
+  /* ======================================================================== */
+
+  /**
+   * Rewrites a collection's positions from a complete, ordered id list.
+   *
+   * The list must be exactly the collection — no missing ids, no strangers —
+   * because a partial reorder would leave the untouched rows sharing a position
+   * with the moved ones, and "ordered by position" would then be decided by the
+   * database rather than by the person dragging the card.
+   */
+  private async reorder(
+    collection: 'service' | 'membershipPlan' | 'faq',
+    orderedIds: string[],
+    actor: ContentActor,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const existing =
+        collection === 'service'
+          ? await tx.service.findMany({ select: { id: true } })
+          : collection === 'membershipPlan'
+            ? await tx.membershipPlan.findMany({ select: { id: true } })
+            : await tx.faq.findMany({ select: { id: true } });
+
+      const known = new Set(existing.map((row) => row.id));
+      const unique = new Set(orderedIds);
+
+      if (unique.size !== orderedIds.length) {
+        throw errors.validation({ orderedIds: ['duplicateIds'] });
+      }
+      if (orderedIds.length !== known.size || orderedIds.some((id) => !known.has(id))) {
+        throw errors.validation({ orderedIds: ['mustListEveryItemExactlyOnce'] });
+      }
+
+      for (const [position, id] of orderedIds.entries()) {
+        if (collection === 'service') {
+          await tx.service.update({ where: { id }, data: { position } });
+        } else if (collection === 'membershipPlan') {
+          await tx.membershipPlan.update({ where: { id }, data: { position } });
+        } else {
+          await tx.faq.update({ where: { id }, data: { position } });
+        }
+      }
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: null,
+        subject: `reorder ${collection}`,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+  }
+
+  private statusAudit(
+    status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    entity: 'CONTENT' | 'TESTIMONIAL',
+    entityId: string,
+  ): {
+    action: 'CONTENT_PUBLISHED' | 'CONTENT_UNPUBLISHED' | 'CONTENT_ARCHIVED' | 'CONTENT_SAVED';
+    entity: 'CONTENT' | 'TESTIMONIAL';
+    entityId: string;
+  } {
+    const action =
+      status === 'PUBLISHED'
+        ? 'CONTENT_PUBLISHED'
+        : status === 'HIDDEN'
+          ? 'CONTENT_UNPUBLISHED'
+          : status === 'ARCHIVED'
+            ? 'CONTENT_ARCHIVED'
+            : 'CONTENT_SAVED';
+    return { action, entity, entityId };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Money and time                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A validated DTO, as the plain object a JSON column stores.
+ *
+ * The global ValidationPipe hands the handler an INSTANCE of the DTO class, and
+ * a class instance is not what a `Json` column takes — nor what should be
+ * stored, since a class carries a prototype that survives neither a round trip
+ * nor a schema change. `instanceToPlain` drops it and keeps only the validated
+ * fields, including recursively for nested lists like a plan's features.
+ */
+function json(value: unknown): Prisma.InputJsonValue {
+  return instanceToPlain(value) as Prisma.InputJsonValue;
+}
+
+/**
+ * The column's enum, from the site's vocabulary.
+ *
+ * `membership_plans.period` is DAILY/MONTHLY; every screen and every public type
+ * says "daily"/"monthly". The translation lives here and in `toPlanPeriod`
+ * below, and nowhere else — a DTO that accepted the enum spelling would push
+ * the database's vocabulary out to the browser.
+ */
+function toPlanEnum(type: 'daily' | 'monthly'): MembershipPeriod {
+  return type === 'daily' ? 'DAILY' : 'MONTHLY';
+}
+
+function toPlanPeriod(period: MembershipPeriod): 'daily' | 'monthly' {
+  return period === 'DAILY' ? 'daily' : 'monthly';
+}
+
+/**
+ * Major units to minor, using the currency's exponent.
+ *
+ * `Math.round` is not cosmetic: 10.67 × 100 is 1067.0000000000002 in binary
+ * floating point, and truncating it would charge a cent less than the card
+ * showed. The exponent comes from the currency table, so the same function
+ * prices LBP (exponent 0) and USD (exponent 2) correctly without a special case.
+ */
+function toMinorUnits(major: number, exponent: number): bigint {
+  return BigInt(Math.round(major * 10 ** exponent));
+}
+
+/** Minor units back to the number the form shows. Exact for these magnitudes. */
+function toMajorUnits(minor: bigint, exponent: number): number {
+  return Number(minor) / 10 ** exponent;
+}
+
+/**
+ * True for the JSON object with no keys.
+ *
+ * `billing_period` is NOT NULL with an empty-object default, because the
+ * migration that added it could not know the existing rows' labels. This is how
+ * a row still holding that sentinel is recognised — a null check would never
+ * fire.
+ */
+function isEmptyJson(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  );
+}
+
+/**
+ * A Postgres TIME, as "HH:MM".
+ *
+ * Prisma materialises a TIME on the epoch date, so the date part is an artefact
+ * and must not be serialised — the site wants a wall-clock time, not an instant.
+ */
+function toClockTime(value: Date): string {
+  return `${String(value.getUTCHours()).padStart(2, '0')}:${String(value.getUTCMinutes()).padStart(2, '0')}`;
+}
+
+/** "HH:MM" back to the epoch-dated Date a TIME column expects. */
+function toTimeOfDay(value: string): Date {
+  const [hours, minutes] = value.split(':').map((part) => Number(part));
+  return new Date(Date.UTC(1970, 0, 1, hours ?? 0, minutes ?? 0, 0, 0));
+}
+
+/**
+ * The SETTINGS payload, reshaped into the site's `SiteContent`.
+ *
+ * The row stores `seoTitle` / `seoDescription` / `seoImage` because that is what
+ * the settings screen edits; the page reads a nested `seo` object. The rename
+ * happens here, once.
+ */
+function toSiteView(settings: unknown): Record<string, unknown> {
+  const source = (settings ?? {}) as Record<string, unknown>;
+  return {
+    name: source['name'] ?? null,
+    descriptor: source['descriptor'] ?? null,
+    preview: source['preview'] ?? true,
+    previewLabel: source['previewLabel'] ?? null,
+    navigation: source['navigation'] ?? [],
+    navigationAction: source['navigationAction'] ?? null,
+    seo: {
+      title: source['seoTitle'] ?? '',
+      description: source['seoDescription'] ?? '',
+      image: source['seoImage'] ?? undefined,
+    },
+  };
+}

@@ -1,18 +1,35 @@
 import { assertAdminPassword } from '../prisma/seed';
 
 /**
- * The production bootstrap must not be able to stand up a predictable
- * administrator account.
+ * The administrator password guard.
  *
- * The admin has full authority over payments, member data and the website, and
- * there is no second factor unless TOTP is configured — so a guessable password
- * is the whole security boundary.
+ * ─── WHAT THIS POLICY IS NOW ─────────────────────────────────────────────────
+ *
+ * Both environments enforce the same rule: refuse a well-known default, and
+ * refuse anything shorter than 8 characters.
+ *
+ * It used to be stricter — 16 characters and two character classes in
+ * production, 12 in development, with `12345678` on the denylist. All of that
+ * was lowered on the operator's explicit instruction so the documented
+ * administrator credentials work in every environment.
+ *
+ * This suite therefore asserts the policy that EXISTS, not the one that would be
+ * better. It is worth being plain that the admin has full authority over
+ * payments, member data and the website, and there is no second factor unless
+ * TOTP is configured — so this guard, weak as it now is, is the whole security
+ * boundary. A future reader should not mistake these passing tests for evidence
+ * that the account is well protected.
+ *
+ * The cases that pinned the stricter behaviour are kept below, marked, so
+ * reinstating it fails loudly here rather than silently in production.
  */
 describe('admin password policy', () => {
-  describe('production', () => {
+  describe.each([
+    ['production'],
+    ['development'],
+  ])('%s', (env) => {
     it.each([
       'password',
-      'Password123',
       'admin',
       'admin123',
       'changeme',
@@ -25,38 +42,38 @@ describe('admin password policy', () => {
       'letmein',
       'welcome1',
       'qwerty123',
-    ])('refuses the well-known default %p', (candidate) => {
-      expect(() => assertAdminPassword(candidate, 'production')).toThrow(/well-known default/i);
+    ])('still refuses the well-known default %p', (candidate) => {
+      expect(() => assertAdminPassword(candidate, env)).toThrow(/well-known default/i);
     });
 
-    it('refuses anything shorter than 16 characters', () => {
-      expect(() => assertAdminPassword('Sh0rt!Pass', 'production')).toThrow(/at least 16/i);
+    it('refuses anything shorter than 8 characters', () => {
+      expect(() => assertAdminPassword('Ab1!xyz', env)).toThrow(/at least 8/i);
     });
 
-    it('refuses a single character class', () => {
-      expect(() => assertAdminPassword('abcdefghijklmnopqrst', 'production')).toThrow(
-        /character classes/i,
-      );
+    it('accepts a password of exactly 8 characters', () => {
+      expect(() => assertAdminPassword('Abc12345', env)).not.toThrow();
     });
 
     it('accepts a strong, unique secret', () => {
-      expect(() =>
-        assertAdminPassword('Nadi-2026-Kh0ury!x7', 'production'),
-      ).not.toThrow();
+      expect(() => assertAdminPassword('Nadi-2026-Kh0ury!x7', env)).not.toThrow();
     });
   });
 
-  describe('development', () => {
-    it('still refuses the obvious defaults', () => {
-      expect(() => assertAdminPassword('password', 'development')).toThrow(/well-known default/i);
-    });
+  /**
+   * The credentials the deployment documents. These pass because the policy was
+   * lowered to let them — an assertion of the decision, not an endorsement of
+   * it. If the stricter policy is reinstated, these two fail first, which is the
+   * point: the change should not be able to slip through unnoticed.
+   */
+  it('accepts the documented administrator password in every environment', () => {
+    expect(() => assertAdminPassword('12345678', 'production')).not.toThrow();
+    expect(() => assertAdminPassword('12345678', 'development')).not.toThrow();
+  });
 
-    it('requires at least 12 characters', () => {
-      expect(() => assertAdminPassword('abc123456', 'development')).toThrow(/at least 12/i);
-    });
-
-    it('accepts a reasonable local password', () => {
-      expect(() => assertAdminPassword('local-dev-pass-1', 'development')).not.toThrow();
-    });
+  it('no longer enforces a length floor above 8, or a character-class rule', () => {
+    // Both were removed with the policy change. Asserted so that reinstating
+    // either is a deliberate edit here as well as there.
+    expect(() => assertAdminPassword('abcdefgh', 'production')).not.toThrow();
+    expect(() => assertAdminPassword('12345678', 'production')).not.toThrow();
   });
 });

@@ -11,7 +11,7 @@
     "build": "nest build",
     "start": "nest start",
     "start:dev": "nest start --watch",
-    "start:prod": "node dist/main",
+    "start:prod": "node dist/src/main",
     "typecheck": "tsc --noEmit",
     "lint": "eslint \"{src,test}/**/*.ts\"",
     "format": "prettier --write \"{src,test,prisma}/**/*.{ts,prisma}\"",
@@ -24,6 +24,9 @@
     "migrate:status": "prisma migrate status",
     "migrate:reset": "prisma migrate reset",
     "db:seed": "tsx prisma/seed.ts",
+    "content:bootstrap": "tsx prisma/content-bootstrap.ts",
+    "db:backup": "bash scripts/db-backup.sh",
+    "db:restore": "bash scripts/db-restore.sh",
 
     "test": "jest",
     "test:watch": "jest --watch",

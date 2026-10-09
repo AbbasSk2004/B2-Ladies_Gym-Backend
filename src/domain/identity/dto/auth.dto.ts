@@ -161,3 +161,40 @@ export class AdminSignInDto {
   @Matches(/^\d{6}$/, { message: 'isTotp' })
   totp?: string;
 }
+
+/**
+ * The administrator's own details.
+ *
+ * Three fields, because that is what the admin has: one typed name, an email,
+ * and a phone. The member form's first/father/family split is a member concern —
+ * the desk knows a member's family name, and nobody needs the administrator's.
+ *
+ * `name` is stored in `display_name`, the column the schema reserves for "a
+ * single typed name is all that is known". Writing it into `first_name` instead
+ * would mean splitting a string on a space to fill three columns that nothing
+ * reads separately.
+ */
+export class UpdateAdminProfileDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Length(2, 160)
+  name?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(254)
+  @IsEmail({}, { message: 'isEmail' })
+  email?: string;
+
+  /**
+   * Her phone is the administrator's sign-in identity, so it is re-normalised
+   * and checked for a clash like any other identity change.
+   */
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Matches(/^[+]?[\d\s()\-.]{6,20}$/, { message: 'isPhone' })
+  phone?: string;
+}

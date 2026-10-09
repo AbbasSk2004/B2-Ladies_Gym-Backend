@@ -281,6 +281,14 @@ enum ContentSectionKey {
   PLANS_HEADING
   TESTIMONIALS_HEADING
   FAQ_HEADING
+  /// The public "visit" section's heading (eyebrow / title / description).
+  ///
+  /// It is a section of its own rather than a key inside LOCATION because the
+  /// admin's location screen saves the LOCATION payload whole: folding the
+  /// heading in would mean every save of the address silently dropped it.
+  VISIT_HEADING
+  /// The public call-to-action block between the reviews and the FAQ.
+  CTA
 }
 
 enum ServiceIcon {
@@ -424,10 +432,11 @@ model Currency {
   rateAsOf    DateTime? @map("rate_as_of") @db.Timestamptz(6)
   updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  plans         MembershipPlan[]
-  subscriptions Subscription[]
-  payments      Payment[]
-  sessions      ClassSession[]
+  plans            MembershipPlan[]
+  trainingPackages TrainingPackage[]
+  subscriptions    Subscription[]
+  payments         Payment[]
+  sessions         ClassSession[]
 
   @@map("currencies")
 }
@@ -440,14 +449,14 @@ model Currency {
 /// which application they may use, and an active session carries an audience
 /// that must match.
 model User {
-  id         String     @id @default(uuid(7)) @db.Uuid
-  role       UserRole
-  firstName  String     @map("first_name") @db.VarChar(80)
-  fatherName String     @map("father_name") @db.VarChar(80)
-  familyName String     @map("family_name") @db.VarChar(80)
+  id          String   @id @default(uuid(7)) @db.Uuid
+  role        UserRole
+  firstName   String   @map("first_name") @db.VarChar(80)
+  fatherName  String   @map("father_name") @db.VarChar(80)
+  familyName  String   @map("family_name") @db.VarChar(80)
   /// Set only where a single typed name is all that is known — the desk records
   /// "Layla Haddad" as one string. Never re-parsed into the parts.
-  displayName String?   @map("display_name") @db.VarChar(160)
+  displayName String?  @map("display_name") @db.VarChar(160)
 
   /// Optional by design. A member can hold a complete account without one; she
   /// may add it later from her profile. Admins always have one.
@@ -458,10 +467,10 @@ model User {
   emailNormalized String? @unique @map("email_normalized") @db.VarChar(254)
 
   /// The member's identity. Required for everyone.
-  phone           String  @db.VarChar(32)
+  phone           String @db.VarChar(32)
   /// E.164. The unique constraint that prevents a duplicate account lives here,
   /// replacing the frontend's read-then-write duplicate check.
-  phoneNormalized String  @unique @map("phone_normalized") @db.VarChar(20)
+  phoneNormalized String @unique @map("phone_normalized") @db.VarChar(20)
 
   status    UserStatus @default(ACTIVE)
   createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -471,13 +480,13 @@ model User {
   member                Member?
   sessions              Session[]
   resetCodes            PasswordResetCode[]
-  auditEntries          AuditLog[]         @relation("AuditActor")
-  approvedSubscriptions Subscription[]     @relation("ApprovedBy")
-  settledPayments       Payment[]          @relation("SettledBy")
-  recordedAttendance    Attendance[]       @relation("RecordedBy")
-  lockerAssignmentsMade LockerAssignment[] @relation("AssignedBy")
-  lockerReleasesMade    LockerAssignment[] @relation("ReleasedBy")
-  contentEdits          ContentSection[]   @relation("ContentUpdatedBy")
+  auditEntries          AuditLog[]          @relation("AuditActor")
+  approvedSubscriptions Subscription[]      @relation("ApprovedBy")
+  settledPayments       Payment[]           @relation("SettledBy")
+  recordedAttendance    Attendance[]        @relation("RecordedBy")
+  lockerAssignmentsMade LockerAssignment[]  @relation("AssignedBy")
+  lockerReleasesMade    LockerAssignment[]  @relation("ReleasedBy")
+  contentEdits          ContentSection[]    @relation("ContentUpdatedBy")
 
   @@index([role, status])
   @@index([familyName, firstName])
@@ -494,9 +503,9 @@ model Credential {
   passwordHash String @map("password_hash") @db.VarChar(255)
   /// "argon2id". Stored per row so parameters can be raised later and old
   /// hashes upgraded on next successful sign-in without invalidating anyone.
-  algo   String  @default("argon2id") @db.VarChar(32)
+  algo         String @default("argon2id") @db.VarChar(32)
   /// Serialized Argon2 parameters as used for THIS hash.
-  params Json?
+  params       Json?
 
   mustChangePassword Boolean   @default(false) @map("must_change_password")
   passwordChangedAt  DateTime? @map("password_changed_at") @db.Timestamptz(6)
@@ -615,8 +624,8 @@ model MembershipPlan {
   period       MembershipPeriod
   durationDays Int              @map("duration_days")
 
-  priceMinor   BigInt @map("price_minor") @db.BigInt
-  currencyCode String @map("currency_code") @db.VarChar(3)
+  priceMinor   BigInt   @map("price_minor") @db.BigInt
+  currencyCode String   @map("currency_code") @db.VarChar(3)
   currency     Currency @relation(fields: [currencyCode], references: [code])
 
   /// Display label only. Never a transaction amount, never summed.
@@ -630,6 +639,11 @@ model MembershipPlan {
 
   benefits    Json
   limitations Json
+
+  /// The localized period label the price card prints under the amount —
+  /// "per month", "per visit", "لنصف شهر". Content, not arithmetic: it never
+  /// takes part in a calculation and is never derived from `durationDays`.
+  billingPeriod Json @default("{}") @map("billing_period")
 
   featured Boolean       @default(false)
   status   ContentStatus @default(DRAFT)
@@ -645,6 +659,43 @@ model MembershipPlan {
   @@map("membership_plans")
 }
 
+/// A personal-training bundle advertised on the public website, sold by the
+/// session rather than by the month.
+///
+/// DELIBERATELY NOT SELLABLE. There is no relation to `Subscription` and no
+/// checkout path, because the gym does not sell these online — the public card
+/// sends the visitor to the enquiry anchor (`#location`). The table exists so
+/// the website's real prices live in one place with the rest of the content,
+/// not so a purchase flow can be invented for something the domain cannot sell.
+///
+/// Creating one is a schema change plus a checkout design, not a CMS toggle.
+model TrainingPackage {
+  id          String @id @default(uuid(7)) @db.Uuid
+  name        Json
+  description Json
+
+  /// How many one-to-one sessions the bundle contains.
+  sessions Int
+
+  priceMinor   BigInt   @map("price_minor") @db.BigInt
+  currencyCode String   @map("currency_code") @db.VarChar(3)
+  currency     Currency @relation(fields: [currencyCode], references: [code])
+
+  billingPeriod Json @default("{}") @map("billing_period")
+  benefits      Json
+
+  status   ContentStatus @default(DRAFT)
+  position Int           @default(0)
+
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
+
+  // [INVARIANT] CHECK: sessions > 0 AND price_minor >= 0
+  @@index([status, position])
+  @@map("training_packages")
+}
+
 // =============================================================================
 // MEMBERSHIPS
 // =============================================================================
@@ -652,26 +703,26 @@ model MembershipPlan {
 /// A purchased membership period. Every value needed to reconstruct what the
 /// member bought is snapshotted at purchase; the plan row is not read again.
 model Subscription {
-  id       String @id @default(uuid(7)) @db.Uuid
-  memberId String @map("member_id") @db.Uuid
-  member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
-  planId   String @map("plan_id") @db.Uuid
+  id       String         @id @default(uuid(7)) @db.Uuid
+  memberId String         @map("member_id") @db.Uuid
+  member   Member         @relation(fields: [memberId], references: [id], onDelete: Restrict)
+  planId   String         @map("plan_id") @db.Uuid
   plan     MembershipPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
 
   // ---- snapshot: frozen at purchase, never rewritten by a plan edit ----
-  planNameSnapshot       Json   @map("plan_name_snapshot")
-  priceAtPurchaseMinor   BigInt @map("price_at_purchase_minor") @db.BigInt
-  currencyAtPurchaseCode String @map("currency_at_purchase_code") @db.VarChar(3)
+  planNameSnapshot       Json     @map("plan_name_snapshot")
+  priceAtPurchaseMinor   BigInt   @map("price_at_purchase_minor") @db.BigInt
+  currencyAtPurchaseCode String   @map("currency_at_purchase_code") @db.VarChar(3)
   currency               Currency @relation(fields: [currencyAtPurchaseCode], references: [code])
-  durationDaysAtPurchase Int    @map("duration_days_at_purchase")
+  durationDaysAtPurchase Int      @map("duration_days_at_purchase")
   /// The full entitlement, so a plan that later changes its class allowance
   /// cannot alter what this period granted.
-  entitlementSnapshot    Json   @map("entitlement_snapshot")
+  entitlementSnapshot    Json     @map("entitlement_snapshot")
 
   status      MembershipStatus
-  requestedAt DateTime @default(now()) @map("requested_at") @db.Timestamptz(6)
-  startsAt    DateTime? @map("starts_at") @db.Timestamptz(6)
-  endsAt      DateTime? @map("ends_at") @db.Timestamptz(6)
+  requestedAt DateTime         @default(now()) @map("requested_at") @db.Timestamptz(6)
+  startsAt    DateTime?        @map("starts_at") @db.Timestamptz(6)
+  endsAt      DateTime?        @map("ends_at") @db.Timestamptz(6)
 
   approvedAt   DateTime? @map("approved_at") @db.Timestamptz(6)
   approvedById String?   @map("approved_by_id") @db.Uuid
@@ -714,16 +765,16 @@ model Payment {
   method  PaymentMethod?
   status  PaymentStatus
 
-  amountMinor  BigInt @map("amount_minor") @db.BigInt
-  currencyCode String @map("currency_code") @db.VarChar(3)
+  amountMinor  BigInt   @map("amount_minor") @db.BigInt
+  currencyCode String   @map("currency_code") @db.VarChar(3)
   currency     Currency @relation(fields: [currencyCode], references: [code])
 
-  subscriptionId String?         @map("subscription_id") @db.Uuid
-  subscription   Subscription?   @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
-  enrollmentId   String?         @map("enrollment_id") @db.Uuid
+  subscriptionId String?          @map("subscription_id") @db.Uuid
+  subscription   Subscription?    @relation(fields: [subscriptionId], references: [id], onDelete: Restrict)
+  enrollmentId   String?          @map("enrollment_id") @db.Uuid
   enrollment     ClassEnrollment? @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
 
-  provider String? @db.VarChar(32)
+  provider          String? @db.VarChar(32)
   /// Provider-side reference. Unique per provider when present — Prisma's
   /// @unique on a nullable column already permits many NULLs in PostgreSQL.
   providerReference String? @unique @map("provider_reference") @db.VarChar(128)
@@ -827,10 +878,10 @@ model PaymentEvent {
 
 /// Individual sessions a coach publishes. No recurring-timetable model.
 model ClassSession {
-  id          String  @id @default(uuid(7)) @db.Uuid
+  id          String @id @default(uuid(7)) @db.Uuid
   title       Json
   description Json
-  coachLabel  Json    @map("coach_label")
+  coachLabel  Json   @map("coach_label")
   location    Json?
 
   startsAt           DateTime @map("starts_at") @db.Timestamptz(6)
@@ -843,8 +894,8 @@ model ClassSession {
   status ClassSessionStatus @default(DRAFT)
 
   /// Charged only to a member whose plan does not already cover the class.
-  priceMinor   BigInt @map("price_minor") @db.BigInt
-  currencyCode String @map("currency_code") @db.VarChar(3)
+  priceMinor   BigInt   @map("price_minor") @db.BigInt
+  currencyCode String   @map("currency_code") @db.VarChar(3)
   currency     Currency @relation(fields: [currencyCode], references: [code])
 
   notes String? @db.Text
@@ -879,7 +930,7 @@ model ClassEnrollment {
   /// Whether the member's own entitlement covered the class, decided when the
   /// place is requested and re-checked at confirmation. It describes the *fee*,
   /// never the place, which is why it does not touch `status`.
-  coveredByPlan Boolean @map("covered_by_plan")
+  coveredByPlan Boolean          @map("covered_by_plan")
   source        EnrollmentSource
 
   requestedAt DateTime  @default(now()) @map("requested_at") @db.Timestamptz(6)
@@ -912,8 +963,8 @@ model Attendance {
   memberId String @map("member_id") @db.Uuid
   member   Member @relation(fields: [memberId], references: [id], onDelete: Restrict)
 
-  checkedInAt  DateTime  @default(now()) @map("checked_in_at") @db.Timestamptz(6)
-  checkedOutAt DateTime? @map("checked_out_at") @db.Timestamptz(6)
+  checkedInAt    DateTime      @default(now()) @map("checked_in_at") @db.Timestamptz(6)
+  checkedOutAt   DateTime?     @map("checked_out_at") @db.Timestamptz(6)
   /// Set when the visit was for a class rather than an open-gym session.
   classSessionId String?       @map("class_session_id") @db.Uuid
   classSession   ClassSession? @relation(fields: [classSessionId], references: [id], onDelete: SetNull)
@@ -1009,10 +1060,10 @@ model WorkoutDay {
   planId String      @map("plan_id") @db.Uuid
   plan   WorkoutPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
 
-  weekday Weekday
+  weekday  Weekday
   /// What the member calls it: "Lower body", "Push".
-  title    String @db.VarChar(120)
-  position Int    @default(0)
+  title    String  @db.VarChar(120)
+  position Int     @default(0)
 
   exercises Exercise[]
 
@@ -1072,11 +1123,11 @@ model Notification {
   memberId String @map("member_id") @db.Uuid
   member   Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
 
-  type NotificationType
-  data Json
+  type      NotificationType
+  data      Json
   /// What makes this notification unique for its type — a subscription id, a
   /// session id, or a date bucket.
-  dedupeKey String @map("dedupe_key") @db.VarChar(128)
+  dedupeKey String           @map("dedupe_key") @db.VarChar(128)
 
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   readAt    DateTime? @map("read_at") @db.Timestamptz(6)

@@ -7,15 +7,25 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
 import { errors } from '../../core/errors/app-error';
+import { resolvePage, type Page } from '../../core/http/pagination';
 import { MembersService } from '../members/members.service';
-import { AdminCreateMembershipDto, RequestMembershipDto } from '../members/dto/member.dto';
-import { MembershipsService, type SubscriptionView } from './memberships.service';
+import {
+  AdminCreateMembershipDto,
+  AdminSubscriptionQueryDto,
+  RequestMembershipDto,
+} from '../members/dto/member.dto';
+import {
+  MembershipsService,
+  type AdminSubscriptionView,
+  type SubscriptionView,
+} from './memberships.service';
 
 function actorFrom(user: SessionUser, req: Request) {
   return {
@@ -100,6 +110,27 @@ export class AdminMembershipsController {
     private readonly memberships: MembershipsService,
     private readonly members: MembersService,
   ) {}
+
+  /**
+   * Every subscription, newest first.
+   *
+   * Paginated and filterable by status and member, because this is the one
+   * collection that grows without bound — one row per period each member has
+   * ever bought. The frontend's local store could hold the whole history; a
+   * database that has been running for three years cannot hand it to a browser
+   * in one response.
+   */
+  @Get('subscriptions')
+  async list(@Query() query: AdminSubscriptionQueryDto): Promise<Page<AdminSubscriptionView>> {
+    const { page, pageSize, skip } = resolvePage(query);
+    return this.memberships.listAll({
+      page,
+      pageSize,
+      skip,
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.memberId ? { memberId: query.memberId } : {}),
+    });
+  }
 
   @Post('subscriptions')
   @HttpCode(HttpStatus.CREATED)
