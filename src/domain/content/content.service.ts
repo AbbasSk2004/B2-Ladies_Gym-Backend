@@ -11,6 +11,7 @@ import type {
   CreateScheduleDto,
   CreateServiceDto,
   CreateTestimonialDto,
+  CtaContentDto,
   FooterContentDto,
   HeadingKey,
   HeroContentDto,
@@ -56,6 +57,7 @@ const SINGLETON_KEY: Record<SingletonSection, ContentSectionKey> = {
   location: 'LOCATION',
   footer: 'FOOTER',
   settings: 'SETTINGS',
+  cta: 'CTA',
 };
 
 /** Maps a heading's name onto the row that stores it. */
@@ -424,6 +426,7 @@ export class ContentService {
     return {
       hero: block('HERO'),
       about: block('ABOUT'),
+      cta: block('CTA'),
       location: block('LOCATION'),
       footer: block('FOOTER'),
       settings: block('SETTINGS'),
@@ -445,7 +448,13 @@ export class ContentService {
 
   async saveSection(
     section: SingletonSection,
-    payload: HeroContentDto | AboutContentDto | LocationContentDto | FooterContentDto | SiteMetaDto,
+    payload:
+      | HeroContentDto
+      | AboutContentDto
+      | LocationContentDto
+      | FooterContentDto
+      | SiteMetaDto
+      | CtaContentDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
     const key = SINGLETON_KEY[section];

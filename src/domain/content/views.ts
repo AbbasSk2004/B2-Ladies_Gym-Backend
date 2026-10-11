@@ -217,6 +217,7 @@ export interface OpeningScheduleView {
 export interface AdminContentView {
   hero: SectionBlockView;
   about: SectionBlockView;
+  cta: SectionBlockView;
   location: SectionBlockView;
   footer: SectionBlockView;
   settings: SectionBlockView;

@@ -24,6 +24,7 @@ import {
   CreateScheduleDto,
   CreateServiceDto,
   CreateTestimonialDto,
+  CtaContentDto,
   FooterContentDto,
   HEADING_KEYS,
   HeroContentDto,
@@ -129,6 +130,16 @@ export class AdminContentController {
     @Req() req: Request,
   ): Promise<AdminContentView> {
     return this.content.saveSection('settings', body, actorFrom(user, req));
+  }
+
+  @Put('cta')
+  @HttpCode(HttpStatus.OK)
+  async saveCta(
+    @Body() body: CtaContentDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.saveSection('cta', body, actorFrom(user, req));
   }
 
   /**

@@ -138,6 +138,31 @@ export class HeroContentDto {
   image?: ContentImageDto;
 }
 
+/**
+ * The call-to-action band between the reviews and the FAQ.
+ *
+ * A headline, one sentence of persuasion and a button. `quote` keeps its line
+ * breaks: the site renders it with `whitespace-pre-line`, so a line the
+ * administrator breaks is a line the site breaks.
+ */
+export class CtaContentDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  eyebrow!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  quote!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentActionDto)
+  action!: ContentActionDto;
+}
+
 export class AboutContentDto {
   @ValidateNested()
   @Type(() => ContentTextDto)
@@ -299,7 +324,14 @@ export class SectionHeadingDto {
 }
 
 /** Which sections exist once. Used for the publish/unpublish routes. */
-export const SINGLETON_SECTIONS = ['hero', 'about', 'location', 'footer', 'settings'] as const;
+export const SINGLETON_SECTIONS = [
+  'hero',
+  'about',
+  'location',
+  'footer',
+  'settings',
+  'cta',
+] as const;
 export type SingletonSection = (typeof SINGLETON_SECTIONS)[number];
 
 export class SingletonSectionParamDto {

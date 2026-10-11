@@ -115,6 +115,59 @@ describe('website CMS and content import (integration)', () => {
       expect(afterPublish.body.hero.footnote.en).toBe('DRAFT FOOTNOTE');
     });
 
+    it('does the same for the call to action, line breaks and all', async () => {
+      // The CTA is the one section whose headline is deliberately multi-line:
+      // the site renders it with `whitespace-pre-line`, so a line the
+      // administrator breaks is a line the visitor sees. Publishing has to carry
+      // those breaks through JSON, PostgreSQL and the API without flattening
+      // them, which is why this asserts the quote and not only the eyebrow.
+      const view = await asAdmin('get', '/admin/content');
+      expect(view.status).toBe(200);
+      expect(view.body.cta.draft.eyebrow.en).toBe('THIS IS YOUR MOMENT');
+      expect(view.body.cta.published.eyebrow.en).toBe('THIS IS YOUR MOMENT');
+
+      // Edit the draft only. The public page must not move.
+      const save = await asAdmin('put', '/admin/content/cta').send({
+        eyebrow: { en: 'DRAFT EYEBROW', ar: 'مسودة' },
+        quote: { en: 'Line one.\nLine two.', ar: 'سطر أول.\nسطر ثانٍ.' },
+        description: { en: 'Draft description.', ar: 'وصف المسودة.' },
+        action: { label: { en: 'Go', ar: 'اذهب' }, href: '#memberships' },
+      });
+      expect(save.status).toBe(200);
+      expect(save.body.cta.draft.eyebrow.en).toBe('DRAFT EYEBROW');
+      expect(save.body.cta.published.eyebrow.en).toBe('THIS IS YOUR MOMENT');
+
+      const duringDraft = await publicHome();
+      expect(JSON.stringify(duringDraft.body)).not.toContain('DRAFT EYEBROW');
+      expect(duringDraft.body.cta.eyebrow.en).toBe('THIS IS YOUR MOMENT');
+
+      // Publishing is what makes it visible.
+      const publish = await asAdmin('post', '/admin/content/sections/cta/publish');
+      expect(publish.status).toBe(200);
+      expect(publish.body.cta.status).toBe('PUBLISHED');
+
+      const afterPublish = await publicHome();
+      expect(afterPublish.body.cta.eyebrow.en).toBe('DRAFT EYEBROW');
+      expect(afterPublish.body.cta.quote.en).toBe('Line one.\nLine two.');
+      expect(afterPublish.body.cta.action.href).toBe('#memberships');
+
+      // Taking it down hides the band and keeps both copies.
+      const unpublish = await asAdmin('post', '/admin/content/sections/cta/unpublish');
+      expect(unpublish.status).toBe(200);
+      const afterUnpublish = await publicHome();
+      expect(afterUnpublish.body.cta).toBeNull();
+    });
+
+    it('refuses a call to action that is only half translated', async () => {
+      const save = await asAdmin('put', '/admin/content/cta').send({
+        eyebrow: { en: 'Only English', ar: '' },
+        quote: { en: 'Line one.', ar: 'سطر.' },
+        description: { en: 'Text.', ar: 'نص.' },
+        action: { label: { en: 'Go', ar: 'اذهب' }, href: '#memberships' },
+      });
+      expect(save.status).toBe(422);
+    });
+
     it('omits a section that has been taken off the site', async () => {
       const unpublish = await asAdmin('post', '/admin/content/sections/about/unpublish');
       expect(unpublish.status).toBe(200);
@@ -430,6 +483,11 @@ describe('website CMS and content import (integration)', () => {
         () =>
           request(ctx.app.getHttpServer())
             .put(`${API}/admin/content/hero`)
+            .set(CSRF_HEADERS)
+            .send({}),
+        () =>
+          request(ctx.app.getHttpServer())
+            .put(`${API}/admin/content/cta`)
             .set(CSRF_HEADERS)
             .send({}),
         () =>
