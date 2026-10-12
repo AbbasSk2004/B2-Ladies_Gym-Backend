@@ -6,7 +6,7 @@ import type {
   TestimonialSource,
   TestimonialStatus,
   Weekday,
-} from '@prisma/client';
+} from '../../generated/prisma/client';
 
 /* -------------------------------------------------------------------------- */
 /* Public                                                                      */

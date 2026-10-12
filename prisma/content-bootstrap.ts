@@ -27,7 +27,8 @@
  */
 
 import { existsSync } from 'node:fs';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient } from '../src/generated/prisma/client';
+import { createPgAdapter } from '../src/core/prisma/pg-adapter';
 import { importCanonicalContent, printReport } from './content/import-content';
 
 // Node 20.12+ can load .env without a dependency, matching prisma/seed.ts.
@@ -44,7 +45,7 @@ async function main(): Promise<void> {
     );
   }
 
-  const prisma = new PrismaClient();
+  const prisma = new PrismaClient({ adapter: createPgAdapter() });
 
   try {
     const target = (process.env['DATABASE_URL'] ?? '')

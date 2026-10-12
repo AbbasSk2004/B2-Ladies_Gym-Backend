@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
-import type { SessionAudience, UserRole } from '@prisma/client';
+import type { SessionAudience, UserRole } from '../../generated/prisma/client';
 import { APP_CONFIG, type AppConfig } from '../config/app-config';
 import { PrismaService } from '../prisma/prisma.service';
 

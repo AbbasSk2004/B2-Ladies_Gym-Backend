@@ -1,4 +1,4 @@
-import type { MembershipStatus } from '@prisma/client';
+import type { MembershipStatus } from '../../generated/prisma/client';
 
 /**
  * How a member's membership reads at the door.

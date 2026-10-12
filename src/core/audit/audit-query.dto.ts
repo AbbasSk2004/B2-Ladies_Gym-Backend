@@ -1,5 +1,5 @@
 import { IsIn, IsOptional } from 'class-validator';
-import { AuditAction } from '@prisma/client';
+import { AuditAction } from '../../generated/prisma/client';
 import { PaginationQuery } from '../http/pagination';
 
 /**

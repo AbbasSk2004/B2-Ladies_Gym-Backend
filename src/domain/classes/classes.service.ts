@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { ClassSessionStatus, Prisma } from '@prisma/client';
+import type { ClassSessionStatus, Prisma } from '../../generated/prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';

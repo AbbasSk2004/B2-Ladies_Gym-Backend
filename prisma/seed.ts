@@ -21,8 +21,9 @@
  */
 
 import { existsSync } from 'node:fs';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '../src/generated/prisma/client';
 import { generateStrongPassword, hashPassword } from '../src/core/auth/password';
+import { createPgAdapter } from '../src/core/prisma/pg-adapter';
 import { importCanonicalContent } from './content/import-content';
 
 // Node 20.12+/24 can load .env without a dependency.
@@ -30,7 +31,7 @@ if (existsSync('.env')) {
   process.loadEnvFile('.env');
 }
 
-const prisma = new PrismaClient();
+const prisma = new PrismaClient({ adapter: createPgAdapter() });
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */

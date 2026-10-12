@@ -15,6 +15,14 @@ coverage/
 prisma/*.db
 prisma/*.db-journal
 
+# Generated Prisma Client. Produced by `npm run prisma:generate`, which runs
+# before every build and typecheck. Committing it would mean reviewing a
+# multi-megabyte generated diff on every schema change.
+src/generated/
+
+# Composer build output (the self-contained deployment bundle)
+dist-compute/
+
 # Logs
 *.log
 npm-debug.log*

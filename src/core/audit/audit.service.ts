@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { AuditAction, AuditEntity, Prisma, UserRole } from '@prisma/client';
+import type { AuditAction, AuditEntity, Prisma, UserRole } from '../../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 /** One line of the audit trail, as the admin screen reads it. */

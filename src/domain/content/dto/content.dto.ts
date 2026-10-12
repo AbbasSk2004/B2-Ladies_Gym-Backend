@@ -14,7 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import type { ServiceIcon } from '@prisma/client';
+import type { ServiceIcon } from '../../../generated/prisma/client';
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;

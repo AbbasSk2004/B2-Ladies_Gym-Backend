@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma, Weekday } from '@prisma/client';
+import type { Prisma, Weekday } from '../../generated/prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
 import { PrismaService } from '../../core/prisma/prisma.service';

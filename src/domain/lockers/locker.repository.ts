@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { LockerAssignment, LockerKey, LockerState, Prisma } from '@prisma/client';
+import type { LockerAssignment, LockerKey, LockerState, Prisma } from '../../generated/prisma/client';
 
 /**
  * The queries that make a locker key safe to hand out.

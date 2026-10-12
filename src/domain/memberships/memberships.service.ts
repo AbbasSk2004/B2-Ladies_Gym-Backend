@@ -1,6 +1,6 @@
 import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import type { MembershipStatus, PaymentMethod } from '@prisma/client';
+import { Prisma } from '../../generated/prisma/client';
+import type { MembershipStatus, PaymentMethod } from '../../generated/prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';

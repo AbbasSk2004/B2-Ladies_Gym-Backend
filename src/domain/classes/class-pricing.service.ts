@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import type { Prisma } from '../../generated/prisma/client';
 
 /** Why a member may or may not take a class. Mirrors the frontend's reasons. */
 export type ClassAccessReason =

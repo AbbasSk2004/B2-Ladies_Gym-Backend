@@ -5,7 +5,7 @@ import type {
   PaymentPurpose,
   PaymentStatus,
   Prisma,
-} from '@prisma/client';
+} from '../../generated/prisma/client';
 import { Injectable, Logger } from '@nestjs/common';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';

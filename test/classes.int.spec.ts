@@ -1,6 +1,6 @@
 import request from 'supertest';
 import { hashPassword } from '../src/core/auth/password';
-import type { MembershipStatus } from '@prisma/client';
+import type { MembershipStatus } from '../src/generated/prisma/client';
 import { MOCK_SIGNATURE_HEADER, MockPaymentProvider } from '../src/domain/payments/providers/mock-payment.provider';
 import { ClassesService } from '../src/domain/classes/classes.service';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';

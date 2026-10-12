@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { ContentStatus, EntitlementMode, MembershipPeriod } from '@prisma/client';
+import type { ContentStatus, EntitlementMode, MembershipPeriod } from '../../generated/prisma/client';
 import { errors } from '../../core/errors/app-error';
 import { PrismaService } from '../../core/prisma/prisma.service';
 

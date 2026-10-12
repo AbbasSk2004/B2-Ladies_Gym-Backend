@@ -64,6 +64,8 @@ export interface AppConfig {
   env: 'development' | 'test' | 'production';
   isProduction: boolean;
   port: number;
+  /** Address to bind. `::` is dual-stack; use `0.0.0.0` behind a port-forwarding host. */
+  host: string;
   apiUrl: string;
   topology: DeploymentTopology;
 
@@ -243,6 +245,7 @@ export function loadConfiguration(): AppConfig {
     env,
     isProduction,
     port: int('PORT', 3001, 1, 65_535),
+    host: optional('HOST', '::'),
     apiUrl: optional('API_URL', 'http://localhost:3001').replace(/\/+$/, ''),
     topology,
 

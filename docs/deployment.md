@@ -285,3 +285,181 @@ These are **not** configured, and nothing in this repository pretends otherwise.
 
 Nothing above should be described as operational until it has been configured and
 verified.
+
+---
+
+## 9. Prisma Compute (Prisma Composer)
+
+Prisma Compute has **no Dockerfile path**. It deploys through **Prisma
+Composer**: TypeScript declarations (`compute/module.ts`, `compute/service.ts`)
+plus a `composer` section in `prisma.config.ts`, deployed with `prisma deploy`.
+
+The platform makes one demand that shaped this entire section: Composer does not
+build, and with the default `dependencies: 'bundled'` the deploy **copies one
+file and ships no `node_modules` at all**. Everything except runtime built-ins
+(`node:*`, `bun:*`) must be inlined. Anything left unresolved fails at *boot*,
+not at deploy.
+
+### 9.1 What had to change, and why
+
+Two dependencies could not be inlined, because each is a `require()` of a
+platform-specific binary on disk rather than a module:
+
+| Was | Now | Why |
+|-----|-----|-----|
+| Prisma's Rust query engine (`libquery_engine-*.so.node`) | `engineType = "client"` + `@prisma/adapter-pg` | Removes the engine binary. The client talks to PostgreSQL through the pure-JavaScript `pg` driver. |
+| `@node-rs/argon2` (N-API `.node` addon) | `hash-wasm` | The reference Argon2 C implementation compiled to WebAssembly, carried inline as base64. |
+
+Neither change alters behaviour, and both are covered by tests:
+
+- **Prisma.** `engineType = "client"` is paired with the `prisma-client`
+  generator, *not* `prisma-client-js`. The difference matters: `prisma-client-js`
+  emits a side-car `query_compiler_bg.wasm` read with `fs.readFileSync`, while
+  `prisma-client` embeds the compiler as a base64 string inside an ES module,
+  which a bundler inlines. `moduleFormat = "cjs"` because the application is
+  CommonJS. P2002/P2025 codes, `$transaction`, isolation levels, nested writes
+  and JSON filters are unaffected — the integration suite exercises each.
+- **Passwords.** `test/password-hashing.unit.spec.ts` pins five hashes produced
+  by `@node-rs/argon2` 2.2.2 *before* it was removed, and asserts they still
+  verify. **No member's stored password is invalidated.** Argon2id parameters
+  (m=19456, t=2, p=1) and the PHC string format are unchanged.
+
+### 9.2 Job locking was rewritten, not merely patched
+
+The scheduled jobs used `pg_try_advisory_lock` / `pg_advisory_unlock`. That is
+**broken against a transaction-pooled connection**, which is what Prisma
+Postgres provides (PgBouncer in transaction mode). A session-level advisory lock
+belongs to a backend *session*, but acquire, job and release are three separate
+statements the pooler may route to three different backends. The unlock lands on
+a session that never held the lock, returns false, and is discarded — while the
+lock stays held on the original session. **The job then never runs again and
+nothing reports a problem.**
+
+Wrapping the job in one transaction is not an option either: jobs send email and
+call the payment provider, and no transaction here may contain a network call.
+
+The replacement is a durable lease in `job_locks`, acquired and released by
+single self-contained statements, so it is correct under any pooling mode:
+
+- **Self-healing.** The lease carries `expires_at`, so a process that dies
+  mid-job leaves a row that lapses. An advisory lock could be held forever.
+- **Holder-scoped release.** A release deletes only its own row, so a job that
+  overran its lease cannot delete a lock a *second* instance legitimately took.
+
+`test/job-locking.int.spec.ts` covers acquisition, contention (ten concurrent
+acquires, exactly one winner), release, error recovery, expiry and takeover.
+
+### 9.3 Build
+
+```bash
+npm ci
+npx prisma generate        # writes src/generated/ — not committed
+npm run build:compute      # writes dist-compute/server.mjs
+```
+
+`npm run build:compute` produces **one file**, `dist-compute/server.mjs`
+(~7.6 MB, mostly the inlined WASM query compiler). Verify it is genuinely
+self-contained before deploying — copy it somewhere with no `node_modules`:
+
+```bash
+mkdir -p /tmp/isolated && cp dist-compute/server.mjs /tmp/isolated/
+cd /tmp/isolated && DATABASE_URL=... PORT=3001 HOST=0.0.0.0 NODE_ENV=development node server.mjs
+```
+
+If it boots and `/health` answers there, the bundle is sound.
+
+### 9.4 Configuration
+
+Composer owns two values, and `compute/server.ts` takes them from the platform
+rather than from configuration:
+
+- **The database.** `deps.db = rawPostgres()` — the URL arrives via
+  `service.load()`. Operational consequence: with `rawPostgres` the application
+  owns its client, so **Composer does not apply migrations**. See 9.5.
+- **The port.** `service.port()`. The port is explicitly outside the input
+  schema and must never come from `process.env`.
+
+Everything else is configuration, supplied as platform environment variables for
+the branch. These must be set before deploying, or the application refuses to
+start — deliberately, using the same validation that runs locally:
+
+| Variable | Production value |
+|----------|------------------|
+| `NODE_ENV` | `production` |
+| `COOKIE_SECURE` | `true` — the config refuses to start otherwise |
+| `CORS_ALLOWED_ORIGINS` | The frontend's exact origin. Never `*`. |
+| `DEPLOYMENT_TOPOLOGY` | `same-site` if frontend and API share a registrable domain, else `cross-site` |
+| `API_URL` | The deployed service URL |
+| `WHISH_WEBHOOK_SECRET` | Required in production |
+| `FRONTEND_REVALIDATE_URL`, `FRONTEND_REVALIDATE_SECRET` | Required in production |
+| `HOST` | Set by `compute/server.ts` to `0.0.0.0`; do not override |
+
+```bash
+npx prisma project env add NODE_ENV=production --role production
+npx prisma project env add COOKIE_SECURE=true --role production
+# ... one per variable above. Values are write-only and never printed back.
+```
+
+### 9.5 Deploy
+
+```bash
+npx prisma auth login              # browser flow; or set PRISMA_SERVICE_TOKEN in CI
+npx prisma auth whoami
+
+PRISMA_REGION=us-east-1 npx prisma deploy compute/module.ts
+```
+
+The **first** deploy needs a region, or it stops with "project does not exist yet
+and no deploy region is configured". It creates the project (named after the
+module), the branch, the service and the database.
+
+`deploy` does not build — run `npm run build:compute` first, every time.
+
+**Then apply migrations.** Composer does not do this for a `rawPostgres`
+dependency:
+
+```bash
+DATABASE_URL="<the direct db.prisma.io URL>" npx prisma migrate deploy
+```
+
+Use the **direct** hostname, not the pooled one — migrations through the pooler
+fail. The same split applies at runtime: application traffic uses the pooled
+`pooled.db.prisma.io` URL; migrations and admin tooling use `db.prisma.io`.
+
+### 9.6 Verify after deploying
+
+```bash
+curl https://<service-url>/health          # liveness, no DB
+curl -i https://<service-url>/ready        # 200 + {"database":true}; 503 if the DB is unreachable
+curl https://<service-url>/api/v1/plans    # a real read through the adapter
+npx prisma service logs <service> --follow
+```
+
+`/ready` returning 200 is the meaningful check. `/health` only proves the process
+is up.
+
+### 9.7 Limits, backups and rollback
+
+**Free plan.** 200k database operations/month, 1.01 GB storage, 1M requests, 10
+pooled + 10 direct connections, scale-to-zero when idle. **No backups.** Because
+Compute scales to zero, idle connections are closed and the next query can raise
+`ECONNRESET`; `compute/server.ts` installs `uncaughtException` /
+`unhandledRejection` handlers so a dropped idle connection is a slow request
+rather than a crash loop. Expect a cold start after idle periods.
+
+**Backups are the weak point.** The free plan provides none, so the nightly
+workflow in §7 is the *only* backup — and it depends on Backblaze being
+configured, which it is not. Until then there is no recovery point for member
+data. Resolve this before the gym relies on the deployment.
+
+**Rollback.** Composer converges: redeploy a previous build, or roll the service
+back to a previous version from the Console. Rolling back the *application* is
+safe. Rolling back a *migration* is not automatic — every migration here is
+additive, so a bad one is recovered by writing a compensating migration, never by
+reverting history. **Never run `prisma migrate reset` against the deployed
+database**: it drops the schema.
+
+**Tearing down.** There is no `prisma destroy` command. Use the `destroy`
+operation from `@prisma/composer/control` with an explicit `target`. Destroying
+production deletes the production branch's resources once the project is empty. A
+failed first deploy creates nothing to clean up.

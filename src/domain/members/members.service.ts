@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { Member, User } from '@prisma/client';
+import type { Member, User } from '../../generated/prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { ContentSectionKey, MembershipPeriod, Prisma, Weekday } from '@prisma/client';
+import type { ContentSectionKey, MembershipPeriod, Prisma, Weekday } from '../../generated/prisma/client';
 import { instanceToPlain } from 'class-transformer';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';

@@ -123,8 +123,40 @@
 //   - Two workout days may share a weekday, matching current UI behaviour.
 // =============================================================================
 
+// -----------------------------------------------------------------------------
+// GENERATOR — why this is not the default
+// -----------------------------------------------------------------------------
+// `engineType = "client"` removes the Rust query engine entirely. The client
+// then speaks to PostgreSQL through a JavaScript driver adapter
+// (`@prisma/adapter-pg`) instead of spawning a native binary.
+//
+// That matters because the deployment target requires ONE self-contained entry
+// file, and a native `.node` engine cannot be inlined into a bundle — it is a
+// runtime `require()` of a file on disk, and the file it needs is
+// platform-specific (a Windows build would be useless on the Linux host).
+//
+// The `prisma-client` provider (not `prisma-client-js`) is what makes this
+// work: it emits the query compiler as a BASE64 string inside an ES module
+// (`query_compiler_bg.postgresql.wasm-base64.{js,mjs}`) rather than as a
+// `query_compiler_bg.wasm` file read with `fs.readFileSync`. A base64 string is
+// an ordinary module body, so a bundler inlines it and the recovered WASM is
+// instantiated in-process. With `prisma-client-js` the same configuration still
+// writes a side-car `.wasm` next to the output, which a single-file bundle
+// cannot carry.
+//
+// `moduleFormat = "cjs"` is required because this application is CommonJS
+// (tsconfig `module: commonjs`, `nest build`, and ts-jest all emit/consume CJS).
+// `runtime = "nodejs"` is correct under both Node and Bun, since Bun implements
+// the Node APIs this client uses.
+//
+// The output is generated code and is NOT committed (see .gitignore); run
+// `npm run prisma:generate` before building or typechecking.
 generator client {
-  provider = "prisma-client-js"
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  engineType   = "client"
+  runtime      = "nodejs"
+  moduleFormat = "cjs"
 }
 
 datasource db {
@@ -1268,6 +1300,38 @@ model OpeningPeriod {
   // [INVARIANT] CHECK: opens_at < closes_at
   @@index([dayId, position])
   @@map("opening_periods")
+}
+
+// =============================================================================
+// SCHEDULED JOBS
+// =============================================================================
+
+/// A durable lease that stops two instances running the same scheduled job at
+/// once.
+///
+/// This replaces the session-level advisory lock (`pg_try_advisory_lock`) the
+/// jobs used previously. Advisory locks are held by a backend session, and a
+/// transaction-pooled connection hands each statement to whichever backend is
+/// free — so the unlock can land somewhere that never held the lock and be
+/// silently discarded, leaving the job locked out forever.
+///
+/// A row is acquired and released by single, self-contained statements, so it
+/// behaves correctly under any pooling mode, and because the lease carries an
+/// expiry a crashed process cannot wedge a job permanently.
+///
+/// `holder` identifies the instance that took the lease. It exists so a release
+/// can be scoped to its owner: if the lease expired and another instance took
+/// over, the original holder's cleanup must not delete the new holder's row.
+model JobLock {
+  lockKey    Int      @id @map("lock_key")
+  holder     String   @db.Uuid
+  acquiredAt DateTime @default(now()) @map("acquired_at") @db.Timestamptz(6)
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz(6)
+
+  /// Supports sweeping expired leases; the acquire path only ever looks up by
+  /// primary key.
+  @@index([expiresAt])
+  @@map("job_locks")
 }
 
 // =============================================================================

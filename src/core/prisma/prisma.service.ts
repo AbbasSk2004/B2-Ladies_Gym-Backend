@@ -15,22 +15,28 @@
  */
 
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import { Prisma, PrismaClient } from '../../generated/prisma/client';
 import type { AppConfig } from '../config/app-config';
+import { createPgAdapter } from './pg-adapter';
 
 /** Anything slower than this is a missing index or an accidental N+1. */
 const SLOW_QUERY_MS = 200;
 
 /**
- * Pool sizing lives in the connection string for Prisma. It is set here rather
- * than in .env so it cannot drift from the validated config.
+ * How long a job lock stays valid before another instance may steal it.
+ *
+ * This is the crash recovery mechanism, and it is the reason the lock is a
+ * table row rather than a PostgreSQL advisory lock. An advisory lock is held by
+ * a *session*; if the process dies the session eventually closes and the lock
+ * is released, but if the process merely wedges — or the connection is returned
+ * to a pooler that keeps it open — the lock is held indefinitely and the job
+ * silently never runs again. A lease expires on its own, so the worst case is
+ * one delayed run rather than a permanently dead job.
+ *
+ * It must comfortably exceed the slowest job, or two instances will overlap.
  */
-function withPoolParams(rawUrl: string, connectionLimit: number, poolTimeoutSeconds: number): string {
-  const url = new URL(rawUrl);
-  url.searchParams.set('connection_limit', String(connectionLimit));
-  url.searchParams.set('pool_timeout', String(poolTimeoutSeconds));
-  return url.toString();
-}
+const JOB_LOCK_LEASE_MS = 5 * 60_000;
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
@@ -44,14 +50,22 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         }
       : { limit: 15, timeout: 10 };
 
-    const url = withPoolParams(
-      config?.database.url ?? process.env['DATABASE_URL'] ?? '',
-      poolParams.limit,
-      poolParams.timeout,
-    );
+    /**
+     * The connection is handed to the JavaScript driver rather than to the
+     * Prisma query engine, which is what allows `engineType = "client"`.
+     *
+     * Pool sizing therefore moves out of the connection string and into the
+     * `pg` Pool options: `connection_limit` / `pool_timeout` are engine-only
+     * query parameters that `pg` does not understand. `max` is the same knob as
+     * `connectionLimit`, and the pool timeout is converted to milliseconds.
+     */
+    const adapter = createPgAdapter(config?.database.url, {
+      max: poolParams.limit,
+      connectionTimeoutMillis: poolParams.timeout * 1000,
+    });
 
     super({
-      datasources: { db: { url } },
+      adapter,
       log: [
         { emit: 'event', level: 'query' },
         { emit: 'stdout', level: 'warn' },
@@ -118,7 +132,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   /* ---------------------------------------------------------------------- */
 
   /**
-   * Run a scheduled job under a PostgreSQL advisory lock.
+   * Run a scheduled job under a durable, database-backed lease.
    *
    * Every job in this system is written to be idempotent, so running one twice
    * is harmless. The lock exists so that a second application instance — or a
@@ -127,20 +141,69 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *
    * Returns null when the lock is already held elsewhere, which callers treat
    * as "another instance is doing this".
+   *
+   * WHY NOT AN ADVISORY LOCK
+   * ------------------------
+   * This previously used `pg_try_advisory_lock` / `pg_advisory_unlock`. That is
+   * wrong against a transaction-pooled connection, which is what a managed
+   * PostgreSQL endpoint gives you (Prisma Postgres pools through PgBouncer in
+   * transaction mode):
+   *
+   *   - A session-level advisory lock belongs to a backend *session*, but the
+   *     acquire, the job and the release are three separate statements, so
+   *     under transaction pooling each one may be served by a different backend.
+   *     The unlock then lands on a session that never held the lock, returns
+   *     false, and is discarded — while the lock stays held on the original
+   *     session. The job never runs again, and nothing reports a problem.
+   *   - Holding one connection for the whole job is not an option either: jobs
+   *     send email and call the payment provider, and this codebase's rule is
+   *     that no transaction ever wraps a network call.
+   *
+   * A lease row is acquired and released by single, self-contained statements,
+   * so it is correct under any pooling mode. It also self-heals: a process that
+   * dies mid-job leaves a row that expires, where an advisory lock could be held
+   * indefinitely.
+   *
+   * The lease must comfortably exceed the slowest job. If it does not, two
+   * instances can overlap — which is survivable here precisely because the jobs
+   * are idempotent, but it is still the reason the value is generous.
    */
   async withAdvisoryLock<T>(
     lockKey: number,
     fn: () => Promise<T>,
+    leaseMs: number = JOB_LOCK_LEASE_MS,
   ): Promise<T | null> {
-    const rows = await this.$queryRaw<{ locked: boolean }[]>`
-      SELECT pg_try_advisory_lock(${lockKey}) AS locked
+    /**
+     * One statement, so it is atomic under transaction pooling. The ON CONFLICT
+     * clause takes over a row only when the existing lease has expired, and
+     * `RETURNING` is empty when a live lease is held by someone else — which is
+     * the "another instance is doing this" case.
+     */
+    const holder = randomUUID();
+    const acquired = await this.$queryRaw<{ lock_key: number }[]>`
+      INSERT INTO job_locks (lock_key, holder, expires_at)
+      VALUES (${lockKey}, ${holder}::uuid, now() + make_interval(secs => ${leaseMs / 1000}))
+      ON CONFLICT (lock_key) DO UPDATE
+        SET holder = EXCLUDED.holder,
+            acquired_at = now(),
+            expires_at = EXCLUDED.expires_at
+        WHERE job_locks.expires_at < now()
+      RETURNING lock_key
     `;
-    if (rows[0]?.locked !== true) return null;
+
+    if (acquired.length === 0) return null;
 
     try {
       return await fn();
     } finally {
-      await this.$queryRaw`SELECT pg_advisory_unlock(${lockKey})`;
+      /**
+       * Scoped to this holder. If the lease already expired and another
+       * instance took it over, this deletes nothing — releasing someone else's
+       * lock would be worse than leaving a stale row to expire on its own.
+       */
+      await this.$executeRaw`
+        DELETE FROM job_locks WHERE lock_key = ${lockKey} AND holder = ${holder}::uuid
+      `;
     }
   }
 

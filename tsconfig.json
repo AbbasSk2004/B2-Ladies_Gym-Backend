@@ -28,5 +28,5 @@
     }
   },
   "include": ["src/**/*", "test/**/*", "prisma/**/*.ts"],
-  "exclude": ["node_modules", "dist"]
+  "exclude": ["node_modules", "dist", "compute"]
 }

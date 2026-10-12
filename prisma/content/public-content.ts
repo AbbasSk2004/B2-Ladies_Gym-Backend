@@ -59,7 +59,7 @@ import type {
   Prisma,
   ServiceIcon,
   Weekday,
-} from '@prisma/client';
+} from '../../src/generated/prisma/client';
 
 /* -------------------------------------------------------------------------- */
 /* Shared shapes                                                               */

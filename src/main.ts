@@ -89,7 +89,16 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
   }
 }
 
-async function bootstrap(): Promise<void> {
+/**
+ * Boots the application.
+ *
+ * Exported because there are two entry points: this one when the process owns
+ * its own configuration (`node dist/src/main`, and the integration tests), and
+ * `compute/server.ts` when Prisma Compute supplies the port and the database as
+ * dependencies. Both must produce the identical application, so the pipeline is
+ * assembled here once.
+ */
+export async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
 
   // `rawBody` is required to verify the payment provider's webhook signature:
@@ -111,8 +120,12 @@ async function bootstrap(): Promise<void> {
   // to 127.0.0.1 or to ::1. `0.0.0.0` is IPv4 only, and on a machine whose hosts
   // file points `localhost` at ::1 the connection is refused with no hint as to
   // why — a browser hides nothing here, unlike curl, which quietly retries IPv4.
-  await app.listen(config.port, '::');
-  logger.log(`Listening on ${config.apiUrl} (port ${config.port})`);
+  //
+  // A host may be supplied instead. Prisma Compute routes external HTTP to the
+  // VM and a loopback-only listener would be unreachable there, so
+  // `compute/server.ts` passes '0.0.0.0' explicitly.
+  await app.listen(config.port, config.host);
+  logger.log(`Listening on ${config.apiUrl} (host ${config.host}, port ${config.port})`);
 }
 
 // Only run when executed directly, so importing this file from a test does not

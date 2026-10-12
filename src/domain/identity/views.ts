@@ -1,4 +1,4 @@
-import type { UserRole, UserStatus } from '@prisma/client';
+import type { UserRole, UserStatus } from '../../generated/prisma/client';
 
 /** What a member may see about herself. */
 export interface MemberProfileView {

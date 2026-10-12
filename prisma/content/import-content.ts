@@ -32,7 +32,7 @@
  * set is left exactly where it is.
  */
 
-import type { Prisma, PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '../../src/generated/prisma/client';
 import {
   CANONICAL_CURRENCIES,
   CANONICAL_FAQS,

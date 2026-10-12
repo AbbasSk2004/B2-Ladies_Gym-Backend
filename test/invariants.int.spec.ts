@@ -24,7 +24,8 @@
  * one; the suite truncates tables between tests.
  */
 
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '../src/generated/prisma/client';
+import { createPgAdapter } from '../src/core/prisma/pg-adapter';
 import { DbConstraint } from '../src/core/errors/db-constraints';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
@@ -36,7 +37,9 @@ describeIfDatabase('database invariants', () => {
 
   beforeAll(async () => {
     prisma = new PrismaClient({
-      datasources: { db: { url: TEST_DATABASE_URL as string } },
+      // `datasources` is the engine-based option and is ignored by the
+      // client-only engine; the connection must arrive as an adapter.
+      adapter: createPgAdapter(TEST_DATABASE_URL as string),
     });
     await prisma.$connect();
   });

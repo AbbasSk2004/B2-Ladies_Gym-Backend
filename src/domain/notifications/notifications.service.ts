@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { NotificationType, Prisma } from '@prisma/client';
+import type { NotificationType, Prisma } from '../../generated/prisma/client';
 import { errors } from '../../core/errors/app-error';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
