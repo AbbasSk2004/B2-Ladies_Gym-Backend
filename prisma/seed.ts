@@ -159,8 +159,21 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
 
   const alreadySeeded = await db.orm.public.Users
     .where((user) => user.emailNormalized.eq(asVarchar<254>(email)))
+    .select('id', 'role')
     .include('credentials', (credential) => credential.select('userId'))
     .first();
+
+  // The upsert below writes `role = 'ADMIN'`. Against a row that already exists
+  // that is a promotion, and holding an address is not evidence of being the
+  // administrator: refuse rather than silently widen somebody's authority.
+  // Creating an administrator is this script's job; promoting a member is a
+  // decision for a human to make deliberately.
+  if (alreadySeeded && alreadySeeded.role !== 'ADMIN') {
+    throw new Error(
+      `A ${alreadySeeded.role} account already uses ${email}. Refusing to promote it to ` +
+        'ADMIN. Choose another ADMIN_EMAIL, or change that account deliberately first.',
+    );
+  }
 
   // The account exists whenever the lookup found a row — `credentials` is null
   // for a user who has never had a password set, which is why this tests the
@@ -443,8 +456,21 @@ async function seedDevelopmentData(): Promise<void> {
 
 async function main(): Promise<void> {
   const resetPassword = process.argv.includes('--reset-admin-password');
+  const adminOnly = process.argv.includes('--admin-only');
   console.log('Seeding…');
   await seedAdmin({ resetPassword });
+
+  // A deployed database wants its administrator and nothing else. The sample
+  // member and class below exist so a developer's API has something to return,
+  // and neither belongs on a preview or production database — the member is an
+  // account nobody asked for, and the class is a session that will never run.
+  // Content is not lost by stopping here: it is the one canonical set that
+  // `npm run content:bootstrap` imports anyway. See `seedContent` above.
+  if (adminOnly) {
+    console.log('Done (administrator only).');
+    return;
+  }
+
   // Currencies, plans, sections, services, reviews, FAQs and opening hours all
   // come from the one canonical content import — see `seedContent` above.
   await seedContent();
