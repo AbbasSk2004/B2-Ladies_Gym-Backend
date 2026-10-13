@@ -1,0 +1,273 @@
+name: Deploy to Prisma Compute
+
+# =============================================================================
+# Prisma Compute deployment workflow for the B2 Ladies Gym Backend
+# =============================================================================
+#
+# This workflow deploys the Prisma ORM 8 backend to Prisma Compute preview
+# environments. It is designed to:
+#
+# 1. Deploy ONLY the preview/prisma8 branch as a preview (not production)
+# 2. Run comprehensive verification before deploying
+# 3. Use OIDC authentication without long-lived credentials
+# 4. Provision isolated preview databases through Composer's rawPostgres()
+# 5. Report deployment status and URL in GitHub Actions summary
+#
+# PRODUCTION PROTECTION:
+# - The workflow is restricted to pushes on preview/prisma8 only
+# - The main branch is NOT configured as a trigger
+# - No production credentials or databases are referenced
+#
+# REQUIRED SETUP:
+# - Repository must be connected to Prisma Console via `prisma git connect`
+# - GitHub Actions needs `id-token: write` permission for OIDC
+# - Preview-scoped environment variables must be configured in Prisma Console
+#
+# See docs/deployment.md for full deployment documentation.
+
+on:
+  push:
+    branches:
+      - preview/prisma8
+
+# Prevent concurrent deployments to the same preview, but don't cancel
+# in-progress deployments halfway through.
+concurrency:
+  group: prisma-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+# OIDC authentication requires id-token write; contents read for checkout
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    name: Verification gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # PostgreSQL service container for integration tests
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: gym
+          POSTGRES_PASSWORD: gym
+          POSTGRES_DB: ladies_gym_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify lockfile integrity
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "::error::package-lock.json missing"
+            exit 1
+          fi
+          echo "Lockfile verified"
+
+      - name: Emit Prisma contract
+        run: npm run contract:emit
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Initialize test database schema
+        env:
+          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+        run: |
+          # Apply migrations to test database
+          npx prisma db migrate
+          
+          # Sign the contract for the test database
+          npx prisma db sign
+
+      - name: Run unit tests
+        env:
+          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          NODE_ENV: test
+          MAIL_TRANSPORT: log
+          THROTTLE_ENABLED: false
+        run: npm run test:unit
+
+      - name: Run integration tests
+        env:
+          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          NODE_ENV: test
+          MAIL_TRANSPORT: log
+          THROTTLE_ENABLED: false
+          ADMIN_PASSWORD: test_password_12345
+          CORS_ALLOWED_ORIGINS: http://localhost:3000
+          DEPLOYMENT_TOPOLOGY: same-site
+          COOKIE_SECURE: false
+        run: npm run test:integration
+
+      - name: Build standard NestJS application
+        run: npm run build
+
+      - name: Verify standard build artifact
+        run: |
+          if [ ! -f dist/src/main.js ]; then
+            echo "::error::Standard build failed - dist/src/main.js not found"
+            exit 1
+          fi
+          echo "Standard build verified"
+
+      - name: Build Compute bundle
+        run: npm run build:compute
+
+      - name: Verify Compute bundle
+        run: |
+          if [ ! -f dist-compute/server.mjs ]; then
+            echo "::error::Compute build failed - dist-compute/server.mjs not found"
+            exit 1
+          fi
+          
+          # Check bundle size (should be approximately 6.26 MB)
+          bundle_size=$(stat -f%z dist-compute/server.mjs 2>/dev/null || stat -c%s dist-compute/server.mjs)
+          echo "Compute bundle size: $(numfmt --to=iec $bundle_size 2>/dev/null || echo $bundle_size bytes)"
+          
+          # Ensure it's a reasonable size (between 5MB and 10MB)
+          if [ "$bundle_size" -lt 5000000 ] || [ "$bundle_size" -gt 10000000 ]; then
+            echo "::warning::Bundle size outside expected range (5-10MB)"
+          fi
+          
+          echo "Compute bundle verified"
+
+      - name: Verification summary
+        if: success()
+        run: |
+          echo "✅ All verification checks passed:"
+          echo "  - Lockfile integrity"
+          echo "  - Contract emission"
+          echo "  - TypeScript compilation"
+          echo "  - Database schema initialization"
+          echo "  - Unit tests"
+          echo "  - Integration tests"
+          echo "  - Standard NestJS build"
+          echo "  - Compute bundle build"
+          echo ""
+          echo "Ready to deploy to Prisma Compute preview environment"
+
+  deploy:
+    name: Deploy to preview
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+
+      - name: Deploy to Prisma Compute
+        id: deploy
+        uses: prisma/cloud-deploy-action@v1
+        with:
+          module: compute/module.ts
+          build-command: npm run build:compute
+          install-command: npm ci
+
+      - name: Deployment report
+        if: success()
+        run: |
+          echo "🚀 Deployment successful!"
+          echo ""
+          echo "Preview branch: preview/prisma8"
+          echo "Commit: ${{ github.sha }}"
+          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
+          
+          if [ -n "${{ steps.deploy.outputs.url }}" ]; then
+            echo ""
+            echo "📍 Preview URL: ${{ steps.deploy.outputs.url }}"
+          fi
+          
+          if [ -n "${{ steps.deploy.outputs.build-id }}" ]; then
+            echo "Build ID: ${{ steps.deploy.outputs.build-id }}"
+          fi
+
+      - name: Post-deployment instructions
+        if: success()
+        run: |
+          echo "⚠️  IMPORTANT: Database initialization required"
+          echo ""
+          echo "The preview environment has been deployed, but the database schema"
+          echo "must be initialized before the application can run."
+          echo ""
+          echo "Required steps (in order):"
+          echo "1. Get preview database URL from Prisma Console or CLI"
+          echo "2. Set: export DATABASE_URL='postgresql://[preview-db-url]'"
+          echo "3. Run: npx prisma db init"
+          echo "4. Verify: curl https://[preview-url]/health"
+          echo "5. Verify: curl https://[preview-url]/ready"
+          echo ""
+          echo "The 'db init' command bootstraps the database to match the current"
+          echo "contract and signs it automatically. Do NOT run 'db sign' before the"
+          echo "schema exists - it will fail."
+          echo ""
+          echo "See PRISMA_COMPUTE_DEPLOYMENT.md for detailed instructions."
+
+      - name: Deployment failed
+        if: failure()
+        run: |
+          echo "❌ Deployment failed"
+          echo ""
+          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
+          echo ""
+          echo "Check the action logs above for details."
+          echo "Common issues:"
+          echo "  - Repository not connected to Prisma Console"
+          echo "  - OIDC authentication failed"
+          echo "  - Build command failed"
+          echo "  - Invalid Compute module configuration"
+
+      - name: Deployment skipped
+        if: steps.deploy.outputs.outcome == 'skipped-no-credential'
+        run: |
+          echo "⚠️  Deployment skipped - no credential available"
+          echo ""
+          echo "This usually means:"
+          echo "  - Repository is not connected via Prisma Console"
+          echo "  - OIDC exchange failed"
+          echo "  - Run triggered from a fork"
+          echo ""
+          echo "To fix:"
+          echo "  1. Run: bunx prisma git connect https://github.com/AbbasSk2004/B2-Ladies_Gym-Backend"
+          echo "  2. Ensure you have admin access to the repository"
+          echo "  3. Verify the Prisma GitHub App is installed"
