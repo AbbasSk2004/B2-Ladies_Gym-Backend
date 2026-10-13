@@ -324,7 +324,7 @@ Command reference including:
 
 ---
 
-## 10. DATABASE INITIALIZATION WORKFLOW
+## 10. DATABASE MIGRATION WORKFLOW
 
 ### Automatic (by Composer)
 
@@ -335,15 +335,16 @@ Command reference including:
 ### Manual (Required Post-Deploy)
 
 1. Get preview database URL from Console
-2. Run: `npx prisma db migrate`
-3. Run: `npx prisma db sign`
-4. Verify: `/health` and `/ready` endpoints
+2. Set `DATABASE_URL` to that database
+3. Apply the checked-in graph: `npx prisma db migrate --db "$DATABASE_URL"`
+4. Verify marker and schema: `npx prisma db verify --db "$DATABASE_URL"`
+5. Check `/health` and `/ready` endpoints
 
 **Why Manual:**
 - `rawPostgres()` does not auto-migrate
-- Contract signing requires valid schema
+- Preview databases must be built from the committed baseline graph
 - Prevents accidental production migrations
-- Explicit verification step
+- Explicit marker and schema verification
 
 ---
 
@@ -511,16 +512,16 @@ All local verification passed:
 
 **Preview database:**
 - Provisioned by rawPostgres()
-- Schema: Manual initialization required
-- Contract: Manual signing required
+- Schema: Apply the checked-in Prisma ORM 8 migration graph
+- Contract: Verify the marker and live schema after migration
 - URL: Provided by platform
 - Isolation: Complete (no production data)
 
 **Commands after first deploy:**
 ```bash
 export DATABASE_URL="postgresql://[preview-url]"
-npx prisma db migrate
-npx prisma db sign
+npx prisma db migrate --db "$DATABASE_URL"
+npx prisma db verify --db "$DATABASE_URL"
 curl https://[preview-url]/health
 curl https://[preview-url]/ready
 ```

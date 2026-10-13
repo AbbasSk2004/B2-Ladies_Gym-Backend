@@ -95,20 +95,20 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Initialize test database schema
+      - name: Replay checked-in migration graph and verify contract
         env:
           DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
-          TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
         run: |
-          # Apply migrations to test database
-          npx prisma db migrate
-          
-          # Sign the contract for the test database
-          npx prisma db sign
+          # The PostgreSQL service starts empty. Build it only from committed migrations.
+          npx prisma db migrate --db "$DATABASE_URL"
+
+          # Verify the marker and live schema against the emitted contract.
+          npx prisma db verify --db "$DATABASE_URL"
 
       - name: Run unit tests
         env:
-          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          # test/setup.ts requires a distinct app URL, then redirects the app pool to TEST_DATABASE_URL.
+          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_app?schema=public
           TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
           NODE_ENV: test
           MAIL_TRANSPORT: log
@@ -117,7 +117,8 @@ jobs:
 
       - name: Run integration tests
         env:
-          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
+          # test/setup.ts requires a distinct app URL, then redirects the app pool to TEST_DATABASE_URL.
+          DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_app?schema=public
           TEST_DATABASE_URL: postgresql://gym:gym@localhost:5432/ladies_gym_test?schema=public
           NODE_ENV: test
           MAIL_TRANSPORT: log
@@ -167,7 +168,8 @@ jobs:
           echo "  - Lockfile integrity"
           echo "  - Contract emission"
           echo "  - TypeScript compilation"
-          echo "  - Database schema initialization"
+          echo "  - Migration replay from an empty database"
+          echo "  - Contract and schema verification"
           echo "  - Unit tests"
           echo "  - Integration tests"
           echo "  - Standard NestJS build"
@@ -225,21 +227,21 @@ jobs:
       - name: Post-deployment instructions
         if: success()
         run: |
-          echo "⚠️  IMPORTANT: Database initialization required"
+          echo "⚠️  IMPORTANT: Preview database migration required"
           echo ""
           echo "The preview environment has been deployed, but the database schema"
-          echo "must be initialized before the application can run."
+          echo "must be built from the checked-in Prisma ORM 8 migration graph."
           echo ""
-          echo "Required steps (in order):"
+          echo "Run these steps before using the application:"
           echo "1. Get preview database URL from Prisma Console or CLI"
           echo "2. Set: export DATABASE_URL='postgresql://[preview-db-url]'"
-          echo "3. Run: npx prisma db init"
-          echo "4. Verify: curl https://[preview-url]/health"
-          echo "5. Verify: curl https://[preview-url]/ready"
+          echo "3. Apply: npx prisma db migrate --db \"\$DATABASE_URL\""
+          echo "4. Verify: npx prisma db verify --db \"\$DATABASE_URL\""
+          echo "5. Check: curl https://[preview-url]/health"
+          echo "6. Check: curl https://[preview-url]/ready"
           echo ""
-          echo "The 'db init' command bootstraps the database to match the current"
-          echo "contract and signs it automatically. Do NOT run 'db sign' before the"
-          echo "schema exists - it will fail."
+          echo "db migrate replays the committed baseline from an empty database and"
+          echo "records the contract marker. Do not replace migration replay with db init or db sign."
           echo ""
           echo "See PRISMA_COMPUTE_DEPLOYMENT.md for detailed instructions."
 

@@ -91,7 +91,7 @@ git push origin preview/prisma8
 4. Watch deployment job (should succeed)
 5. Copy the preview URL from the deployment report
 
-## Step 5: Initialize Preview Database
+## Step 5: Replay Preview Database Migrations
 
 After first deployment succeeds:
 
@@ -102,11 +102,11 @@ bunx prisma resource info database --branch preview/prisma8
 # Set DATABASE_URL to the preview database URL
 export DATABASE_URL="postgresql://[preview-db-url]"
 
-# Apply migrations
-npx prisma db migrate
+# Replay the checked-in migration graph from the empty preview database
+npx prisma db migrate --db "$DATABASE_URL"
 
-# Sign contract
-npx prisma db sign
+# Verify the database marker and schema against the emitted contract
+npx prisma db verify --db "$DATABASE_URL"
 ```
 
 ## Step 6: Verify Application
@@ -167,8 +167,8 @@ Check workflow logs for specific failing step:
 - Typecheck: `npm run typecheck`
 
 ### If app doesn't start:
-1. Check database initialized: `npx prisma db migrate`
-2. Check contract signed: `npx prisma db sign`
+1. Check migrations applied: `npx prisma migration status --db "$DATABASE_URL"`
+2. Check marker and schema: `npx prisma db verify --db "$DATABASE_URL"`
 3. Check environment variables set
 4. Check logs: `bunx prisma service logs api --branch preview/prisma8`
 
