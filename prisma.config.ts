@@ -43,7 +43,13 @@ if (existsSync('.env')) {
  * See docs/deployment.md §9 for the full runbook.
  */
 const composerSection = composer({
-  extensions: [prismaCloud(), nodeBuild()],
+  extensions: [
+    prismaCloud({
+      workspaceId: 'lduo6jagorlymxj35etpbphq',
+      region: 'eu-west-3',
+    }),
+    nodeBuild(),
+  ],
   state: prismaState(),
 });
 

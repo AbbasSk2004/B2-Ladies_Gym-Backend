@@ -97,6 +97,7 @@ This command will:
 - Project: `b2-ladies-gym-backend`
 - Project ID: `oylx84p1wtsdq915hgeafuax`
 - Workspace ID: `lduo6jagorlymxj35etpbphq`
+- Compute region: `eu-west-3` (Europe/Paris)
 
 #### 2. Configure Preview Environment Variables
 
