@@ -1,6 +1,9 @@
 import request from 'supertest';
 import { randomUUID } from 'node:crypto';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import { and } from '@prisma/orm-postgres/orm-client';
 import { hashPassword } from '../src/core/auth/password';
+import { asTimestamp, asVarchar, type JsonValue } from '../src/core/prisma/types';
 import { PaymentReconciliationService } from '../src/domain/payments/payment-reconciliation.service';
 import {
   MOCK_SIGNATURE_HEADER,
@@ -40,21 +43,20 @@ describe('payments (integration)', () => {
     // The mock's ledger is in memory and survives a table truncate.
     mock.reset();
 
-    const plan = await ctx.prisma.membershipPlan.create({
-      data: {
-        name: { en: 'Special Offer', ar: 'عرض خاص' },
-        description: { en: 'Everything', ar: 'كل شيء' },
-        period: 'MONTHLY',
-        durationDays: PLAN_DAYS,
-        priceMinor: PLAN_PRICE_USD,
-        currencyCode: 'USD',
-        entitlementMode: 'INCLUDED',
-        includedPerCycle: null,
-        benefits: [],
-        limitations: [],
-        featured: true,
-        status: 'PUBLISHED',
-      },
+    const plan = await ctx.prisma.orm.public.MembershipPlans.create({
+      name: { en: 'Special Offer', ar: 'عرض خاص' },
+      description: { en: 'Everything', ar: 'كل شيء' },
+      period: 'MONTHLY',
+      durationDays: PLAN_DAYS,
+      priceMinor: PLAN_PRICE_USD,
+      currencyCode: asVarchar<3>('USD'),
+      entitlementMode: 'INCLUDED',
+      includedPerCycle: null,
+      benefits: [],
+      limitations: [],
+      featured: true,
+      status: 'PUBLISHED',
+      updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
     });
     planId = plan.id;
   });
@@ -77,12 +79,13 @@ describe('payments (integration)', () => {
       });
     expect(response.status).toBe(201);
 
-    const user = await ctx.prisma.user.findUniqueOrThrow({
-      where: { phoneNormalized: phone },
-      include: { member: true },
-    });
+    const user = await ctx.prisma.orm.public.Users
+      .where((row) => row.phoneNormalized.eq(asVarchar<20>(phone)))
+      .include('members')
+      .first();
+    expect(user).not.toBeNull();
 
-    return { memberId: user.member!.id, cookies: response.headers['set-cookie'] as unknown as string[] };
+    return { memberId: user!.members!.id, cookies: response.headers['set-cookie'] as unknown as string[] };
   }
 
   /** Requests a membership and returns the subscription the obligation hangs off. */
@@ -155,9 +158,8 @@ describe('payments (integration)', () => {
 
   /** Moves a payment's creation time into the past so the sweep will consider it. */
   async function backdatePayment(paymentId: string, minutes = 10): Promise<void> {
-    await ctx.prisma.payment.update({
-      where: { id: paymentId },
-      data: { createdAt: new Date(Date.now() - minutes * 60_000) },
+    await ctx.prisma.orm.public.Payments.where({ id: paymentId }).update({
+      createdAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - minutes * 60_000)),
     });
   }
 
@@ -171,10 +173,9 @@ describe('payments (integration)', () => {
       const { subscription, reference, attemptId } = await startOnline(member.cookies);
 
       // Nothing is paid merely because the member came back from a redirect.
-      const before = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(before.status).toBe('PENDING');
+      const before = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(before).not.toBeNull();
+      expect(before!.status).toBe('PENDING');
 
       mock.settle(reference);
 
@@ -182,38 +183,36 @@ describe('payments (integration)', () => {
       expect(response.status).toBe(200);
       expect(response.body.outcome).toBe('settled');
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PAID');
-      expect(payment.paidAt).not.toBeNull();
-      expect(payment.provider).toBe('mock');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PAID');
+      expect(payment!.paidAt).not.toBeNull();
+      expect(payment!.provider).toBe('mock');
       // The reference recorded is the one that actually settled it.
-      expect(payment.providerReference).toBe(reference);
+      expect(payment!.providerReference).toBe(reference);
 
-      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-      });
-      expect(activated.status).toBe('ACTIVE');
-      expect(activated.endsAt).not.toBeNull();
-      expect(activated.startsAt).not.toBeNull();
+      const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(activated).not.toBeNull();
+      expect(activated!.status).toBe('ACTIVE');
+      expect(activated!.endsAt).not.toBeNull();
+      expect(activated!.startsAt).not.toBeNull();
 
-      const attempt = await ctx.prisma.paymentAttempt.findUniqueOrThrow({
-        where: { id: attemptId },
-      });
-      expect(attempt.status).toBe('SUCCEEDED');
-      expect(attempt.completedAt).not.toBeNull();
+      const attempt = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
+      expect(attempt).not.toBeNull();
+      expect(attempt!.status).toBe('SUCCEEDED');
+      expect(attempt!.completedAt).not.toBeNull();
 
-      const event = await ctx.prisma.paymentEvent.findFirstOrThrow({
-        where: { provider: 'mock' },
-      });
-      expect(event.status).toBe('PROCESSED');
-      expect(event.signatureValid).toBe(true);
-      expect(event.processedAt).not.toBeNull();
+      const event = await ctx.prisma.orm.public.PaymentEvents
+        .where((row) => row.provider.eq(asVarchar<32>('mock')))
+        .first();
+      expect(event).not.toBeNull();
+      expect(event!.status).toBe('PROCESSED');
+      expect(event!.signatureValid).toBe(true);
+      expect(event!.processedAt).not.toBeNull();
 
-      const audit = await ctx.prisma.auditLog.findFirst({
-        where: { action: 'PAYMENT_ONLINE_SETTLED', entityId: subscription.paymentId },
-      });
+      const audit = await ctx.prisma.orm.public.AuditLog
+        .where((row) => and(row.action.eq('PAYMENT_ONLINE_SETTLED'), row.entityId.eq(subscription.paymentId)))
+        .first();
       expect(audit).not.toBeNull();
     });
 
@@ -227,10 +226,9 @@ describe('payments (integration)', () => {
       expect(response.status).toBe(200);
       expect(response.body.outcome).toBe('unresolved');
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
     });
   });
 
@@ -253,20 +251,24 @@ describe('payments (integration)', () => {
       expect(second.status).toBe(200);
       expect(second.body.outcome).toBe('duplicate');
 
-      expect(await ctx.prisma.paymentEvent.count({ where: { provider: 'mock' } })).toBe(1);
+      expect(
+        (await ctx.prisma.orm.public.PaymentEvents
+          .where((row) => row.provider.eq(asVarchar<32>('mock')))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
+      ).toBe(1);
 
-      const attempt = await ctx.prisma.paymentAttempt.findUniqueOrThrow({ where: { id: attemptId } });
-      expect(attempt.status).toBe('SUCCEEDED');
+      const attempt = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
+      expect(attempt).not.toBeNull();
+      expect(attempt!.status).toBe('SUCCEEDED');
 
       // One settlement, one activation — not two periods.
-      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-      });
-      expect(activated.status).toBe('ACTIVE');
+      const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(activated).not.toBeNull();
+      expect(activated!.status).toBe('ACTIVE');
       expect(
-        await ctx.prisma.auditLog.count({
-          where: { action: 'PAYMENT_ONLINE_SETTLED', entityId: subscription.paymentId },
-        }),
+        (await ctx.prisma.orm.public.AuditLog
+          .where((row) => and(row.action.eq('PAYMENT_ONLINE_SETTLED'), row.entityId.eq(subscription.paymentId)))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(1);
     });
 
@@ -283,11 +285,14 @@ describe('payments (integration)', () => {
       expect(again.status).toBe(200);
       expect(again.body.outcome).toBe('already_settled');
 
-      expect(await ctx.prisma.paymentEvent.count({ where: { provider: 'mock' } })).toBe(2);
-      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-      });
-      expect(activated.status).toBe('ACTIVE');
+      expect(
+        (await ctx.prisma.orm.public.PaymentEvents
+          .where((row) => row.provider.eq(asVarchar<32>('mock')))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
+      ).toBe(2);
+      const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(activated).not.toBeNull();
+      expect(activated!.status).toBe('ACTIVE');
     });
   });
 
@@ -306,19 +311,19 @@ describe('payments (integration)', () => {
       });
       expect(response.status).toBe(403);
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
 
       // The forgery is still recorded — flagged, and with no payment attached,
       // because nothing on an unverified payload can be believed.
-      const event = await ctx.prisma.paymentEvent.findFirstOrThrow({
-        where: { signatureValid: false },
-      });
-      expect(event.status).toBe('REJECTED');
-      expect(event.paymentId).toBeNull();
-      expect(event.providerEventId).toMatch(/^unverified:/);
+      const event = await ctx.prisma.orm.public.PaymentEvents
+        .where((row) => row.signatureValid.eq(false))
+        .first();
+      expect(event).not.toBeNull();
+      expect(event!.status).toBe('REJECTED');
+      expect(event!.paymentId).toBeNull();
+      expect(event!.providerEventId).toMatch(/^unverified:/);
     });
 
     it('rejects a callback whose body was altered after signing', async () => {
@@ -359,14 +364,16 @@ describe('payments (integration)', () => {
       expect(response.status).toBe(200);
       expect(response.body.outcome).toBe('rejected_amount');
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
 
-      const event = await ctx.prisma.paymentEvent.findFirstOrThrow({ where: { provider: 'mock' } });
-      expect(event.status).toBe('REJECTED');
-      expect(event.rejectionReason).toBe('rejected_amount');
+      const event = await ctx.prisma.orm.public.PaymentEvents
+        .where((row) => row.provider.eq(asVarchar<32>('mock')))
+        .first();
+      expect(event).not.toBeNull();
+      expect(event!.status).toBe('REJECTED');
+      expect(event!.rejectionReason).toBe('rejected_amount');
     });
 
     it('refuses a callback claiming a different currency', async () => {
@@ -377,10 +384,9 @@ describe('payments (integration)', () => {
       const response = await postWebhook(webhookBody(reference, { currency: 'LBP' }));
       expect(response.body.outcome).toBe('rejected_currency');
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
     });
 
     it('refuses a callback with no amount at all', async () => {
@@ -402,10 +408,9 @@ describe('payments (integration)', () => {
       const response = await postWebhook(webhookBody(reference));
       expect(response.body.outcome).toBe('rejected_amount');
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
     });
 
     it('records a callback for a transaction it does not know', async () => {
@@ -415,9 +420,12 @@ describe('payments (integration)', () => {
       expect(response.status).toBe(200);
       expect(response.body.outcome).toBe('unresolved');
 
-      const event = await ctx.prisma.paymentEvent.findFirstOrThrow({ where: { provider: 'mock' } });
-      expect(event.status).toBe('IGNORED');
-      expect(event.paymentId).toBeNull();
+      const event = await ctx.prisma.orm.public.PaymentEvents
+        .where((row) => row.provider.eq(asVarchar<32>('mock')))
+        .first();
+      expect(event).not.toBeNull();
+      expect(event!.status).toBe('IGNORED');
+      expect(event!.paymentId).toBeNull();
     });
   });
 
@@ -439,7 +447,9 @@ describe('payments (integration)', () => {
       expect(second.body.providerReference).toBe(first.body.providerReference);
 
       expect(
-        await ctx.prisma.paymentAttempt.count({ where: { paymentId: subscription.paymentId } }),
+        (await ctx.prisma.orm.public.PaymentAttempts
+          .where((row) => row.paymentId.eq(subscription.paymentId))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(1);
     });
 
@@ -451,10 +461,11 @@ describe('payments (integration)', () => {
       const failed = await postWebhook(webhookBody(reference, { status: 'FAILED' }));
       expect(failed.body.outcome).toBe('failed');
 
-      const afterFailure = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
+      const afterFailure = await ctx.prisma.orm.public.Payments.first({
+        id: subscription.paymentId,
       });
-      expect(afterFailure.status).toBe('FAILED');
+      expect(afterFailure).not.toBeNull();
+      expect(afterFailure!.status).toBe('FAILED');
 
       const retry = await initiate(member.cookies, subscription.paymentId);
       expect(retry.status).toBe(200);
@@ -463,12 +474,14 @@ describe('payments (integration)', () => {
 
       // The failed attempt is preserved, not overwritten.
       expect(
-        await ctx.prisma.paymentAttempt.count({ where: { paymentId: subscription.paymentId } }),
+        (await ctx.prisma.orm.public.PaymentAttempts
+          .where((row) => row.paymentId.eq(subscription.paymentId))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(2);
       expect(
-        await ctx.prisma.paymentAttempt.count({
-          where: { paymentId: subscription.paymentId, status: 'FAILED' },
-        }),
+        (await ctx.prisma.orm.public.PaymentAttempts
+          .where((row) => and(row.paymentId.eq(subscription.paymentId), row.status.eq('FAILED')))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(1);
     });
 
@@ -565,9 +578,15 @@ describe('payments (integration)', () => {
       expect(second.paymentId).toBe(first.paymentId);
 
       // One obligation, not two.
-      expect(await ctx.prisma.payment.count({ where: { memberId: member.memberId } })).toBe(1);
       expect(
-        await ctx.prisma.subscription.count({ where: { memberId: member.memberId } }),
+        (await ctx.prisma.orm.public.Payments
+          .where((row) => row.memberId.eq(member.memberId))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
+      ).toBe(1);
+      expect(
+        (await ctx.prisma.orm.public.Subscriptions
+          .where((row) => row.memberId.eq(member.memberId))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(1);
     });
 
@@ -587,7 +606,11 @@ describe('payments (integration)', () => {
         .send({ planId, method: 'CASH' });
 
       expect(response.status).toBe(409);
-      expect(await ctx.prisma.payment.count({ where: { memberId: member.memberId } })).toBe(1);
+      expect(
+        (await ctx.prisma.orm.public.Payments
+          .where((row) => row.memberId.eq(member.memberId))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
+      ).toBe(1);
     });
 
     it('refuses an over-long key rather than letting the database reject it', async () => {
@@ -620,16 +643,14 @@ describe('payments (integration)', () => {
       const report = await reconciliation.reconcile();
       expect(report.settledFromProvider).toBe(1);
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PAID');
-      expect(payment.providerReference).toBe(reference);
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PAID');
+      expect(payment!.providerReference).toBe(reference);
 
-      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-      });
-      expect(activated.status).toBe('ACTIVE');
+      const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(activated).not.toBeNull();
+      expect(activated!.status).toBe('ACTIVE');
     });
 
     it('leaves a payment alone while the provider still says pending', async () => {
@@ -640,10 +661,9 @@ describe('payments (integration)', () => {
       const report = await reconciliation.reconcile();
       expect(report.settledFromProvider).toBe(0);
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
     });
 
     it('refuses to settle when the provider collected a different amount', async () => {
@@ -656,10 +676,9 @@ describe('payments (integration)', () => {
       const report = await reconciliation.reconcile();
       expect(report.settledFromProvider).toBe(0);
 
-      const payment = await ctx.prisma.payment.findUniqueOrThrow({
-        where: { id: subscription.paymentId },
-      });
-      expect(payment.status).toBe('PENDING');
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment).not.toBeNull();
+      expect(payment!.status).toBe('PENDING');
     });
 
     it('activates a membership that was paid but never activated', async () => {
@@ -669,19 +688,19 @@ describe('payments (integration)', () => {
       await postWebhook(webhookBody(reference));
 
       // Reproduce a crash between the payment commit and the activation.
-      await ctx.prisma.subscription.update({
-        where: { id: subscription.id },
-        data: { status: 'PENDING_PAYMENT', startsAt: null, endsAt: null },
+      await ctx.prisma.orm.public.Subscriptions.where({ id: subscription.id }).update({
+        status: 'PENDING_PAYMENT',
+        startsAt: null,
+        endsAt: null,
       });
 
       const report = await reconciliation.reconcile();
       expect(report.repairedEntitlements).toBe(1);
 
-      const activated = await ctx.prisma.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-      });
-      expect(activated.status).toBe('ACTIVE');
-      expect(activated.endsAt).not.toBeNull();
+      const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(activated).not.toBeNull();
+      expect(activated!.status).toBe('ACTIVE');
+      expect(activated!.endsAt).not.toBeNull();
     });
 
     it('is safe to run repeatedly', async () => {
@@ -695,9 +714,9 @@ describe('payments (integration)', () => {
 
       expect(second.settledFromProvider).toBe(0);
       expect(
-        await ctx.prisma.auditLog.count({
-          where: { action: 'PAYMENT_ONLINE_SETTLED', entityId: subscription.paymentId },
-        }),
+        (await ctx.prisma.orm.public.AuditLog
+          .where((row) => and(row.action.eq('PAYMENT_ONLINE_SETTLED'), row.entityId.eq(subscription.paymentId)))
+          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
       ).toBe(1);
     });
 
@@ -705,18 +724,20 @@ describe('payments (integration)', () => {
       const member = await signUpMember('+96171111111');
       const { attemptId } = await startOnline(member.cookies);
 
-      await ctx.prisma.paymentAttempt.update({
-        where: { id: attemptId },
-        data: { startedAt: new Date(Date.now() - 2 * 60 * 60 * 1000) },
+      await ctx.prisma.orm.public.PaymentAttempts.where({ id: attemptId }).update({
+        startedAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - 2 * 60 * 60 * 1000)),
       });
-      await backdatePayment((await ctx.prisma.paymentAttempt.findUniqueOrThrow({ where: { id: attemptId } })).paymentId);
+      const abandoned = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
+      expect(abandoned).not.toBeNull();
+      await backdatePayment(abandoned!.paymentId);
 
       const report = await reconciliation.reconcile();
       expect(report.abandonedAttempts).toBe(1);
 
-      const attempt = await ctx.prisma.paymentAttempt.findUniqueOrThrow({ where: { id: attemptId } });
-      expect(attempt.status).toBe('ABANDONED');
-      expect(attempt.completedAt).not.toBeNull();
+      const attempt = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
+      expect(attempt).not.toBeNull();
+      expect(attempt!.status).toBe('ABANDONED');
+      expect(attempt!.completedAt).not.toBeNull();
     });
   });
 
@@ -727,18 +748,24 @@ describe('payments (integration)', () => {
   describe('admin access', () => {
     async function adminCookies(): Promise<string[]> {
       const { hash, params } = await hashPassword('AdminPass!2345678');
-      await ctx.prisma.user.create({
-        data: {
+      await ctx.prisma.runInTransaction(async (tx) => {
+        const user = await tx.orm.public.Users.create({
           role: 'ADMIN',
-          firstName: 'Studio',
-          fatherName: '',
-          familyName: 'Owner',
-          email: 'admin@test.example',
-          emailNormalized: 'admin@test.example',
-          phone: '+96170000000',
-          phoneNormalized: '+96170000000',
-          credential: { create: { passwordHash: hash, params: params as unknown as object } },
-        },
+          firstName: asVarchar<80>('Studio'),
+          fatherName: asVarchar<80>(''),
+          familyName: asVarchar<80>('Owner'),
+          email: asVarchar<254>('admin@test.example'),
+          emailNormalized: asVarchar<254>('admin@test.example'),
+          phone: asVarchar<32>('+96170000000'),
+          phoneNormalized: asVarchar<20>('+96170000000'),
+          updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        });
+        await tx.orm.public.Credentials.create({
+          userId: user.id,
+          passwordHash: asVarchar<255>(hash),
+          params: params as unknown as JsonValue,
+          updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        });
       });
 
       const login = await request(ctx.app.getHttpServer())

@@ -27,14 +27,21 @@
  */
 
 import { existsSync } from 'node:fs';
-import { PrismaClient } from '../src/generated/prisma/client';
-import { createPgAdapter } from '../src/core/prisma/pg-adapter';
 import { importCanonicalContent, printReport } from './content/import-content';
 
 // Node 20.12+ can load .env without a dependency, matching prisma/seed.ts.
 if (existsSync('.env')) {
   process.loadEnvFile('.env');
 }
+
+/**
+ * The process-wide client, required rather than imported.
+ *
+ * `db.ts` sizes its `pg.Pool` when it is first evaluated and reads
+ * `DATABASE_URL` at that moment. A top-level `import` would be hoisted ahead of
+ * the `loadEnvFile` above, so it is required here, after the load.
+ */
+const { db, pool } = require('../src/core/prisma/db') as typeof import('../src/core/prisma/db');
 
 async function main(): Promise<void> {
   const overwrite = process.argv.includes('--overwrite');
@@ -44,8 +51,6 @@ async function main(): Promise<void> {
       'DATABASE_URL is not set. Export it or put it in .env before running the content bootstrap.',
     );
   }
-
-  const prisma = new PrismaClient({ adapter: createPgAdapter() });
 
   try {
     const target = (process.env['DATABASE_URL'] ?? '')
@@ -57,7 +62,7 @@ async function main(): Promise<void> {
     }
     console.log('');
 
-    const report = await importCanonicalContent(prisma, { overwrite });
+    const report = await importCanonicalContent(db, { overwrite });
     printReport(report);
 
     console.log('');
@@ -72,7 +77,9 @@ async function main(): Promise<void> {
       console.log('Import finished. Nothing was deleted.');
     }
   } finally {
-    await prisma.$disconnect();
+    // Close the client, then the pool it was handed, so the process exits.
+    await db.close();
+    if (!pool.ended) await pool.end();
   }
 }
 

@@ -1,8 +1,14 @@
 import request from 'supertest';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { hashPassword } from '../src/core/auth/password';
+import { asTimestamp, asVarchar, type InputJsonValue } from '../src/core/prisma/types';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
+
+/** A `Date` as the branded timestamptz text the contract's write payload takes. */
+const ts = (value: Date | string): TimestamptzString<6> =>
+  asTimestamp<TimestamptzString<6>>(value);
 
 /**
  * Phase 8 — programmes, progress, notifications.
@@ -29,18 +35,22 @@ describe('programmes, progress and notifications (integration)', () => {
     await resetDatabase(ctx.prisma);
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
-    await ctx.prisma.user.create({
-      data: {
-        role: 'ADMIN',
-        firstName: 'Studio',
-        fatherName: '',
-        familyName: 'Owner',
-        email: 'admin@test.example',
-        emailNormalized: 'admin@test.example',
-        phone: '+96170000000',
-        phoneNormalized: '+96170000000',
-        credential: { create: { passwordHash: hash, params: params as unknown as object } },
-      },
+    const admin = await ctx.prisma.orm.public.Users.create({
+      role: 'ADMIN',
+      firstName: asVarchar<80>('Studio'),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Owner'),
+      email: asVarchar<254>('admin@test.example'),
+      emailNormalized: asVarchar<254>('admin@test.example'),
+      phone: asVarchar<32>('+96170000000'),
+      phoneNormalized: asVarchar<20>('+96170000000'),
+      updatedAt: ts(new Date()),
+    });
+    await ctx.prisma.orm.public.Credentials.create({
+      userId: admin.id,
+      passwordHash: asVarchar<255>(hash),
+      params: params as unknown as InputJsonValue,
+      updatedAt: ts(new Date()),
     });
 
     const login = await request(ctx.app.getHttpServer())
@@ -65,12 +75,13 @@ describe('programmes, progress and notifications (integration)', () => {
       });
     expect(response.status).toBe(201);
 
-    const user = await ctx.prisma.user.findUniqueOrThrow({
-      where: { phoneNormalized: phone },
-      include: { member: true },
-    });
+    const user = await ctx.prisma.orm.public.Users
+      .where((row) => row.phoneNormalized.eq(asVarchar<20>(phone)))
+      .include('members')
+      .first();
+    if (!user) throw new Error('member not found');
     return {
-      memberId: user.member!.id,
+      memberId: user.members!.id,
       userId: user.id,
       cookies: response.headers['set-cookie'] as unknown as string[],
     };
@@ -149,7 +160,10 @@ describe('programmes, progress and notifications (integration)', () => {
       // pointing at an id that no longer existed and emptied the screen.
       expect(renamed.body.plan.name).toBe('Second');
       expect(renamed.body.days).toHaveLength(1);
-      expect(await ctx.prisma.workoutPlan.count({ where: { memberId: member.memberId } })).toBe(1);
+      const { n: planCount } = await ctx.prisma.orm.public.WorkoutPlans
+        .where({ memberId: member.memberId })
+        .aggregate((aggregate) => ({ n: aggregate.count() }));
+      expect(planCount).toBe(1);
     });
 
     it('refuses a day or exercise belonging to another member', async () => {
@@ -195,11 +209,10 @@ describe('programmes, progress and notifications (integration)', () => {
         .send({ name: 'Plank', sets: 3, reps: 30 });
       expect(addExercise.status).toBe(404);
 
-      const untouched = await ctx.prisma.workoutDay.findUniqueOrThrow({
-        where: { id: ritaDayId },
-      });
-      expect(untouched.title).toBe('Legs');
-      expect(untouched.weekday).toBe('MON');
+      const untouched = await ctx.prisma.orm.public.WorkoutDays.first({ id: ritaDayId });
+      expect(untouched).not.toBeNull();
+      expect(untouched!.title).toBe('Legs');
+      expect(untouched!.weekday).toBe('MON');
     });
 
     it('removes a day and everything on it, in one step', async () => {
@@ -233,7 +246,10 @@ describe('programmes, progress and notifications (integration)', () => {
         .expect(200);
 
       expect(after.body.days).toHaveLength(0);
-      expect(await ctx.prisma.exercise.count()).toBe(0);
+      const { n: exerciseCount } = await ctx.prisma.orm.public.Exercises.aggregate(
+        (aggregate) => ({ n: aggregate.count() }),
+      );
+      expect(exerciseCount).toBe(0);
     });
 
     it('is not reachable without a member session', async () => {
@@ -282,7 +298,10 @@ describe('programmes, progress and notifications (integration)', () => {
       expect(corrected.body.weightKg).toBe('61.90');
 
       // One row, not two: the unique index decided it, not the request.
-      expect(await ctx.prisma.weightEntry.count({ where: { memberId: member.memberId } })).toBe(1);
+      const { n: weightCount } = await ctx.prisma.orm.public.WeightEntries
+        .where({ memberId: member.memberId })
+        .aggregate((aggregate) => ({ n: aggregate.count() }));
+      expect(weightCount).toBe(1);
     });
 
     it('returns the member own readings, newest first', async () => {
@@ -339,7 +358,10 @@ describe('programmes, progress and notifications (integration)', () => {
             .set('Cookie', nadia.cookies)
         ).status,
       ).toBe(404);
-      expect(await ctx.prisma.weightEntry.count()).toBe(1);
+      const { n: remainingWeights } = await ctx.prisma.orm.public.WeightEntries.aggregate(
+        (aggregate) => ({ n: aggregate.count() }),
+      );
+      expect(remainingWeights).toBe(1);
     });
 
     it('rejects a weight that is not a real figure, and a date that is not a day', async () => {
@@ -368,13 +390,11 @@ describe('programmes, progress and notifications (integration)', () => {
   describe('notifications', () => {
     /** Written directly: nothing in the API creates a notice, by design. */
     async function pushNotice(memberId: string, dedupeKey: string) {
-      return ctx.prisma.notification.create({
-        data: {
-          memberId,
-          type: 'MEMBERSHIP_EXPIRING',
-          dedupeKey,
-          data: { subscriptionId: dedupeKey },
-        },
+      return ctx.prisma.orm.public.Notifications.create({
+        memberId,
+        _type: 'MEMBERSHIP_EXPIRING',
+        dedupeKey: asVarchar<128>(dedupeKey),
+        data: { subscriptionId: dedupeKey },
       });
     }
 
@@ -405,8 +425,7 @@ describe('programmes, progress and notifications (integration)', () => {
         .set('Cookie', member.cookies)
         .expect(204);
 
-      const readAt = (await ctx.prisma.notification.findUniqueOrThrow({ where: { id: first.id } }))
-        .readAt;
+      const readAt = (await ctx.prisma.orm.public.Notifications.first({ id: first.id }))!.readAt;
       expect(readAt).not.toBeNull();
 
       // Idempotent: the second press is a success and changes nothing.
@@ -416,7 +435,7 @@ describe('programmes, progress and notifications (integration)', () => {
         .set('Cookie', member.cookies)
         .expect(204);
       expect(
-        (await ctx.prisma.notification.findUniqueOrThrow({ where: { id: first.id } })).readAt,
+        (await ctx.prisma.orm.public.Notifications.first({ id: first.id }))!.readAt,
       ).toEqual(readAt);
 
       const all = await request(ctx.app.getHttpServer())
@@ -454,7 +473,7 @@ describe('programmes, progress and notifications (integration)', () => {
       ).toBe(404);
 
       expect(
-        (await ctx.prisma.notification.findUniqueOrThrow({ where: { id: notice.id } })).readAt,
+        (await ctx.prisma.orm.public.Notifications.first({ id: notice.id }))!.readAt,
       ).toBeNull();
 
       const cleared = await request(ctx.app.getHttpServer())

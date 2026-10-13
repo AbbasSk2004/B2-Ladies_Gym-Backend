@@ -6,7 +6,7 @@ import type {
   PaymentMethod,
   PaymentPurpose,
   PaymentStatus,
-} from '../../generated/prisma/client';
+} from '../../core/prisma/types';
 
 /**
  * A payment as the API reports it.

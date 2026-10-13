@@ -32,7 +32,14 @@
  * set is left exactly where it is.
  */
 
-import type { Prisma, PrismaClient } from '../../src/generated/prisma/client';
+import type { Models } from '../contract';
+import {
+  asNumeric,
+  asTimestamp,
+  asVarchar,
+  type InputJsonValue,
+  type User,
+} from '../../src/core/prisma/types';
 import {
   CANONICAL_CURRENCIES,
   CANONICAL_FAQS,
@@ -45,6 +52,21 @@ import {
   CANONICAL_WEEK,
 } from './public-content';
 
+/**
+ * The client the import writes through.
+ *
+ * Only the ORM surface is needed, and typing it that way keeps the import a
+ * plain function of its data layer: the two entry points pass the process-wide
+ * `db` singleton, and the integration suite passes the injectable
+ * `PrismaService` — both expose the same `orm` facet.
+ */
+type ImportClient = Pick<typeof import('../../src/core/prisma/db').db, 'orm'>;
+
+/** A `timestamptz` write value; every timestamp column shares this shape. */
+type Timestamp = User['updatedAt'];
+
+const now = (): Timestamp => asTimestamp<Timestamp>(new Date());
+
 /* -------------------------------------------------------------------------- */
 /* Comparison                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -54,10 +76,10 @@ import {
  *
  * Necessary because the two sides are typed differently for the same fact:
  * `price_minor` arrives from Prisma as a `bigint` and is written as one,
- * `usd_equivalent_display` as a `Decimal` against a canonical string, and every
- * JSON column comes back with its keys in Postgres's own order rather than the
- * order they were written in. Comparing the raw values would report a change on
- * every run for rows nobody touched.
+ * `usd_equivalent_display` as PostgreSQL `numeric` text against a canonical
+ * string, and every JSON column comes back with its keys in Postgres's own
+ * order rather than the order they were written in. Comparing the raw values
+ * would report a change on every run for rows nobody touched.
  */
 function normalize(value: unknown): unknown {
   if (value === null || value === undefined) return null;
@@ -67,11 +89,6 @@ function normalize(value: unknown): unknown {
   }
   if (Array.isArray(value)) return value.map(normalize);
   if (typeof value === 'object') {
-    // Prisma's Decimal is string-comparable and has no enumerable keys, so it
-    // has to be recognised before the generic object branch flattens it to {}.
-    if (typeof (value as { toFixed?: unknown }).toFixed === 'function') {
-      return String(value);
-    }
     const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
       a.localeCompare(b),
     );
@@ -112,8 +129,8 @@ interface Reconciliation<T> {
 
 /**
  * Generic over the canonical record so the caller can hand `fill` straight to
- * Prisma: `Partial<typeof canonical>` is exactly the shape an update accepts,
- * with no cast at the call site.
+ * the update: `Partial<typeof canonical>` is exactly the shape it accepts, with
+ * no cast at the call site.
  */
 function reconcile<T extends Record<string, unknown>>(
   existing: Record<string, unknown>,
@@ -175,8 +192,16 @@ export interface ImportOptions {
   overwrite?: boolean;
 }
 
+/** The columns a section reconciliation may write. */
+type SectionUpdate = Partial<
+  Pick<
+    Models.public_ContentSections,
+    'draft' | 'published' | 'status' | 'publishedAt' | 'updatedAt'
+  >
+>;
+
 export async function importCanonicalContent(
-  prisma: PrismaClient,
+  client: ImportClient,
   options: ImportOptions = {},
 ): Promise<ImportReport> {
   const overwrite = options.overwrite === true;
@@ -187,30 +212,34 @@ export async function importCanonicalContent(
   // can reference a currency code, and their values are facts about money
   // rather than anything the gym edits.
   for (const currency of CANONICAL_CURRENCIES) {
-    await prisma.currency.upsert({
-      where: { code: currency.code },
+    const code = asVarchar<3>(currency.code);
+    const updatedAt = now();
+    await client.orm.public.Currencies.upsert({
       create: {
-        code: currency.code,
+        code,
         exponent: currency.exponent,
-        unitsPerUsd: currency.unitsPerUsd,
+        unitsPerUsd:
+          currency.unitsPerUsd === null ? null : asNumeric<18, 6>(currency.unitsPerUsd),
+        updatedAt,
       },
-      update: {},
+      update: { updatedAt },
+      conflictOn: { code },
     });
   }
 
   /* ---- Singleton sections ----------------------------------------------- */
   for (const section of CANONICAL_SECTIONS) {
-    const existing = await prisma.contentSection.findUnique({ where: { key: section.key } });
+    const existing = await client.orm.public.ContentSections.first({ key: section.key });
+    const updatedAt = now();
 
     if (!existing) {
-      await prisma.contentSection.create({
-        data: {
-          key: section.key,
-          draft: section.payload,
-          published: section.payload,
-          status: 'PUBLISHED',
-          publishedAt: new Date(),
-        },
+      await client.orm.public.ContentSections.create({
+        key: section.key,
+        draft: section.payload,
+        published: section.payload,
+        status: 'PUBLISHED',
+        publishedAt: updatedAt,
+        updatedAt,
       });
       report.created.push(`section ${section.key}`);
       continue;
@@ -222,14 +251,12 @@ export async function importCanonicalContent(
     );
 
     if (overwrite) {
-      await prisma.contentSection.update({
-        where: { key: section.key },
-        data: {
-          draft: section.payload,
-          published: section.payload,
-          status: 'PUBLISHED',
-          publishedAt: existing.publishedAt ?? new Date(),
-        },
+      await client.orm.public.ContentSections.where({ key: section.key }).update({
+        draft: section.payload,
+        published: section.payload,
+        status: 'PUBLISHED',
+        publishedAt: existing.publishedAt ?? updatedAt,
+        updatedAt,
       });
       report.filled.push({
         label: `section ${section.key}`,
@@ -250,14 +277,14 @@ export async function importCanonicalContent(
       });
     }
 
-    const storedDraft = existing.draft as Record<string, unknown>;
-    const storedPublished = existing.published as Record<string, unknown> | null;
-    const data: Prisma.ContentSectionUpdateInput = {};
+    const storedDraft = existing.draft as Record<string, InputJsonValue>;
+    const storedPublished = existing.published as Record<string, InputJsonValue> | null;
+    const data: SectionUpdate = {};
 
     // The reconciled keys are payload keys (eyebrow, navigation, …), so they
     // are merged INTO the payload rather than assigned beside it.
     if (Object.keys(reconciliation.fill).length > 0) {
-      data.draft = { ...storedDraft, ...reconciliation.fill } as Prisma.InputJsonObject;
+      data.draft = { ...storedDraft, ...reconciliation.fill } as InputJsonValue;
     }
 
     // A section is read from `published`, so a payload filled only into `draft`
@@ -277,13 +304,16 @@ export async function importCanonicalContent(
         data.published = {
           ...storedPublished,
           ...missingFromPublished,
-        } as Prisma.InputJsonObject;
+        } as InputJsonValue;
       }
     }
 
     const filledFields = Object.keys(reconciliation.fill);
     if (Object.keys(data).length > 0) {
-      await prisma.contentSection.update({ where: { key: section.key }, data });
+      // A write through Prisma 6 refreshed `updatedAt` for us; Prisma 8 dropped
+      // the directive, so the import stamps it explicitly.
+      data.updatedAt = updatedAt;
+      await client.orm.public.ContentSections.where({ key: section.key }).update(data);
       report.filled.push({ label: `section ${section.key}`, fields: filledFields });
     } else {
       report.unchanged.push(`section ${section.key}`);
@@ -298,8 +328,9 @@ export async function importCanonicalContent(
       period: plan.period,
       durationDays: plan.durationDays,
       priceMinor: plan.priceMinor,
-      currencyCode: plan.currencyCode,
-      usdEquivalentDisplay: plan.usdEquivalentDisplay,
+      currencyCode: asVarchar<3>(plan.currencyCode),
+      usdEquivalentDisplay:
+        plan.usdEquivalentDisplay === null ? null : asNumeric<12, 2>(plan.usdEquivalentDisplay),
       entitlementMode: plan.entitlementMode,
       includedPerCycle: plan.includedPerCycle,
       perClassPriceMinor: plan.perClassPriceMinor,
@@ -310,18 +341,18 @@ export async function importCanonicalContent(
       position: plan.position,
     };
 
-    const existing = await prisma.membershipPlan.findUnique({ where: { id: plan.id } });
+    const existing = await client.orm.public.MembershipPlans.first({ id: plan.id });
     const label = `plan ${plan.name.en}`;
+    const updatedAt = now();
 
     if (!existing) {
-      await prisma.membershipPlan.create({
-        data: {
-          id: plan.id,
-          ...canonical,
-          // Published, because this content is on the live public site today.
-          status: 'PUBLISHED',
-          publishedAt: new Date(),
-        },
+      await client.orm.public.MembershipPlans.create({
+        id: plan.id,
+        ...canonical,
+        // Published, because this content is on the live public site today.
+        status: 'PUBLISHED',
+        publishedAt: updatedAt,
+        updatedAt,
       });
       report.created.push(label);
       continue;
@@ -339,17 +370,15 @@ export async function importCanonicalContent(
       continue;
     }
 
-    await prisma.membershipPlan.update({
-      where: { id: plan.id },
-      data: {
-        ...fill,
-        // A plan that has never been published is completed by publishing it:
-        // it is content the website is already showing. A plan an administrator
-        // deliberately hid stays hidden — `status` is never in the fill set.
-        ...(existing.status === 'DRAFT' && existing.publishedAt === null
-          ? { status: 'PUBLISHED' as const, publishedAt: new Date() }
-          : {}),
-      },
+    await client.orm.public.MembershipPlans.where({ id: plan.id }).update({
+      ...fill,
+      updatedAt,
+      // A plan that has never been published is completed by publishing it:
+      // it is content the website is already showing. A plan an administrator
+      // deliberately hid stays hidden — `status` is never in the fill set.
+      ...(existing.status === 'DRAFT' && existing.publishedAt === null
+        ? { status: 'PUBLISHED' as const, publishedAt: updatedAt }
+        : {}),
     });
     report.filled.push({ label, fields: Object.keys(fill) });
   }
@@ -361,17 +390,22 @@ export async function importCanonicalContent(
       description: bundle.description,
       sessions: bundle.sessions,
       priceMinor: bundle.priceMinor,
-      currencyCode: bundle.currencyCode,
+      currencyCode: asVarchar<3>(bundle.currencyCode),
       billingPeriod: bundle.billingPeriod,
       benefits: bundle.benefits,
       position: bundle.position,
     };
-    const existing = await prisma.trainingPackage.findUnique({ where: { id: bundle.id } });
+    const existing = await client.orm.public.TrainingPackages.first({ id: bundle.id });
     const label = `package ${bundle.name.en}`;
+    const updatedAt = now();
 
     if (!existing) {
-      await prisma.trainingPackage.create({
-        data: { id: bundle.id, ...canonical, status: 'PUBLISHED', publishedAt: new Date() },
+      await client.orm.public.TrainingPackages.create({
+        id: bundle.id,
+        ...canonical,
+        status: 'PUBLISHED',
+        publishedAt: updatedAt,
+        updatedAt,
       });
       report.created.push(label);
       continue;
@@ -388,14 +422,12 @@ export async function importCanonicalContent(
       continue;
     }
 
-    await prisma.trainingPackage.update({
-      where: { id: bundle.id },
-      data: {
-        ...fill,
-        ...(existing.status === 'DRAFT' && existing.publishedAt === null
-          ? { status: 'PUBLISHED' as const, publishedAt: new Date() }
-          : {}),
-      },
+    await client.orm.public.TrainingPackages.where({ id: bundle.id }).update({
+      ...fill,
+      updatedAt,
+      ...(existing.status === 'DRAFT' && existing.publishedAt === null
+        ? { status: 'PUBLISHED' as const, publishedAt: updatedAt }
+        : {}),
     });
     report.filled.push({ label, fields: Object.keys(fill) });
   }
@@ -409,12 +441,16 @@ export async function importCanonicalContent(
       image: service.image ?? undefined,
       position: service.position,
     };
-    const existing = await prisma.service.findUnique({ where: { id: service.id } });
+    const existing = await client.orm.public.Services.first({ id: service.id });
     const label = `service ${service.title.en}`;
+    const updatedAt = now();
 
     if (!existing) {
-      await prisma.service.create({
-        data: { id: service.id, ...canonical, status: 'PUBLISHED' },
+      await client.orm.public.Services.create({
+        id: service.id,
+        ...canonical,
+        status: 'PUBLISHED',
+        updatedAt,
       });
       report.created.push(label);
       continue;
@@ -431,12 +467,10 @@ export async function importCanonicalContent(
       continue;
     }
 
-    await prisma.service.update({
-      where: { id: service.id },
-      data: {
-        ...fill,
-        ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' as const } : {}),
-      },
+    await client.orm.public.Services.where({ id: service.id }).update({
+      ...fill,
+      updatedAt,
+      ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' as const } : {}),
     });
     report.filled.push({ label, fields: Object.keys(fill) });
   }
@@ -448,11 +482,17 @@ export async function importCanonicalContent(
       answer: faq.answer,
       position: faq.position,
     };
-    const existing = await prisma.faq.findUnique({ where: { id: faq.id } });
+    const existing = await client.orm.public.Faqs.first({ id: faq.id });
     const label = `faq ${faq.id.slice(-4)}`;
+    const updatedAt = now();
 
     if (!existing) {
-      await prisma.faq.create({ data: { id: faq.id, ...canonical, status: 'PUBLISHED' } });
+      await client.orm.public.Faqs.create({
+        id: faq.id,
+        ...canonical,
+        status: 'PUBLISHED',
+        updatedAt,
+      });
       report.created.push(label);
       continue;
     }
@@ -468,12 +508,10 @@ export async function importCanonicalContent(
       continue;
     }
 
-    await prisma.faq.update({
-      where: { id: faq.id },
-      data: {
-        ...fill,
-        ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' as const } : {}),
-      },
+    await client.orm.public.Faqs.where({ id: faq.id }).update({
+      ...fill,
+      updatedAt,
+      ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' as const } : {}),
     });
     report.filled.push({ label, fields: Object.keys(fill) });
   }
@@ -486,21 +524,19 @@ export async function importCanonicalContent(
       rating: testimonial.rating,
       position: testimonial.position,
     };
-    const existing = await prisma.testimonial.findUnique({ where: { id: testimonial.id } });
+    const existing = await client.orm.public.Testimonials.first({ id: testimonial.id });
     const label = `review ${testimonial.name.en}`;
 
     if (!existing) {
-      await prisma.testimonial.create({
-        data: {
-          id: testimonial.id,
-          ...canonical,
-          // Published, because these are the reviews the live site renders and
-          // the content owner supplied them. A review arriving from a public
-          // form is a different path and still lands PENDING.
-          status: 'PUBLISHED',
-          source: 'ADMIN',
-          reviewedAt: new Date(),
-        },
+      await client.orm.public.Testimonials.create({
+        id: testimonial.id,
+        ...canonical,
+        // Published, because these are the reviews the live site renders and
+        // the content owner supplied them. A review arriving from a public
+        // form is a different path and still lands PENDING.
+        status: 'PUBLISHED',
+        source: 'ADMIN',
+        reviewedAt: now(),
       });
       report.created.push(label);
       continue;
@@ -523,7 +559,7 @@ export async function importCanonicalContent(
       continue;
     }
 
-    await prisma.testimonial.update({ where: { id: testimonial.id }, data: fill });
+    await client.orm.public.Testimonials.where({ id: testimonial.id }).update(fill);
     report.filled.push({ label, fields: Object.keys(fill) });
   }
 
@@ -532,26 +568,27 @@ export async function importCanonicalContent(
   // Not iterated from a list because there is only ever one to import, and the
   // active-schedule uniqueness means a second would be rejected anyway.
   {
-    const existing = await prisma.openingSchedule.findFirst({
-      orderBy: { createdAt: 'asc' },
-      include: { days: { include: { periods: true } } },
-    });
+    const existing = await client.orm.public.OpeningSchedules
+      .orderBy((schedule) => schedule.createdAt.asc())
+      .include('openingDays', (day) => day.include('openingPeriods'))
+      .first();
 
     if (!existing) {
-      await prisma.openingSchedule.create({
-        data: {
-          name: CANONICAL_SCHEDULE_NAME,
-          isActive: true,
-          status: 'PUBLISHED',
-          days: {
-            create: CANONICAL_WEEK.map((weekday) => ({ weekday, closed: false })),
-          },
-        },
+      await client.orm.public.OpeningSchedules.create({
+        name: CANONICAL_SCHEDULE_NAME,
+        isActive: true,
+        status: 'PUBLISHED',
+        updatedAt: now(),
+        // The schedule and its days are one atomic nested create, exactly as
+        // before — a schedule that exists without its seven days would be an
+        // import that half ran.
+        openingDays: (days) =>
+          days.create(CANONICAL_WEEK.map((weekday) => ({ weekday, closed: false }))),
       });
       report.created.push('opening schedule Regular');
     } else {
       const missingDays = CANONICAL_WEEK.filter(
-        (weekday) => !existing.days.some((day) => day.weekday === weekday),
+        (weekday) => !existing.openingDays.some((day) => day.weekday === weekday),
       );
 
       // The site publishes a day as "open, times to be confirmed". A day the
@@ -559,39 +596,36 @@ export async function importCanonicalContent(
       // real difference between what is stored and what the website shows. It
       // is reported here rather than corrected, because the times might be the
       // desk's genuine hours entered through the CMS.
-      const differingDays = existing.days.filter(
-        (day) => day.closed || day.periods.length > 0,
+      const differingDays = existing.openingDays.filter(
+        (day) => day.closed || day.openingPeriods.length > 0,
       );
       if (differingDays.length > 0) {
         report.diverged.push({
           label: 'opening schedule Regular',
           fields: differingDays.map((day) =>
-            day.periods.length > 0
-              ? `${day.weekday} (${day.periods.length} time block(s) not in the source)`
+            day.openingPeriods.length > 0
+              ? `${day.weekday} (${day.openingPeriods.length} time block(s) not in the source)`
               : `${day.weekday} (closed, source has it open at unspecified times)`,
           ),
         });
       }
 
       if (overwrite) {
-        await prisma.openingPeriod.deleteMany({
-          where: { day: { scheduleId: existing.id } },
-        });
-        await prisma.openingDay.updateMany({
-          where: { scheduleId: existing.id },
-          data: { closed: false },
-        });
+        await client.orm.public.OpeningPeriods
+          .where((period) => period.day.some((day) => day.scheduleId.eq(existing.id)))
+          .deleteAll();
+        await client.orm.public.OpeningDays
+          .where((day) => day.scheduleId.eq(existing.id))
+          .updateAll({ closed: false });
       }
 
       if (missingDays.length > 0) {
-        await prisma.openingDay.createMany({
-          data: missingDays.map((weekday) => ({
-            scheduleId: existing.id,
-            weekday,
-            closed: false,
-          })),
-          skipDuplicates: true,
-        });
+        // `skipDuplicates` on the (schedule_id, weekday) unique index becomes
+        // an `onConflict: 'skip'` insert of the missing days.
+        await client.orm.public.OpeningDays.createAll(
+          missingDays.map((weekday) => ({ scheduleId: existing.id, weekday, closed: false })),
+          { onConflict: 'skip', conflictOn: ['scheduleId', 'weekday'] },
+        );
         report.filled.push({
           label: 'opening schedule Regular',
           fields: missingDays.map((weekday) => `day ${weekday}`),
@@ -615,15 +649,14 @@ export async function importCanonicalContent(
       // content decision rather than an administrator's, so it is taken here —
       // but only when nothing else is active, never by displacing one.
       if (!existing.isActive) {
-        const anotherIsActive =
-          (await prisma.openingSchedule.count({ where: { isActive: true } })) > 0;
-        if (!anotherIsActive) {
-          await prisma.openingSchedule.update({
-            where: { id: existing.id },
-            data: {
-              isActive: true,
-              ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' } : {}),
-            },
+        const otherActive = await client.orm.public.OpeningSchedules
+          .where((schedule) => schedule.isActive.eq(true))
+          .aggregate((aggregate) => ({ n: aggregate.count() }));
+        if (otherActive.n === 0) {
+          await client.orm.public.OpeningSchedules.where({ id: existing.id }).update({
+            isActive: true,
+            updatedAt: now(),
+            ...(existing.status === 'DRAFT' ? { status: 'PUBLISHED' as const } : {}),
           });
           report.filled.push({ label: 'opening schedule Regular', fields: ['isActive'] });
         } else {
@@ -640,10 +673,10 @@ export async function importCanonicalContent(
   // A plan whose period label is still the migration's empty sentinel would
   // print a blank line above its price. Reported rather than guessed at, and
   // caught here rather than at render time.
-  const publishedPlans = await prisma.membershipPlan.findMany({
-    where: { status: 'PUBLISHED' },
-    select: { name: true, billingPeriod: true },
-  });
+  const publishedPlans = await client.orm.public.MembershipPlans
+    .where((plan) => plan.status.eq('PUBLISHED'))
+    .select('name', 'billingPeriod')
+    .all();
   for (const plan of publishedPlans) {
     if (isUnset(plan.billingPeriod)) {
       report.incomplete.push(`plan ${JSON.stringify(plan.name)} has no billing period label`);

@@ -1,11 +1,22 @@
 import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
-import { Prisma } from '../../generated/prisma/client';
-import type { ClassSessionStatus, EnrollmentStatus, PaymentMethod, PaymentStatus } from '../../generated/prisma/client';
+import type {
+  ClassSessionStatus,
+  EnrollmentSource,
+  EnrollmentStatus,
+  InputJsonValue,
+  Payment,
+  PaymentMethod,
+  PaymentStatus,
+} from '../../core/prisma/types';
+import { asTimestamp } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
+import { classifyDbError } from '../../core/errors/db-constraints';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode, JoinBlockedReason } from '../../core/errors/error-codes';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
 import { PaymentsService } from '../payments/payments.service';
@@ -13,25 +24,70 @@ import type { PaymentProvider } from '../payments/payment-provider';
 import { ClassPricingService, type PriceResolution } from './class-pricing.service';
 import type { AdminEnrollmentView, AdminEnrollmentDetailView, ClassEligibilityView, EnrollmentView, MyEnrollmentView } from './views';
 
-const ENROLLMENT_SELECT = {
-  id: true,
-  sessionId: true,
-  memberId: true,
-  status: true,
-  coveredByPlan: true,
-  source: true,
-  requestedAt: true,
-  approvedAt: true,
-  confirmedAt: true,
-  cancelledAt: true,
-  payments: {
-    orderBy: { createdAt: 'desc' },
-    take: 1,
-    select: { id: true, status: true, amountMinor: true, currencyCode: true },
-  },
-} as const satisfies Prisma.ClassEnrollmentSelect;
+/**
+ * A JS instant as the PostgreSQL timestamp text the contract's columns carry.
+ *
+ * Prisma 8 reads and writes `timestamptz` through the `*String` codecs, so a
+ * write takes the database's own text form. `asTimestamp` is the shared cast;
+ * `Timestamptz` is the brand those columns carry.
+ */
+type Timestamptz = Payment['updatedAt'];
 
-type EnrollmentRow = Prisma.ClassEnrollmentGetPayload<{ select: typeof ENROLLMENT_SELECT }>;
+/** The columns a place is read with, plus its most recent payment. */
+const ENROLLMENT_FIELDS = [
+  'id',
+  'sessionId',
+  'memberId',
+  'status',
+  'coveredByPlan',
+  'source',
+  'requestedAt',
+  'approvedAt',
+  'confirmedAt',
+  'cancelledAt',
+] as const;
+
+/**
+ * The session columns the nested session view is built from.
+ *
+ * Prisma's refined to-one include is typed `| null` even though
+ * `class_enrollments.session_id` is a required foreign key, so every read of
+ * `session` is asserted with `!` — the row is always there.
+ */
+const SESSION_VIEW_FIELDS = [
+  'id',
+  'title',
+  'description',
+  'coachLabel',
+  'location',
+  'startsAt',
+  'durationMinutes',
+  'enrollmentDeadline',
+  'minParticipants',
+  'maxParticipants',
+  'status',
+  'priceMinor',
+  'currencyCode',
+  'notes',
+  'createdAt',
+  'cancelledAt',
+  'completedAt',
+] as const;
+
+/** A place as `ENROLLMENT_FIELDS` projects it, with the latest payment. */
+type EnrollmentRow = {
+  id: string;
+  sessionId: string;
+  memberId: string;
+  status: EnrollmentStatus;
+  coveredByPlan: boolean;
+  source: EnrollmentSource;
+  requestedAt: string;
+  approvedAt: string | null;
+  confirmedAt: string | null;
+  cancelledAt: string | null;
+  payments: { id: string; status: PaymentStatus; amountMinor: bigint; currencyCode: string }[];
+};
 
 export interface EnrollmentActor {
   userId: string;
@@ -121,15 +177,11 @@ export class EnrollmentsService implements OnModuleInit {
     if (event.purpose !== 'CLASS' || !event.enrollmentId) return;
 
     await this.prisma.runInTransaction(async (tx) => {
-      const enrollment = await tx.classEnrollment.findUnique({
-        where: { id: event.enrollmentId as string },
-        select: {
-          memberId: true,
-          sessionId: true,
-          status: true,
-          session: { select: { title: true } },
-        },
-      });
+      const enrollment = await tx.orm.public.ClassEnrollments
+        .where((place) => place.id.eq(event.enrollmentId as string))
+        .select('memberId', 'sessionId', 'status')
+        .include('session', (session) => session.select('title'))
+        .first();
 
       // A place released between the settlement and this announcement is left
       // alone: the money is on the books and the refund is a desk decision, not
@@ -144,7 +196,7 @@ export class EnrollmentsService implements OnModuleInit {
           paymentId: event.paymentId,
           enrollmentId: event.enrollmentId,
           classSessionId: enrollment.sessionId,
-          subject: enrollment.session.title as Prisma.InputJsonValue,
+          subject: enrollment.session!.title as InputJsonValue,
           amountMinor: event.amountMinor.toString(),
           currency: event.currencyCode,
         },
@@ -167,45 +219,46 @@ export class EnrollmentsService implements OnModuleInit {
    * $55" and then charged something else.
    */
   async eligibility(sessionId: string, memberId: string): Promise<ClassEligibilityView> {
-    const session = await this.prisma.classSession.findFirst({
-      where: { id: sessionId, status: { in: ['OPEN', 'CONFIRMED', 'COMPLETED'] } },
-      select: {
-        id: true,
-        status: true,
-        startsAt: true,
-        enrollmentDeadline: true,
-        minParticipants: true,
-        maxParticipants: true,
-        priceMinor: true,
-        currencyCode: true,
-      },
-    });
+    const session = await this.prisma.orm.public.ClassSessions
+      .where((row) => row.id.eq(sessionId))
+      .where((row) => row.status.in(['OPEN', 'CONFIRMED', 'COMPLETED']))
+      .select(
+        'id',
+        'status',
+        'startsAt',
+        'enrollmentDeadline',
+        'minParticipants',
+        'maxParticipants',
+        'priceMinor',
+        'currencyCode',
+      )
+      .first();
     if (!session) throw errors.notFound('class');
 
     /**
      * `this.prisma` is passed directly rather than `this.prisma.client`.
      *
-     * Prisma's client is a Proxy whose target carries its own `client` property,
-     * which shadows the getter on `PrismaService` — so `this.prisma.client` is
-     * `undefined` here at runtime and reading a model off it throws. Every other
-     * service in this codebase reads models off the injected client directly,
-     * which is what this does.
+     * The pricing resolver only reads `orm` from the client it is handed, and
+     * the injected service exposes that surface — so a preview is priced off
+     * the same client the request handler already holds.
      */
     const client = this.prisma;
     const price = await this.pricing.resolveForMember(client, memberId, session);
-    const existing = await client.classEnrollment.findFirst({
-      where: { sessionId, memberId },
-      select: { status: true },
-    });
-    const enrolledCount = await client.classEnrollment.count({
-      where: { sessionId, status: { not: 'CANCELLED' } },
-    });
+    const existing = await client.orm.public.ClassEnrollments
+      .where((place) => place.sessionId.eq(sessionId))
+      .where((place) => place.memberId.eq(memberId))
+      .select('status')
+      .first();
+    const enrolled = await client.orm.public.ClassEnrollments
+      .where((place) => place.sessionId.eq(sessionId))
+      .where((place) => place.status.neq('CANCELLED'))
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
 
     const blocked = this.blockedReason({
       session,
       existing: existing?.status ?? null,
       price,
-      enrolledCount,
+      enrolledCount: enrolled.n,
       now: new Date(),
     });
 
@@ -277,47 +330,44 @@ export class EnrollmentsService implements OnModuleInit {
        * queues behind the first and sees its row. A count without it is a check
        * that is already stale by the time the insert runs.
        */
-      const locked = await tx.$queryRaw<{ id: string }[]>`
-        SELECT id FROM class_sessions
-        WHERE id = CAST(${sessionId} AS uuid)
-        FOR UPDATE
-      `;
-      if (locked.length === 0) throw errors.notFound('class');
-
-      const session = await tx.classSession.findUniqueOrThrow({
-        where: { id: sessionId },
-        select: {
-          id: true,
-          status: true,
-          startsAt: true,
-          enrollmentDeadline: true,
-          minParticipants: true,
-          maxParticipants: true,
-          priceMinor: true,
-          currencyCode: true,
-          title: true,
-        },
-      });
+      const session = await tx.orm.public.ClassSessions
+        .where((row) => row.id.eq(sessionId))
+        .select(
+          'id',
+          'status',
+          'startsAt',
+          'enrollmentDeadline',
+          'minParticipants',
+          'maxParticipants',
+          'priceMinor',
+          'currencyCode',
+          'title',
+        )
+        .forUpdate()
+        .first();
+      if (!session) throw errors.notFound('class');
 
       const now = new Date();
 
-      const existing = await tx.classEnrollment.findFirst({
-        where: { sessionId, memberId },
-        select: { id: true, status: true },
-      });
+      const existing = await tx.orm.public.ClassEnrollments
+        .where((place) => place.sessionId.eq(sessionId))
+        .where((place) => place.memberId.eq(memberId))
+        .select('id', 'status')
+        .first();
 
       const price = await this.pricing.resolveForMember(tx, memberId, session, {
         lockAllowance: true,
       });
-      const enrolledCount = await tx.classEnrollment.count({
-        where: { sessionId, status: { not: 'CANCELLED' } },
-      });
+      const enrolled = await tx.orm.public.ClassEnrollments
+        .where((place) => place.sessionId.eq(sessionId))
+        .where((place) => place.status.neq('CANCELLED'))
+        .aggregate((aggregate) => ({ n: aggregate.count() }));
 
       const blocked = this.blockedReason({
         session,
         existing: existing?.status ?? null,
         price,
-        enrolledCount,
+        enrolledCount: enrolled.n,
         now,
       });
       if (blocked) throw errors.cannotJoin(blocked);
@@ -335,26 +385,28 @@ export class EnrollmentsService implements OnModuleInit {
        */
       let enrollment: EnrollmentRow;
       try {
-        enrollment = await tx.classEnrollment.create({
-          data: {
+        enrollment = await tx.orm.public.ClassEnrollments
+          .select(...ENROLLMENT_FIELDS)
+          .include('payments', (payment) =>
+            payment
+              .orderBy((row) => row.createdAt.desc())
+              .limit(1)
+              .select('id', 'status', 'amountMinor', 'currencyCode'),
+          )
+          .create({
             sessionId,
             memberId,
             status: 'ACCEPTED',
             coveredByPlan: price.coveredByPlan,
             source,
-            approvedAt: now,
-            confirmedAt: session.status === 'CONFIRMED' ? now : null,
-          },
-          select: ENROLLMENT_SELECT,
-        });
+            approvedAt: asTimestamp<Timestamptz>(now),
+            confirmedAt: session.status === 'CONFIRMED' ? asTimestamp<Timestamptz>(now) : null,
+          });
       } catch (error) {
         // The partial unique index is the backstop for two simultaneous joins
         // by the same member, which the row lock already serialises but which
         // must still fail as a conflict rather than a 500 if it ever fires.
-        if (
-          error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === 'P2002'
-        ) {
+        if (classifyDbError(error) === 'unique') {
           throw errors.cannotJoin(JoinBlockedReason.ALREADY_ENROLLED);
         }
         throw error;
@@ -378,7 +430,7 @@ export class EnrollmentsService implements OnModuleInit {
             id: enrollment.id,
             memberId,
             sessionId,
-            sessionTitle: session.title as Prisma.InputJsonValue,
+            sessionTitle: session.title as InputJsonValue,
           },
           price,
           method,
@@ -422,20 +474,20 @@ export class EnrollmentsService implements OnModuleInit {
    * — or, worse, one of them forget to tell the member she owes money.
    */
   async raiseObligation(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     enrollment: {
       id: string;
       memberId: string;
       sessionId: string;
-      sessionTitle: Prisma.InputJsonValue;
+      sessionTitle: InputJsonValue;
     },
     price: { amountMinor: bigint; currencyCode: string },
     method: PaymentMethod | null,
   ): Promise<string> {
-    const existing = await tx.payment.findFirst({
-      where: { enrollmentId: enrollment.id },
-      select: { id: true },
-    });
+    const existing = await tx.orm.public.Payments
+      .where((payment) => payment.enrollmentId.eq(enrollment.id))
+      .select('id')
+      .first();
     if (existing) return existing.id;
 
     const payment = await this.payments.createObligation(tx, {
@@ -477,8 +529,8 @@ export class EnrollmentsService implements OnModuleInit {
   private blockedReason(input: {
     session: {
       status: ClassSessionStatus;
-      startsAt: Date;
-      enrollmentDeadline: Date;
+      startsAt: string;
+      enrollmentDeadline: string;
       minParticipants: number;
       maxParticipants: number;
     };
@@ -496,8 +548,8 @@ export class EnrollmentsService implements OnModuleInit {
     if (session.status !== 'OPEN' && session.status !== 'CONFIRMED') {
       return JoinBlockedReason.NOT_OPEN;
     }
-    if (session.startsAt.getTime() <= now.getTime()) return JoinBlockedReason.STARTED;
-    if (session.enrollmentDeadline.getTime() <= now.getTime()) {
+    if (new Date(session.startsAt).getTime() <= now.getTime()) return JoinBlockedReason.STARTED;
+    if (new Date(session.enrollmentDeadline).getTime() <= now.getTime()) {
       return JoinBlockedReason.DEADLINE_PASSED;
     }
     if (enrolledCount >= session.maxParticipants) return JoinBlockedReason.FULL;
@@ -524,10 +576,10 @@ export class EnrollmentsService implements OnModuleInit {
     memberId: string,
     actor: EnrollmentActor,
   ): Promise<void> {
-    const enrollment = await this.prisma.classEnrollment.findUnique({
-      where: { id: enrollmentId },
-      select: { id: true, memberId: true, sessionId: true },
-    });
+    const enrollment = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(enrollmentId))
+      .select('id', 'memberId', 'sessionId')
+      .first();
 
     if (!enrollment || enrollment.memberId !== memberId) throw errors.notFound('enrollment');
 
@@ -536,10 +588,10 @@ export class EnrollmentsService implements OnModuleInit {
 
   /** The desk removes a member from a class. */
   async cancelByAdmin(enrollmentId: string, actor: EnrollmentActor): Promise<void> {
-    const enrollment = await this.prisma.classEnrollment.findUnique({
-      where: { id: enrollmentId },
-      select: { id: true, memberId: true, sessionId: true },
-    });
+    const enrollment = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(enrollmentId))
+      .select('id', 'memberId', 'sessionId')
+      .first();
     if (!enrollment) throw errors.notFound('enrollment');
 
     await this.release(enrollment, actor);
@@ -557,11 +609,12 @@ export class EnrollmentsService implements OnModuleInit {
     actor: EnrollmentActor,
   ): Promise<void> {
     await this.prisma.runInTransaction(async (tx) => {
-      const { count } = await tx.classEnrollment.updateMany({
-        where: { id: enrollment.id, status: 'ACCEPTED' },
-        data: { status: 'CANCELLED', cancelledAt: new Date() },
-      });
-      if (count === 0) {
+      const now = new Date();
+      const cancelled = await tx.orm.public.ClassEnrollments
+        .where((place) => place.id.eq(enrollment.id))
+        .where((place) => place.status.eq('ACCEPTED'))
+        .updateAndCount({ status: 'CANCELLED', cancelledAt: asTimestamp<Timestamptz>(now) });
+      if (cancelled === 0) {
         throw new AppError(ErrorCode.INVALID_STATE, {
           message: 'This place can no longer be cancelled',
         });
@@ -570,13 +623,10 @@ export class EnrollmentsService implements OnModuleInit {
       // An unpaid obligation dies with the booking. A paid one is left alone so
       // the money stays on the books until a refund is recorded — the same rule
       // as cancelling a membership.
-      await tx.payment.updateMany({
-        where: {
-          enrollmentId: enrollment.id,
-          status: { in: ['REQUIRED', 'PENDING', 'PENDING_CASH'] },
-        },
-        data: { status: 'CANCELLED' },
-      });
+      await tx.orm.public.Payments
+        .where((payment) => payment.enrollmentId.eq(enrollment.id))
+        .where((payment) => payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']))
+        .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<Timestamptz>(now) });
 
       await this.audit.record(
         {
@@ -612,30 +662,27 @@ export class EnrollmentsService implements OnModuleInit {
     returnUrl: string;
     provider: PaymentProvider;
   }): Promise<{ paymentId: string; redirectUrl: string | null }> {
-    const enrollment = await this.prisma.classEnrollment.findUnique({
-      where: { id: input.enrollmentId },
-      select: {
-        id: true,
-        memberId: true,
-        status: true,
-        coveredByPlan: true,
-        sessionId: true,
-        session: {
-          select: {
-            status: true,
-            startsAt: true,
-            minParticipants: true,
-            maxParticipants: true,
-            priceMinor: true,
-            currencyCode: true,
-          },
-        },
-      },
-    });
+    const enrollment = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(input.enrollmentId))
+      .select('id', 'memberId', 'status', 'coveredByPlan', 'sessionId')
+      .include('session', (session) =>
+        session.select(
+          'status',
+          'startsAt',
+          'minParticipants',
+          'maxParticipants',
+          'priceMinor',
+          'currencyCode',
+        ),
+      )
+      .first();
 
     if (!enrollment || enrollment.memberId !== input.memberId) {
       throw errors.notFound('enrollment');
     }
+
+    // The refined include is typed nullable; the foreign key is required.
+    const session = enrollment.session!;
 
     // A place she no longer holds cannot be paid for. Without this a released
     // place could still be settled, leaving money on the books for a seat that
@@ -657,13 +704,13 @@ export class EnrollmentsService implements OnModuleInit {
       });
     }
 
-    if (enrollment.session.status === 'CANCELLED') {
+    if (session.status === 'CANCELLED') {
       throw new AppError(ErrorCode.PAYMENT_NOT_PAYABLE, {
         message: 'This class was cancelled',
       });
     }
 
-    if (enrollment.session.status !== 'CONFIRMED') {
+    if (session.status !== 'CONFIRMED') {
       /**
        * Nothing is owed until the class itself is confirmed (§5).
        *
@@ -673,24 +720,28 @@ export class EnrollmentsService implements OnModuleInit {
        */
       throw new AppError(ErrorCode.PAYMENT_NOT_PAYABLE, {
         message: 'This class has not been confirmed yet',
-        context: { sessionStatus: enrollment.session.status },
+        context: { sessionStatus: session.status },
       });
     }
 
-    const payment = await this.requireObligation(enrollment);
-
-    const { count } = await this.prisma.payment.updateMany({
-      where: {
-        id: payment.id,
-        status: { in: ['REQUIRED', 'PENDING', 'FAILED', 'PENDING_CASH'] },
-      },
-      data: {
-        method: input.method,
-        status: input.method === 'CASH' ? 'PENDING_CASH' : 'PENDING',
-      },
+    const payment = await this.requireObligation({
+      id: enrollment.id,
+      memberId: enrollment.memberId,
+      sessionId: enrollment.sessionId,
+      session,
     });
 
-    if (count === 0) {
+    const updated = await this.prisma.orm.public.Payments
+      .where((row) => row.id.eq(payment.id))
+      .where((row) => row.status.in(['REQUIRED', 'PENDING', 'FAILED', 'PENDING_CASH']))
+      .updateAndCount({
+        method: input.method,
+        status: input.method === 'CASH' ? 'PENDING_CASH' : 'PENDING',
+        // Prisma 6's `@updatedAt` bumped this; stamped here.
+        updatedAt: asTimestamp<Timestamptz>(new Date()),
+      });
+
+    if (updated === 0) {
       throw new AppError(ErrorCode.PAYMENT_ALREADY_SETTLED, { context: { paymentId: payment.id } });
     }
 
@@ -717,10 +768,10 @@ export class EnrollmentsService implements OnModuleInit {
     sessionId: string;
     session: { priceMinor: bigint; currencyCode: string };
   }): Promise<{ id: string }> {
-    const existing = await this.prisma.payment.findFirst({
-      where: { enrollmentId: enrollment.id },
-      select: { id: true },
-    });
+    const existing = await this.prisma.orm.public.Payments
+      .where((payment) => payment.enrollmentId.eq(enrollment.id))
+      .select('id')
+      .first();
     if (existing) return existing;
 
     /**
@@ -746,90 +797,67 @@ export class EnrollmentsService implements OnModuleInit {
   /* ------------------------------------------------------------------ */
 
   async listForMember(memberId: string): Promise<MyEnrollmentView[]> {
-    const rows = await this.prisma.classEnrollment.findMany({
-      where: { memberId },
-      orderBy: { requestedAt: 'desc' },
-      take: 100,
-      select: {
-        ...ENROLLMENT_SELECT,
-        session: {
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            coachLabel: true,
-            location: true,
-            startsAt: true,
-            durationMinutes: true,
-            enrollmentDeadline: true,
-            minParticipants: true,
-            maxParticipants: true,
-            status: true,
-            priceMinor: true,
-            currencyCode: true,
-            currency: { select: { exponent: true } },
-            notes: true,
-            createdAt: true,
-            cancelledAt: true,
-            completedAt: true,
-          },
-        },
-      },
-    });
+    const rows = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.memberId.eq(memberId))
+      .select(...ENROLLMENT_FIELDS)
+      .include('payments', (payment) =>
+        payment
+          .orderBy((row) => row.createdAt.desc())
+          .limit(1)
+          .select('id', 'status', 'amountMinor', 'currencyCode'),
+      )
+      .include('session', (session) =>
+        session.select(...SESSION_VIEW_FIELDS).include('currencies'),
+      )
+      .orderBy((place) => place.requestedAt.desc())
+      .limit(100)
+      .all();
 
     return rows.map((row) => ({
       ...this.toView(row),
-      session: this.toSessionView(row.session),
+      session: this.toSessionView(row.session!),
     }));
   }
 
   async getForMember(enrollmentId: string, memberId: string): Promise<MyEnrollmentView> {
-    const row = await this.prisma.classEnrollment.findUnique({
-      where: { id: enrollmentId },
-      select: {
-        ...ENROLLMENT_SELECT,
-        session: {
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            coachLabel: true,
-            location: true,
-            startsAt: true,
-            durationMinutes: true,
-            enrollmentDeadline: true,
-            minParticipants: true,
-            maxParticipants: true,
-            status: true,
-            priceMinor: true,
-            currencyCode: true,
-            currency: { select: { exponent: true } },
-            notes: true,
-            createdAt: true,
-            cancelledAt: true,
-            completedAt: true,
-          },
-        },
-      },
-    });
+    const row = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(enrollmentId))
+      .select(...ENROLLMENT_FIELDS)
+      .include('payments', (payment) =>
+        payment
+          .orderBy((entry) => entry.createdAt.desc())
+          .limit(1)
+          .select('id', 'status', 'amountMinor', 'currencyCode'),
+      )
+      .include('session', (session) =>
+        session.select(...SESSION_VIEW_FIELDS).include('currencies'),
+      )
+      .first();
 
     if (!row || row.memberId !== memberId) throw errors.notFound('enrollment');
 
-    return { ...this.toView(row), session: this.toSessionView(row.session) };
+    return { ...this.toView(row), session: this.toSessionView(row.session!) };
   }
 
   async listForSession(sessionId: string): Promise<AdminEnrollmentView[]> {
-    const session = await this.prisma.classSession.findUnique({
-      where: { id: sessionId },
-      select: { id: true },
-    });
+    const session = await this.prisma.orm.public.ClassSessions
+      .where((row) => row.id.eq(sessionId))
+      .select('id')
+      .first();
     if (!session) throw errors.notFound('class');
 
-    const rows = await this.prisma.classEnrollment.findMany({
-      where: { sessionId },
-      orderBy: { requestedAt: 'asc' },
-      select: { ...ENROLLMENT_SELECT, member: { select: { id: true, user: true } } },
-    });
+    const rows = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.sessionId.eq(sessionId))
+      .select(...ENROLLMENT_FIELDS)
+      .include('payments', (payment) =>
+        payment
+          .orderBy((entry) => entry.createdAt.desc())
+          .limit(1)
+          .select('id', 'status', 'amountMinor', 'currencyCode'),
+      )
+      .include('member', (member) => member.select('id').include('user'))
+      .orderBy((place) => place.requestedAt.asc())
+      .all();
 
     return rows.map((row) => ({
       ...this.toView(row),
@@ -860,20 +888,31 @@ export class EnrollmentsService implements OnModuleInit {
     sessionId?: string;
     memberId?: string;
   }): Promise<Page<AdminEnrollmentView>> {
-    const where = {
-      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
-      ...(query.memberId ? { memberId: query.memberId } : {}),
-    };
+    let filtered = this.prisma.orm.public.ClassEnrollments;
+    if (query.sessionId !== undefined) {
+      const sessionId = query.sessionId;
+      filtered = filtered.where((place) => place.sessionId.eq(sessionId));
+    }
+    if (query.memberId !== undefined) {
+      const memberId = query.memberId;
+      filtered = filtered.where((place) => place.memberId.eq(memberId));
+    }
 
     const [rows, total] = await Promise.all([
-      this.prisma.classEnrollment.findMany({
-        where,
-        orderBy: [{ requestedAt: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: { ...ENROLLMENT_SELECT, member: { select: { id: true, user: true } } },
-      }),
-      this.prisma.classEnrollment.count({ where }),
+      filtered
+        .select(...ENROLLMENT_FIELDS)
+        .include('payments', (payment) =>
+          payment
+            .orderBy((entry) => entry.createdAt.desc())
+            .limit(1)
+            .select('id', 'status', 'amountMinor', 'currencyCode'),
+        )
+        .include('member', (member) => member.select('id').include('user'))
+        .orderBy([(place) => place.requestedAt.desc(), (place) => place.id.desc()])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      filtered.aggregate((aggregate) => ({ n: aggregate.count() })),
     ]);
 
     return {
@@ -889,41 +928,26 @@ export class EnrollmentsService implements OnModuleInit {
       })),
       page: query.page,
       pageSize: query.pageSize,
-      total,
-      hasMore: query.skip + rows.length < total,
+      total: total.n,
+      hasMore: query.skip + rows.length < total.n,
     };
   }
 
   async getForAdmin(enrollmentId: string): Promise<AdminEnrollmentDetailView> {
-    const row = await this.prisma.classEnrollment.findUnique({
-      where: { id: enrollmentId },
-      select: {
-        ...ENROLLMENT_SELECT,
-        member: { select: { id: true, user: true } },
-        session: {
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            coachLabel: true,
-            location: true,
-            startsAt: true,
-            durationMinutes: true,
-            enrollmentDeadline: true,
-            minParticipants: true,
-            maxParticipants: true,
-            status: true,
-            priceMinor: true,
-            currencyCode: true,
-            currency: { select: { exponent: true } },
-            notes: true,
-            createdAt: true,
-            cancelledAt: true,
-            completedAt: true,
-          },
-        },
-      },
-    });
+    const row = await this.prisma.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(enrollmentId))
+      .select(...ENROLLMENT_FIELDS)
+      .include('payments', (payment) =>
+        payment
+          .orderBy((entry) => entry.createdAt.desc())
+          .limit(1)
+          .select('id', 'status', 'amountMinor', 'currencyCode'),
+      )
+      .include('member', (member) => member.select('id').include('user'))
+      .include('session', (session) =>
+        session.select(...SESSION_VIEW_FIELDS).include('currencies'),
+      )
+      .first();
 
     if (!row) throw errors.notFound('enrollment');
 
@@ -936,7 +960,7 @@ export class EnrollmentsService implements OnModuleInit {
             phone: row.member.user.phone,
           }
         : null,
-      session: this.toSessionView(row.session),
+      session: this.toSessionView(row.session!),
     };
   }
 
@@ -952,10 +976,10 @@ export class EnrollmentsService implements OnModuleInit {
       status: row.status,
       coveredByPlan: row.coveredByPlan,
       source: row.source,
-      requestedAt: row.requestedAt.toISOString(),
-      approvedAt: row.approvedAt?.toISOString() ?? null,
-      confirmedAt: row.confirmedAt?.toISOString() ?? null,
-      cancelledAt: row.cancelledAt?.toISOString() ?? null,
+      requestedAt: toIso(row.requestedAt),
+      approvedAt: toIso(row.approvedAt),
+      confirmedAt: toIso(row.confirmedAt),
+      cancelledAt: toIso(row.cancelledAt),
       paymentId: payment?.id ?? null,
       paymentStatus: derivePaymentStatus(row, payment),
       amountMinor: payment?.amountMinor.toString() ?? null,
@@ -969,19 +993,19 @@ export class EnrollmentsService implements OnModuleInit {
     description: unknown;
     coachLabel: unknown;
     location: unknown;
-    startsAt: Date;
+    startsAt: string;
     durationMinutes: number;
-    enrollmentDeadline: Date;
+    enrollmentDeadline: string;
     minParticipants: number;
     maxParticipants: number;
     status: ClassSessionStatus;
     priceMinor: bigint;
     currencyCode: string;
-    currency: { exponent: number };
+    currencies: { exponent: number };
     notes: string | null;
-    createdAt: Date;
-    cancelledAt: Date | null;
-    completedAt: Date | null;
+    createdAt: string;
+    cancelledAt: string | null;
+    completedAt: string | null;
   }) {
     return {
       id: session.id,
@@ -989,22 +1013,22 @@ export class EnrollmentsService implements OnModuleInit {
       description: session.description,
       coachLabel: session.coachLabel,
       location: session.location,
-      startsAt: session.startsAt.toISOString(),
+      startsAt: toIso(session.startsAt),
       endsAt: new Date(
-        session.startsAt.getTime() + session.durationMinutes * 60_000,
+        new Date(session.startsAt).getTime() + session.durationMinutes * 60_000,
       ).toISOString(),
       durationMinutes: session.durationMinutes,
-      enrollmentDeadline: session.enrollmentDeadline.toISOString(),
+      enrollmentDeadline: toIso(session.enrollmentDeadline),
       minParticipants: session.minParticipants,
       maxParticipants: session.maxParticipants,
       status: session.status,
       priceMinor: session.priceMinor.toString(),
       currencyCode: session.currencyCode,
-      currencyExponent: session.currency.exponent,
+      currencyExponent: session.currencies.exponent,
       notes: session.notes,
-      createdAt: session.createdAt.toISOString(),
-      cancelledAt: session.cancelledAt?.toISOString() ?? null,
-      completedAt: session.completedAt?.toISOString() ?? null,
+      createdAt: toIso(session.createdAt),
+      cancelledAt: toIso(session.cancelledAt),
+      completedAt: toIso(session.completedAt),
       // Counts are not needed on a member's own enrollment; the session's own
       // detail endpoint carries them.
       enrolledCount: 0,

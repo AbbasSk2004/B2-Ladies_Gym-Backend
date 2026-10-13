@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { ContentStatus, EntitlementMode, MembershipPeriod } from '../../generated/prisma/client';
+import type { ContentStatus, EntitlementMode, MembershipPeriod } from '../../core/prisma/types';
 import { errors } from '../../core/errors/app-error';
 import { PrismaService } from '../../core/prisma/prisma.service';
 
@@ -40,28 +40,29 @@ export class CatalogService {
   constructor(private readonly prisma: PrismaService) {}
 
   async list(status: ContentStatus = 'PUBLISHED'): Promise<PlanView[]> {
-    const plans = await this.prisma.membershipPlan.findMany({
-      where: { status },
-      orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-      include: { currency: { select: { exponent: true } } },
-    });
+    const plans = await this.prisma.orm.public.MembershipPlans
+      .where((plan) => plan.status.eq(status))
+      .orderBy([(plan) => plan.position.asc(), (plan) => plan.createdAt.asc()])
+      .include('currencies')
+      .all();
     return plans.map((plan) => this.toView(plan));
   }
 
   async getById(id: string): Promise<PlanView> {
-    const plan = await this.prisma.membershipPlan.findUnique({
-      where: { id },
-      include: { currency: { select: { exponent: true } } },
-    });
+    const plan = await this.prisma.orm.public.MembershipPlans
+      .where((candidate) => candidate.id.eq(id))
+      .include('currencies')
+      .first();
     if (!plan) throw errors.notFound('plan');
     return this.toView(plan);
   }
 
   /** The plan row as the snapshot source. Never used to price an existing subscription. */
   async requireSellable(id: string) {
-    const plan = await this.prisma.membershipPlan.findFirst({
-      where: { id, status: 'PUBLISHED' },
-    });
+    const plan = await this.prisma.orm.public.MembershipPlans
+      .where((candidate) => candidate.id.eq(id))
+      .where((candidate) => candidate.status.eq('PUBLISHED'))
+      .first();
     if (!plan) throw errors.notFound('plan');
     return plan;
   }
@@ -74,7 +75,7 @@ export class CatalogService {
     durationDays: number;
     priceMinor: bigint;
     currencyCode: string;
-    currency: { exponent: number };
+    currencies: { exponent: number };
     usdEquivalentDisplay: unknown;
     entitlementMode: EntitlementMode;
     includedPerCycle: number | null;
@@ -92,7 +93,7 @@ export class CatalogService {
       durationDays: plan.durationDays,
       priceMinor: plan.priceMinor.toString(),
       currency: plan.currencyCode,
-      currencyExponent: plan.currency.exponent,
+      currencyExponent: plan.currencies.exponent,
       usdEquivalentDisplay:
         plan.usdEquivalentDisplay === null || plan.usdEquivalentDisplay === undefined
           ? null

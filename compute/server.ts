@@ -31,15 +31,17 @@
  * fail loudly at boot rather than silently serve with a development value.
  */
 
+// Must precede `../src/main`: it binds the platform's database URL before the
+// connection pool reads it. See platform-env.ts.
+import './platform-env.ts';
+
 import { bootstrap } from '../src/main';
 import service from './service.ts';
-
-const { db } = service.load();
 
 // The database is a dependency, so its URL arrives from the platform rather
 // than from configuration. See compute/service.ts for why this service uses
 // `rawPostgres()` and therefore owns applying its own migrations.
-process.env['DATABASE_URL'] = db.url;
+// (`DATABASE_URL` itself is set by platform-env.ts, above, for ordering.)
 
 // The reserved port. Never `process.env.PORT` — Composer reserves the name and
 // the value exists only at deploy.

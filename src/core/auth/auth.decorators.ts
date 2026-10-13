@@ -1,5 +1,5 @@
 import { SetMetadata, createParamDecorator, type ExecutionContext } from '@nestjs/common';
-import type { SessionAudience, UserRole } from '../../generated/prisma/client';
+import type { SessionAudience, UserRole } from '../prisma/types';
 import type { Request } from 'express';
 import type { SessionUser } from './session.service';
 

@@ -28,7 +28,7 @@ point of departure and summarised under [Decisions](#decisions).
 | 10 | Frontend seam swap | not started |
 | 11 | End-to-end verification | not started |
 
-**220 tests, 11 suites.** Run `npm test`. The integration suites share one
+**303 tests (93 unit + 210 integration), 17 suites.** Run `npm test`. The integration suites share one
 database, so run them serially: `npx jest --runInBand` (`npm run test:integration`).
 
 ### The class lifecycle, corrected

@@ -1,10 +1,12 @@
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import type { Prisma } from '../../generated/prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
-import { AppError } from '../../core/errors/app-error';
+import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import type { InputJsonValue } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { PaymentEvents } from './payment-events';
 import {
   WebhookSignatureError,
@@ -109,19 +111,20 @@ export class PaymentWebhookService {
 
     /* ---- 3. The obligation is authoritative ----------------------------- */
 
-    const payment = await this.prisma.payment.findUniqueOrThrow({
-      where: { id: paymentId },
-      select: {
-        id: true,
-        memberId: true,
-        purpose: true,
-        status: true,
-        amountMinor: true,
-        currencyCode: true,
-        subscriptionId: true,
-        enrollmentId: true,
-      },
-    });
+    const payment = await this.prisma.orm.public.Payments
+      .where({ id: paymentId })
+      .select(
+        'id',
+        'memberId',
+        'purpose',
+        'status',
+        'amountMinor',
+        'currencyCode',
+        'subscriptionId',
+        'enrollmentId',
+      )
+      .first();
+    if (!payment) throw errors.notFound('payment');
 
     /* ---- Failure and cancellation never settle -------------------------- */
 
@@ -302,9 +305,10 @@ export class PaymentWebhookService {
     status: 'PROCESSED' | 'IGNORED' | 'REJECTED',
     reason: string,
   ): Promise<void> {
-    await this.prisma.paymentEvent.update({
-      where: { id: eventId },
-      data: { status, processedAt: new Date(), rejectionReason: reason.slice(0, 128) },
+    await this.prisma.orm.public.PaymentEvents.where({ id: eventId }).update({
+      status,
+      processedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      rejectionReason: asVarchar<128>(reason.slice(0, 128)),
     });
   }
 
@@ -338,7 +342,7 @@ export class PaymentWebhookService {
    * fields below are the ones that matter for reconstruction, and the body hash
    * proves which bytes produced them.
    */
-  private safePayload(event: ParsedWebhookEvent, rawBody: Buffer): Prisma.InputJsonObject {
+  private safePayload(event: ParsedWebhookEvent, rawBody: Buffer): InputJsonValue {
     return {
       providerEventId: event.providerEventId,
       eventType: event.eventType,

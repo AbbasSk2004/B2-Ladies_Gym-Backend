@@ -6,14 +6,9 @@ import {
   HttpStatus,
   Logger,
 } from '@nestjs/common';
-import { Prisma } from '../../generated/prisma/client';
 import type { Request, Response } from 'express';
 import { AppError } from './app-error';
-import {
-  CONSTRAINT_MESSAGE,
-  CONSTRAINT_TO_ERROR,
-  type DbConstraint,
-} from './db-constraints';
+import { classifyDbError, isDbError, uniqueViolationError } from './db-constraints';
 import { ErrorCode, type ApiErrorBody } from './error-codes';
 
 /**
@@ -21,8 +16,8 @@ import { ErrorCode, type ApiErrorBody } from './error-codes';
  *
  * Three rules, all of them about what must NOT reach a client:
  *   1. No stack trace, ever.
- *   2. No Prisma or SQL message. Prisma's errors quote table and column names
- *      and sometimes query fragments.
+ *   2. No database or SQL message. The driver's errors quote table and column
+ *      names and sometimes query fragments.
  *   3. No constraint name verbatim. It is mapped to a domain code; an unmapped
  *      one collapses to CONFLICT so the schema is not disclosed by probing
  *      unique indexes.
@@ -112,25 +107,85 @@ export class AllExceptionsFilter implements ExceptionFilter {
       };
     }
 
-    /* ---- Prisma ---- */
-    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
-      return this.translatePrisma(exception, requestId);
-    }
+    /* ---- database errors ---- */
+    //
+    // Prisma 8 hands the driver's own error straight through, so a database
+    // failure is classified by SQLSTATE rather than a Prisma P-code. The check
+    // is structural (`isDbError`), not `instanceof`: the error class crosses the
+    // ESM boundary, and an `instanceof` against a separately-imported class
+    // silently returns false — which would downgrade every duplicate-phone error
+    // to a generic conflict.
+    //
+    // A missing row is not one of these. Under ORM 8 it surfaces as a `null`
+    // return or an explicit application error, never a driver error, so there is
+    // deliberately no "not found" case here.
+    if (isDbError(exception)) {
+      const { sqlState, constraint } = exception;
 
-    if (exception instanceof Prisma.PrismaClientValidationError) {
-      // This means the application built a malformed query. That is our bug,
-      // never the caller's, so the caller gets nothing but a 500.
-      return {
-        status: HttpStatus.INTERNAL_SERVER_ERROR,
-        body: {
-          error: {
-            code: ErrorCode.UNKNOWN,
-            message: 'Something went wrong',
-            ...(requestId ? { requestId } : {}),
-          },
-        },
-        isServerError: true,
-      };
+      switch (classifyDbError(exception)) {
+        /* unique violation — the change collides with an existing row */
+        case 'unique': {
+          const { code, message } = uniqueViolationError(exception);
+          return {
+            status: HttpStatus.CONFLICT,
+            body: {
+              error: { code, message, ...(requestId ? { requestId } : {}) },
+            },
+            logContext: { sqlState, constraint },
+            isServerError: false,
+          };
+        }
+
+        /* foreign key violation — a client-supplied id that does not exist */
+        case 'foreign-key':
+          return {
+            status: HttpStatus.CONFLICT,
+            body: {
+              error: {
+                code: ErrorCode.INVALID_STATE,
+                message: 'That change references something that does not exist',
+                ...(requestId ? { requestId } : {}),
+              },
+            },
+            logContext: { sqlState, constraint },
+            isServerError: false,
+          };
+
+        /* a CHECK or NOT NULL constraint fired */
+        case 'check':
+        case 'not-null':
+          return {
+            status: HttpStatus.UNPROCESSABLE_ENTITY,
+            body: {
+              error: {
+                code: ErrorCode.INVALID_INPUT,
+                message: 'That value is not allowed',
+                ...(requestId ? { requestId } : {}),
+              },
+            },
+            logContext: { sqlState },
+            isServerError: false,
+          };
+
+        /* transaction conflict / deadlock — safe to retry, worth exposing */
+        case 'retryable':
+          return {
+            status: HttpStatus.CONFLICT,
+            body: {
+              error: {
+                code: ErrorCode.CONFLICT,
+                message: 'The request conflicted with another change. Please try again.',
+                ...(requestId ? { requestId } : {}),
+              },
+            },
+            logContext: { sqlState },
+            isServerError: false,
+          };
+
+        /* an unclassified database error is our bug: fall through to the 500 */
+        default:
+          break;
+      }
     }
 
     /* ---- anything else ---- */
@@ -146,132 +201,6 @@ export class AllExceptionsFilter implements ExceptionFilter {
       isServerError: true,
     };
   }
-
-  private translatePrisma(
-    exception: Prisma.PrismaClientKnownRequestError,
-    requestId?: string,
-  ): {
-    status: number;
-    body: ApiErrorBody;
-    logContext?: Record<string, unknown>;
-    isServerError: boolean;
-  } {
-    const target = extractConstraintName(exception);
-
-    switch (exception.code) {
-      /* unique violation */
-      case 'P2002': {
-        const code = (target && CONSTRAINT_TO_ERROR[target]) || ErrorCode.CONFLICT;
-        const message =
-          (target && CONSTRAINT_MESSAGE[target as DbConstraint]) ||
-          'That change conflicts with an existing record';
-        return {
-          status: HttpStatus.CONFLICT,
-          body: {
-            error: { code, message, ...(requestId ? { requestId } : {}) },
-          },
-          logContext: { prismaCode: exception.code, constraint: target },
-          isServerError: false,
-        };
-      }
-
-      /* record required for the operation was not found */
-      case 'P2025':
-        return {
-          status: HttpStatus.NOT_FOUND,
-          body: {
-            error: {
-              code: ErrorCode.NOT_FOUND,
-              message: 'Resource not found',
-              ...(requestId ? { requestId } : {}),
-            },
-          },
-          logContext: { prismaCode: exception.code },
-          isServerError: false,
-        };
-
-      /* foreign key violation — a client-supplied id that does not exist */
-      case 'P2003':
-        return {
-          status: HttpStatus.CONFLICT,
-          body: {
-            error: {
-              code: ErrorCode.INVALID_STATE,
-              message: 'That change references something that does not exist',
-              ...(requestId ? { requestId } : {}),
-            },
-          },
-          logContext: { prismaCode: exception.code, constraint: target },
-          isServerError: false,
-        };
-
-      /* a CHECK constraint fired */
-      case 'P2011':
-      case 'P2012':
-      case 'P2013':
-      case 'P2019':
-        return {
-          status: HttpStatus.UNPROCESSABLE_ENTITY,
-          body: {
-            error: {
-              code: ErrorCode.INVALID_INPUT,
-              message: 'That value is not allowed',
-              ...(requestId ? { requestId } : {}),
-            },
-          },
-          logContext: { prismaCode: exception.code },
-          isServerError: false,
-        };
-
-      /* transaction conflict / deadlock — safe to retry, worth exposing */
-      case 'P2034':
-        return {
-          status: HttpStatus.CONFLICT,
-          body: {
-            error: {
-              code: ErrorCode.CONFLICT,
-              message: 'The request conflicted with another change. Please try again.',
-              ...(requestId ? { requestId } : {}),
-            },
-          },
-          logContext: { prismaCode: exception.code },
-          isServerError: false,
-        };
-
-      default:
-        // Unknown Prisma code: log it fully, tell the client nothing.
-        return {
-          status: HttpStatus.INTERNAL_SERVER_ERROR,
-          body: {
-            error: {
-              code: ErrorCode.UNKNOWN,
-              message: 'Something went wrong',
-              ...(requestId ? { requestId } : {}),
-            },
-          },
-          logContext: { prismaCode: exception.code, constraint: target },
-          isServerError: true,
-        };
-    }
-  }
-}
-
-/**
- * Prisma reports the violated constraint in `meta.target` — sometimes as an
- * array of column names, sometimes as the index name. Only an index name maps
- * to a domain code; column names are ignored and fall through to CONFLICT.
- */
-function extractConstraintName(
-  exception: Prisma.PrismaClientKnownRequestError,
-): string | null {
-  const target = (exception.meta as { target?: unknown } | undefined)?.target;
-  if (typeof target === 'string') return target;
-  if (Array.isArray(target)) {
-    // A single string entry is an index name; several are column names.
-    if (target.length === 1 && typeof target[0] === 'string') return target[0];
-    return null;
-  }
-  return null;
 }
 
 function mapHttpStatus(status: number): ErrorCode {

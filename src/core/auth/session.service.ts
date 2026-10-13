@@ -1,7 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
-import type { SessionAudience, UserRole } from '../../generated/prisma/client';
+import type { Session, SessionAudience, UserRole } from '../prisma/types';
+import { asVarchar } from '../prisma/types';
 import { APP_CONFIG, type AppConfig } from '../config/app-config';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -22,6 +23,12 @@ const TOKEN_BYTES = 32;
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
+
+/**
+ * A timestamp column takes the branded PostgreSQL text Prisma 8 emits, not a
+ * `Date`; `toISOString` is the same instant the old `Date` carried.
+ */
+const asTimestamp = (value: Date): Session['issuedAt'] => value.toISOString() as Session['issuedAt'];
 
 /**
  * Opaque server-side sessions in HttpOnly cookies.
@@ -55,17 +62,16 @@ export class SessionService {
     const now = Date.now();
     const { absoluteMs, idleMs } = this.lifetime(audience);
 
-    await this.prisma.session.create({
-      data: {
-        userId,
-        audience,
-        tokenHash: hashToken(token),
-        expiresAt: new Date(now + absoluteMs),
-        idleExpiresAt: new Date(now + idleMs),
-        ip: meta.ip ?? null,
-        userAgent: meta.userAgent?.slice(0, 512) ?? null,
-        rotatedFromId: rotatedFromId ?? null,
-      },
+    await this.prisma.orm.public.Sessions.create({
+      userId,
+      audience,
+      tokenHash: asVarchar<64>(hashToken(token)),
+      expiresAt: asTimestamp(new Date(now + absoluteMs)),
+      idleExpiresAt: asTimestamp(new Date(now + idleMs)),
+      ip: meta.ip === undefined ? null : asVarchar<45>(meta.ip),
+      userAgent:
+        meta.userAgent === undefined ? null : asVarchar<512>(meta.userAgent.slice(0, 512)),
+      rotatedFromId: rotatedFromId ?? null,
     });
 
     return token;
@@ -78,27 +84,27 @@ export class SessionService {
    * revoked, wrong audience — so a caller cannot accidentally leak which.
    */
   async verify(token: string, audience: SessionAudience): Promise<SessionUser | null> {
-    const session = await this.prisma.session.findUnique({
-      where: { tokenHash: hashToken(token) },
-      include: { user: { select: { id: true, role: true, status: true } } },
-    });
+    const session = await this.prisma.orm.public.Sessions
+      .where((row) => row.tokenHash.eq(asVarchar<64>(hashToken(token))))
+      .include('user', (branch) => branch.select('id', 'role', 'status'))
+      .first();
 
     if (!session) return null;
     if (session.audience !== audience) return null;
     if (session.revokedAt !== null) return null;
 
     const now = new Date();
-    if (session.expiresAt <= now || session.idleExpiresAt <= now) return null;
-    if (session.user.status !== 'ACTIVE') return null;
+    if (new Date(session.expiresAt) <= now || new Date(session.idleExpiresAt) <= now) return null;
+    if (!session.user || session.user.status !== 'ACTIVE') return null;
 
     // Sliding idle window: a request within the window extends it, bounded by
     // the absolute expiry.
     const { idleMs } = this.lifetime(audience);
-    const nextIdle = new Date(Math.min(now.getTime() + idleMs, session.expiresAt.getTime()));
-    if (nextIdle.getTime() - session.idleExpiresAt.getTime() > 60_000) {
-      await this.prisma.session.update({
-        where: { id: session.id },
-        data: { lastSeenAt: now, idleExpiresAt: nextIdle },
+    const nextIdle = new Date(Math.min(now.getTime() + idleMs, new Date(session.expiresAt).getTime()));
+    if (nextIdle.getTime() - new Date(session.idleExpiresAt).getTime() > 60_000) {
+      await this.prisma.orm.public.Sessions.where((row) => row.id.eq(session.id)).update({
+        lastSeenAt: asTimestamp(now),
+        idleExpiresAt: asTimestamp(nextIdle),
       });
     }
 
@@ -111,20 +117,20 @@ export class SessionService {
   }
 
   async revoke(sessionId: string, reason: string): Promise<void> {
-    await this.prisma.session.updateMany({
-      where: { id: sessionId, revokedAt: null },
-      data: { revokedAt: new Date(), revokedReason: reason },
-    });
+    await this.prisma.orm.public.Sessions
+      .where((row) => row.id.eq(sessionId))
+      .where((row) => row.revokedAt.isNull())
+      .updateAll({ revokedAt: asTimestamp(new Date()), revokedReason: asVarchar<64>(reason) });
   }
 
   async revokeAllForUser(userId: string, reason: string, exceptSessionId?: string): Promise<void> {
-    await this.prisma.session.updateMany({
-      where: {
-        userId,
-        revokedAt: null,
-        ...(exceptSessionId ? { id: { not: exceptSessionId } } : {}),
-      },
-      data: { revokedAt: new Date(), revokedReason: reason },
+    const active = this.prisma.orm.public.Sessions
+      .where((row) => row.userId.eq(userId))
+      .where((row) => row.revokedAt.isNull());
+    const scoped = exceptSessionId ? active.where((row) => row.id.neq(exceptSessionId)) : active;
+    await scoped.updateAll({
+      revokedAt: asTimestamp(new Date()),
+      revokedReason: asVarchar<64>(reason),
     });
   }
 

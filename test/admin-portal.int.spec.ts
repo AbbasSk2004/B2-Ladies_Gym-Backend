@@ -1,10 +1,17 @@
 import request from 'supertest';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { hashPassword } from '../src/core/auth/password';
+import { db } from '../src/core/prisma/db';
+import { asTimestamp, asVarchar, type InputJsonValue } from '../src/core/prisma/types';
 import { importCanonicalContent } from '../prisma/content/import-content';
 import { CANONICAL_PLANS } from '../prisma/content/public-content';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
+
+/** A `Date` as the branded timestamptz text the contract's write payload takes. */
+const ts = (value: Date | string): TimestamptzString<6> =>
+  asTimestamp<TimestamptzString<6>>(value);
 
 /**
  * Phase 10.2 — the endpoints the admin portal needed and did not have.
@@ -39,18 +46,22 @@ describe('admin portal endpoints (integration)', () => {
     await resetDatabase(ctx.prisma);
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
-    await ctx.prisma.user.create({
-      data: {
-        role: 'ADMIN',
-        firstName: 'Studio',
-        fatherName: '',
-        familyName: 'Owner',
-        email: 'admin@test.example',
-        emailNormalized: 'admin@test.example',
-        phone: '+96170000000',
-        phoneNormalized: '+96170000000',
-        credential: { create: { passwordHash: hash, params: params as unknown as object } },
-      },
+    const admin = await ctx.prisma.orm.public.Users.create({
+      role: 'ADMIN',
+      firstName: asVarchar<80>('Studio'),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Owner'),
+      email: asVarchar<254>('admin@test.example'),
+      emailNormalized: asVarchar<254>('admin@test.example'),
+      phone: asVarchar<32>('+96170000000'),
+      phoneNormalized: asVarchar<20>('+96170000000'),
+      updatedAt: ts(new Date()),
+    });
+    await ctx.prisma.orm.public.Credentials.create({
+      userId: admin.id,
+      passwordHash: asVarchar<255>(hash),
+      params: params as unknown as InputJsonValue,
+      updatedAt: ts(new Date()),
     });
 
     const login = await request(ctx.app.getHttpServer())
@@ -60,7 +71,7 @@ describe('admin portal endpoints (integration)', () => {
     expect(login.status).toBe(200);
     adminCookies = login.headers['set-cookie'] as unknown as string[];
 
-    await importCanonicalContent(ctx.prisma, { overwrite: true });
+    await importCanonicalContent(db, { overwrite: true });
   });
 
   const asAdmin = (method: 'get' | 'post' | 'patch', path: string) =>
@@ -109,7 +120,9 @@ describe('admin portal endpoints (integration)', () => {
     expect(response.status).toBe(200);
     expect(response.body.name).toBe('Unrelated Administrator');
 
-    const admin = await ctx.prisma.user.findFirstOrThrow({ where: { role: 'ADMIN' } });
+    const admin = (await ctx.prisma.orm.public.Users
+      .where((row) => row.role.eq('ADMIN'))
+      .first())!;
     expect(admin.displayName).toBe('Unrelated Administrator');
     // The three name parts are untouched: the portal has one field, and writing
     // it into a part column would mean splitting a string to fill columns
@@ -196,7 +209,7 @@ describe('admin portal endpoints (integration)', () => {
     });
     expect(updated.status).toBe(200);
 
-    const user = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    const user = (await ctx.prisma.orm.public.Users.first({ id: member.userId }))!;
     expect(user.phone).toBe('+961 71 999 888');
     // The normalised column is what sign-in looks an account up by. A change
     // that updated only `phone` would strand her.
@@ -220,9 +233,8 @@ describe('admin portal endpoints (integration)', () => {
 
     // The database allows a date or a year and not both, so this is the write
     // that would fail if the year were set without clearing the date.
-    await ctx.prisma.member.update({
-      where: { id: member.id },
-      data: { birthDate: new Date('1994-03-02') },
+    await ctx.prisma.orm.public.Members.where({ id: member.id }).update({
+      birthDate: '1994-03-02',
     });
 
     const updated = await asAdmin('patch', `/admin/members/${member.id}`).send({
@@ -231,7 +243,7 @@ describe('admin portal endpoints (integration)', () => {
     expect(updated.status).toBe(200);
     expect(updated.body.birthYear).toBe(1994);
 
-    const row = await ctx.prisma.member.findUniqueOrThrow({ where: { id: member.id } });
+    const row = (await ctx.prisma.orm.public.Members.first({ id: member.id }))!;
     expect(row.birthYear).toBe(1994);
     expect(row.birthDate).toBeNull();
   });
@@ -258,14 +270,14 @@ describe('admin portal endpoints (integration)', () => {
     const member = await createMember();
     await asAdmin('patch', `/admin/members/${member.id}`).send({ note: 'Prefers mornings' });
 
-    const before = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    const before = (await ctx.prisma.orm.public.Users.first({ id: member.userId }))!;
     await asAdmin('patch', `/admin/members/${member.id}`).send({ emergencyContact: '+96170000001' });
 
-    const after = await ctx.prisma.user.findUniqueOrThrow({ where: { id: member.userId } });
+    const after = (await ctx.prisma.orm.public.Users.first({ id: member.userId }))!;
     expect(after.phone).toBe(before.phone);
     expect(after.displayName).toBe(before.displayName);
 
-    const row = await ctx.prisma.member.findUniqueOrThrow({ where: { id: member.id } });
+    const row = (await ctx.prisma.orm.public.Members.first({ id: member.id }))!;
     expect(row.note).toBe('Prefers mornings');
     expect(row.emergencyContact).toBe('+96170000001');
   });
@@ -318,7 +330,9 @@ describe('admin portal endpoints (integration)', () => {
       method: 'CASH',
     });
     expect(sold.status).toBe(201);
-    await ctx.prisma.payment.updateMany({ where: {}, data: { status: 'PAID', paidAt: new Date() } });
+    await ctx.prisma.orm.public.Payments
+      .where({ memberId: member.id })
+      .updateAll({ status: 'PAID', paidAt: ts(new Date()) });
     const approved = await asAdmin('post', `/admin/subscriptions/${sold.body.id}/approve`);
     // Approve answers 204: the activation succeeded and there is no body to return.
     expect(approved.status).toBe(204);

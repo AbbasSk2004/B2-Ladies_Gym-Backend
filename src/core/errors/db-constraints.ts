@@ -103,3 +103,111 @@ export const CONSTRAINT_MESSAGE: Partial<Record<DbConstraint, string>> = {
   [DbConstraint.OPENING_SCHEDULES_SINGLE_ACTIVE]:
     'Another opening schedule is already active',
 };
+
+/* -------------------------------------------------------------------------- */
+/* Prisma 8 error classification                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The shape Prisma 8 throws for a database error.
+ *
+ * Prisma 6 wrapped everything in `PrismaClientKnownRequestError` and made the
+ * caller parse `meta.target` — an array that carried the constraint name on
+ * some drivers and the column list on others. Prisma 8 passes the driver's own
+ * fields straight through, so the physical constraint name is a first-class
+ * property and the SQLSTATE is available directly. That is strictly more
+ * reliable, and it is why the tables above key off constraint *names*, which
+ * the two runtimes agree on exactly.
+ */
+export interface DbError {
+  name?: string;
+  sqlState?: string;
+  constraint?: string;
+  table?: string;
+  column?: string;
+  detail?: string;
+}
+
+/** SQLSTATE class 23 — integrity constraint violation. */
+const SQLSTATE_UNIQUE_VIOLATION = '23505';
+const SQLSTATE_FOREIGN_KEY_VIOLATION = '23503';
+const SQLSTATE_CHECK_VIOLATION = '23514';
+const SQLSTATE_NOT_NULL_VIOLATION = '23502';
+/** Class 40 — transaction rollback. Both are safe to retry. */
+const SQLSTATE_SERIALIZATION_FAILURE = '40001';
+const SQLSTATE_DEADLOCK_DETECTED = '40P01';
+
+/**
+ * Structural check rather than `instanceof`.
+ *
+ * The error crosses the ESM boundary from the Prisma runtime, and an
+ * `instanceof` against a class imported through a second module instance
+ * silently returns false — which would downgrade every duplicate-phone error to
+ * a generic conflict. Duck-typing the SQLSTATE cannot fail that way.
+ */
+export function isDbError(error: unknown): error is DbError {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    typeof (error as DbError).sqlState === 'string'
+  );
+}
+
+/** The violated constraint's physical name, when the error carries one. */
+export function constraintOf(error: unknown): string | undefined {
+  if (!isDbError(error)) return undefined;
+  return error.constraint ?? undefined;
+}
+
+export type DbErrorKind =
+  | 'unique'
+  | 'foreign-key'
+  | 'check'
+  | 'not-null'
+  | 'retryable'
+  | 'other';
+
+/**
+ * Classifies a database error by SQLSTATE.
+ *
+ * `retryable` is the deadlock / serialization pair: the transaction was rolled
+ * back by PostgreSQL and re-running it is the correct response, which is why
+ * the caller maps it to a conflict rather than a server error.
+ */
+export function classifyDbError(error: unknown): DbErrorKind {
+  if (!isDbError(error)) return 'other';
+  switch (error.sqlState) {
+    case SQLSTATE_UNIQUE_VIOLATION:
+      return 'unique';
+    case SQLSTATE_FOREIGN_KEY_VIOLATION:
+      return 'foreign-key';
+    case SQLSTATE_CHECK_VIOLATION:
+      return 'check';
+    case SQLSTATE_NOT_NULL_VIOLATION:
+      return 'not-null';
+    case SQLSTATE_SERIALIZATION_FAILURE:
+    case SQLSTATE_DEADLOCK_DETECTED:
+      return 'retryable';
+    default:
+      return 'other';
+  }
+}
+
+/**
+ * The application error a unique violation should surface as.
+ *
+ * An unlisted constraint maps to a generic conflict rather than leaking the
+ * constraint name, which would disclose schema internals.
+ */
+export function uniqueViolationError(error: unknown): {
+  code: ErrorCode;
+  message: string;
+} {
+  const constraint = constraintOf(error);
+  const code = (constraint && CONSTRAINT_TO_ERROR[constraint]) || ErrorCode.CONFLICT;
+  const message =
+    (constraint && CONSTRAINT_MESSAGE[constraint as DbConstraint]) ||
+    'That change conflicts with an existing record';
+  return { code, message };
+}
+

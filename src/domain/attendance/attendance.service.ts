@@ -1,10 +1,20 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '../../generated/prisma/client';
+import type {
+  Attendance,
+  ClassSession,
+  LockerAssignment,
+  LockerKey,
+  Member,
+  User,
+} from '../../core/prisma/types';
+import { asTimestamp } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 import { LockersService } from '../lockers/lockers.service';
 import { MembersService } from '../members/members.service';
 import { MembershipsService } from '../memberships/memberships.service';
@@ -23,49 +33,33 @@ export interface AttendanceActor {
   userAgent?: string;
 }
 
-const ATTENDANCE_SELECT = {
-  id: true,
-  memberId: true,
-  checkedInAt: true,
-  checkedOutAt: true,
-  classSessionId: true,
-  forcedCheckout: true,
-  recordedById: true,
-} as const satisfies Prisma.AttendanceSelect;
+/** Enough of a member to label a visit. */
+type MemberHolder = Pick<Member, 'id'> & {
+  user: Pick<User, 'displayName' | 'firstName' | 'fatherName' | 'familyName' | 'phone'> | null;
+};
 
-const MEMBER_SELECT = {
-  id: true,
-  user: {
-    select: {
-      displayName: true,
-      firstName: true,
-      fatherName: true,
-      familyName: true,
-      phone: true,
-    },
-  },
-} as const satisfies Prisma.MemberSelect;
-
-/** The joins every attendance view needs, so one shape serves list and detail. */
-const VISIT_SELECT = {
-  classSession: { select: { title: true } },
-  lockerAssignments: {
-    // Newest first: at most one is open, and after a release the newest is the
-    // key she was handed.
-    select: { id: true, releasedAt: true, lockerKey: { select: { id: true, label: true } } },
-    orderBy: { assignedAt: 'desc' },
-  },
-} as const satisfies Prisma.AttendanceSelect;
-
-type VisitSelect = typeof ATTENDANCE_SELECT & typeof VISIT_SELECT;
+/** The assignment branch every visit view carries. */
+type VisitAssignment = Pick<LockerAssignment, 'id' | 'releasedAt'> & {
+  lockerKey: Pick<LockerKey, 'id' | 'label'> | null;
+};
 
 /** A visit with the joins, but no member — the shape a member may see. */
-type VisitRow = Prisma.AttendanceGetPayload<{ select: VisitSelect }>;
+type VisitRow = Pick<
+  Attendance,
+  | 'id'
+  | 'memberId'
+  | 'checkedInAt'
+  | 'checkedOutAt'
+  | 'classSessionId'
+  | 'forcedCheckout'
+  | 'recordedById'
+> & {
+  classSession: Pick<ClassSession, 'title'> | null;
+  lockerAssignments: VisitAssignment[];
+};
 
 /** The desk's shape: the same visit with the member joined in. */
-type AdminVisitRow = VisitRow & {
-  member: Prisma.MemberGetPayload<{ select: typeof MEMBER_SELECT }>;
-};
+type AdminVisitRow = VisitRow & { member: MemberHolder | null };
 
 @Injectable()
 export class AttendanceService {
@@ -97,20 +91,22 @@ export class AttendanceService {
     const now = new Date();
 
     await this.prisma.runInTransaction(async (tx) => {
-      const { count } = await tx.attendance.updateMany({
-        where: { id: attendanceId, checkedOutAt: null },
-        data: { checkedOutAt: now, ...(options.force ? { forcedCheckout: true } : {}) },
-      });
+      const count = await tx.orm.public.Attendance
+        .where((attendance) => attendance.id.eq(attendanceId))
+        .where((attendance) => attendance.checkedOutAt.isNull())
+        .updateAndCount({
+          checkedOutAt: asTimestamp<NonNullable<Attendance['checkedOutAt']>>(now),
+          ...(options.force ? { forcedCheckout: true } : {}),
+        });
 
       if (count === 0) {
-        const existing = await tx.attendance.findUnique({
-          where: { id: attendanceId },
-          select: { checkedOutAt: true },
-        });
+        const existing = await tx.orm.public.Attendance
+          .select('checkedOutAt')
+          .first({ id: attendanceId });
         if (!existing) throw errors.notFound('visit');
         throw new AppError(ErrorCode.INVALID_STATE, {
           message: 'That visit is already closed',
-          context: { attendanceId, checkedOutAt: existing.checkedOutAt?.toISOString() },
+          context: { attendanceId, checkedOutAt: toIso(existing.checkedOutAt) },
         });
       }
 
@@ -157,21 +153,52 @@ export class AttendanceService {
     currentlyInside?: boolean;
     memberId?: string;
   }): Promise<Page<AdminAttendanceView>> {
-    const where: Prisma.AttendanceWhereInput = {
-      ...(query.currentlyInside ? { checkedOutAt: null } : {}),
-      ...(query.memberId ? { memberId: query.memberId } : {}),
-    };
+    const memberId = query.memberId;
+    let visits = this.prisma.orm.public.Attendance;
+    if (query.currentlyInside) {
+      visits = visits.where((attendance) => attendance.checkedOutAt.isNull());
+    }
+    if (memberId) {
+      visits = visits.where((attendance) => attendance.memberId.eq(memberId));
+    }
 
-    const [rows, total] = await Promise.all([
-      this.prisma.attendance.findMany({
-        where,
-        orderBy: [{ checkedInAt: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: { ...ATTENDANCE_SELECT, member: { select: MEMBER_SELECT }, ...VISIT_SELECT },
-      }),
-      this.prisma.attendance.count({ where }),
+    const [rows, counted] = await Promise.all([
+      visits
+        .select(
+          'id',
+          'memberId',
+          'checkedInAt',
+          'checkedOutAt',
+          'classSessionId',
+          'forcedCheckout',
+          'recordedById',
+        )
+        .include('member', (member) =>
+          member
+            .select('id')
+            .include('user', (user) =>
+              user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone'),
+            ),
+        )
+        .include('classSession', (session) => session.select('title'))
+        .include('lockerAssignments', (assignment) =>
+          // Newest first: at most one is open, and after a release the newest is
+          // the key she was handed.
+          assignment
+            .select('id', 'releasedAt')
+            .include('lockerKey', (key) => key.select('id', 'label'))
+            .orderBy((row) => row.assignedAt.desc()),
+        )
+        .orderBy([
+          (attendance) => attendance.checkedInAt.desc(),
+          (attendance) => attendance.id.desc(),
+        ])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      visits.aggregate((aggregate) => ({ total: aggregate.count() })),
     ]);
+    const total = counted.total;
 
     const badges = await this.memberships.currentForMembers([
       ...new Set(rows.map((row) => row.memberId)),
@@ -191,18 +218,38 @@ export class AttendanceService {
     memberId: string,
     query: { page: number; pageSize: number; skip: number },
   ): Promise<Page<AttendanceView>> {
-    const where: Prisma.AttendanceWhereInput = { memberId };
+    const visits = this.prisma.orm.public.Attendance.where((attendance) =>
+      attendance.memberId.eq(memberId),
+    );
 
-    const [rows, total] = await Promise.all([
-      this.prisma.attendance.findMany({
-        where,
-        orderBy: [{ checkedInAt: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: { ...ATTENDANCE_SELECT, ...VISIT_SELECT },
-      }),
-      this.prisma.attendance.count({ where }),
+    const [rows, counted] = await Promise.all([
+      visits
+        .select(
+          'id',
+          'memberId',
+          'checkedInAt',
+          'checkedOutAt',
+          'classSessionId',
+          'forcedCheckout',
+          'recordedById',
+        )
+        .include('classSession', (session) => session.select('title'))
+        .include('lockerAssignments', (assignment) =>
+          assignment
+            .select('id', 'releasedAt')
+            .include('lockerKey', (key) => key.select('id', 'label'))
+            .orderBy((row) => row.assignedAt.desc()),
+        )
+        .orderBy([
+          (attendance) => attendance.checkedInAt.desc(),
+          (attendance) => attendance.id.desc(),
+        ])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      visits.aggregate((aggregate) => ({ total: aggregate.count() })),
     ]);
+    const total = counted.total;
 
     return {
       items: rows.map((row) => this.toView(row)),
@@ -214,10 +261,31 @@ export class AttendanceService {
   }
 
   async getForAdmin(attendanceId: string): Promise<AdminAttendanceView> {
-    const row = await this.prisma.attendance.findUnique({
-      where: { id: attendanceId },
-      select: { ...ATTENDANCE_SELECT, member: { select: MEMBER_SELECT }, ...VISIT_SELECT },
-    });
+    const row = await this.prisma.orm.public.Attendance
+      .select(
+        'id',
+        'memberId',
+        'checkedInAt',
+        'checkedOutAt',
+        'classSessionId',
+        'forcedCheckout',
+        'recordedById',
+      )
+      .include('member', (member) =>
+        member
+          .select('id')
+          .include('user', (user) =>
+            user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone'),
+          ),
+      )
+      .include('classSession', (session) => session.select('title'))
+      .include('lockerAssignments', (assignment) =>
+        assignment
+          .select('id', 'releasedAt')
+          .include('lockerKey', (key) => key.select('id', 'label'))
+          .orderBy((row) => row.assignedAt.desc()),
+      )
+      .first({ id: attendanceId });
     if (!row) throw errors.notFound('visit');
 
     const badges = await this.memberships.currentForMembers([row.memberId]);
@@ -307,10 +375,11 @@ export class AttendanceService {
        * told she is already in rather than shown a screen that silently did
        * nothing, and the partial unique index would refuse it regardless.
        */
-      const open = await tx.attendance.findFirst({
-        where: { memberId: member.id, checkedOutAt: null },
-        select: { id: true, classSessionId: true },
-      });
+      const open = await tx.orm.public.Attendance
+        .where((attendance) => attendance.memberId.eq(member.id))
+        .where((attendance) => attendance.checkedOutAt.isNull())
+        .select('id', 'classSessionId')
+        .first();
 
       if (open && classSessionId === null) {
         throw new AppError(ErrorCode.CONFLICT, {
@@ -320,23 +389,23 @@ export class AttendanceService {
       }
 
       const attendance = open
-        ? await tx.attendance.update({
-            where: { id: open.id },
-            data: {
-              // The first class she came for labels the visit; a later one does
-              // not rewrite it, so the visit keeps recording why she arrived.
-              ...(open.classSessionId === null ? { classSessionId } : {}),
-            },
-            select: { id: true },
-          })
-        : await tx.attendance.create({
-            data: {
-              memberId: member.id,
-              checkedInAt: now,
-              classSessionId,
-              recordedById: actor.userId,
-            },
-            select: { id: true },
+        ? open.classSessionId === null
+          ? // The first class she came for labels the visit; a later one does
+            // not rewrite it, so the visit keeps recording why she arrived.
+            (await tx.orm.public.Attendance
+              .where({ id: open.id })
+              .select('id')
+              .update({ classSessionId }))!
+          : // Nothing to write — the visit is already labelled. Issuing the
+            // update anyway would return null: ORM 8 treats an empty payload as
+            // no row, where Prisma 6 returned the row it matched. The row was
+            // read above in this same transaction, so `open` is it.
+            open
+        : await tx.orm.public.Attendance.select('id').create({
+            memberId: member.id,
+            checkedInAt: asTimestamp<Attendance['checkedInAt']>(now),
+            classSessionId,
+            recordedById: actor.userId,
           });
 
       if (input.lockerKeyId) {
@@ -383,14 +452,13 @@ export class AttendanceService {
    * rows and is reported as a conflict rather than recording her twice.
    */
   private async admitToClass(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     classSessionId: string,
     memberId: string,
   ): Promise<void> {
-    const session = await tx.classSession.findUnique({
-      where: { id: classSessionId },
-      select: { id: true, status: true },
-    });
+    const session = await tx.orm.public.ClassSessions
+      .select('id', 'status')
+      .first({ id: classSessionId });
     if (!session) throw errors.notFound('class');
 
     if (session.status === 'CANCELLED') {
@@ -406,19 +474,15 @@ export class AttendanceService {
       });
     }
 
-    const enrollment = await tx.classEnrollment.findFirst({
-      where: { sessionId: classSessionId, memberId, status: { not: 'CANCELLED' } },
-      select: {
-        id: true,
-        status: true,
-        coveredByPlan: true,
-        payments: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-          select: { status: true },
-        },
-      },
-    });
+    const enrollment = await tx.orm.public.ClassEnrollments
+      .where((row) => row.sessionId.eq(classSessionId))
+      .where((row) => row.memberId.eq(memberId))
+      .where((row) => row.status.neq('CANCELLED'))
+      .select('id', 'status', 'coveredByPlan')
+      .include('payments', (payment) =>
+        payment.orderBy((row) => row.createdAt.desc()).limit(1).select('status'),
+      )
+      .first();
 
     if (!enrollment) {
       throw new AppError(ErrorCode.INVALID_STATE, {
@@ -449,13 +513,13 @@ export class AttendanceService {
       }
     }
 
-    const { count } = await tx.classEnrollment.updateMany({
+    const count = await tx.orm.public.ClassEnrollments
       // Only a place she still holds can be admitted. `ATTENDED` is excluded by
       // the guard on the read above; `CANCELLED` and `NO_SHOW` are excluded here,
       // so a released place can never be turned into an attendance record.
-      where: { id: enrollment.id, status: 'ACCEPTED' },
-      data: { status: 'ATTENDED' },
-    });
+      .where((row) => row.id.eq(enrollment.id))
+      .where((row) => row.status.eq('ACCEPTED'))
+      .updateAndCount({ status: 'ATTENDED' });
 
     if (count === 0) {
       throw new AppError(ErrorCode.INVALID_STATE, {
@@ -483,16 +547,16 @@ export class AttendanceService {
     return {
       id: row.id,
       memberId: row.memberId,
-      checkedInAt: row.checkedInAt.toISOString(),
-      checkedOutAt: row.checkedOutAt?.toISOString() ?? null,
+      checkedInAt: toIso(row.checkedInAt),
+      checkedOutAt: toIso(row.checkedOutAt),
       isInside: row.checkedOutAt === null,
       classSessionId: row.classSessionId,
       classTitle: row.classSession?.title ?? null,
       locker: assignment
         ? {
-            id: assignment.lockerKey.id,
-            label: assignment.lockerKey.label,
-            releasedAt: assignment.releasedAt?.toISOString() ?? null,
+            id: assignment.lockerKey!.id,
+            label: assignment.lockerKey!.label,
+            releasedAt: toIso(assignment.releasedAt),
           }
         : null,
       forcedCheckout: row.forcedCheckout,
@@ -508,17 +572,9 @@ const NO_MEMBERSHIP: MembershipBadgeView = {
   endsAt: null,
 };
 
-function memberView(member: {
-  id: string;
-  user: {
-    displayName: string | null;
-    firstName: string;
-    fatherName: string;
-    familyName: string;
-    phone: string;
-  };
-}): AttendanceMemberView {
-  const { user } = member;
+function memberView(member: MemberHolder | null): AttendanceMemberView | null {
+  if (!member) return null;
+  const user = member.user!;
   return {
     id: member.id,
     displayName:

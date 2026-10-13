@@ -1,3 +1,7 @@
+// Must be first: it populates `process.env` before any module that reads it at
+// load time — notably the connection pool in `core/prisma/db.ts` — is evaluated.
+import './core/config/load-env';
+
 import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';

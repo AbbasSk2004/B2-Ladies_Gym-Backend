@@ -1,10 +1,15 @@
 /**
  * Prisma data access.
  *
- * There is exactly one PrismaClient for the process. Modules inject
- * `PrismaService` and use it directly — Prisma is already a typed data-access
- * layer, and wrapping it in a repository class per entity would add ceremony
- * without adding safety.
+ * Prisma 8 has no generated client class to extend, so this service is a thin,
+ * injectable façade over the process-wide `db` in `./db`: it re-exports the
+ * contract-driven query surfaces (`orm`, `sql`, `raw`) and owns the handful of
+ * cross-cutting helpers the application actually depends on — transactions,
+ * the durable job lease, and the readiness probe.
+ *
+ * Modules inject `PrismaService` and use it directly — Prisma is already a
+ * typed data-access layer, and wrapping it in a repository class per entity
+ * would add ceremony without adding safety.
  *
  * Repositories are introduced only where the query itself is subtle enough to
  * be worth isolating:
@@ -16,12 +21,7 @@
 
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Prisma, PrismaClient } from '../../generated/prisma/client';
-import type { AppConfig } from '../config/app-config';
-import { createPgAdapter } from './pg-adapter';
-
-/** Anything slower than this is a missing index or an accidental N+1. */
-const SLOW_QUERY_MS = 200;
+import { db, pool, type DbClient, type TxContext } from './db';
 
 /**
  * How long a job lock stays valid before another instance may steal it.
@@ -39,64 +39,26 @@ const SLOW_QUERY_MS = 200;
 const JOB_LOCK_LEASE_MS = 5 * 60_000;
 
 @Injectable()
-export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+export class PrismaService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrismaService.name);
 
-  constructor(config?: AppConfig) {
-    const poolParams = config
-      ? {
-          limit: config.database.connectionLimit,
-          timeout: config.database.poolTimeoutSeconds,
-        }
-      : { limit: 15, timeout: 10 };
+  /**
+   * The ORM and SQL-builder surfaces, keyed by PostgreSQL schema.
+   *
+   * Annotated rather than inferred: their inferred types come from inside the
+   * runtime package and cannot be named in this class's declaration output
+   * (`TS4029`). Anchoring them to `db` keeps the emitted `.d.ts` representable
+   * and the types identical.
+   */
+  readonly orm: typeof db.orm = db.orm;
+  readonly sql: typeof db.sql = db.sql;
+  readonly raw: typeof db.raw = db.raw;
+  readonly enums: typeof db.enums = db.enums;
 
-    /**
-     * The connection is handed to the JavaScript driver rather than to the
-     * Prisma query engine, which is what allows `engineType = "client"`.
-     *
-     * Pool sizing therefore moves out of the connection string and into the
-     * `pg` Pool options: `connection_limit` / `pool_timeout` are engine-only
-     * query parameters that `pg` does not understand. `max` is the same knob as
-     * `connectionLimit`, and the pool timeout is converted to milliseconds.
-     */
-    const adapter = createPgAdapter(config?.database.url, {
-      max: poolParams.limit,
-      connectionTimeoutMillis: poolParams.timeout * 1000,
-    });
-
-    super({
-      adapter,
-      log: [
-        { emit: 'event', level: 'query' },
-        { emit: 'stdout', level: 'warn' },
-        { emit: 'stdout', level: 'error' },
-      ],
-    });
+  /** The execution runtime, for SQL-builder plans and prepared statements. */
+  runtime() {
+    return db.runtime();
   }
-
-  async onModuleInit(): Promise<void> {
-    await this.$connect();
-
-    // Slow-query visibility without a profiler. At this scale anything above
-    // the threshold is a missing index or an N+1, and both are obvious from
-    // the statement text alone.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (this as any).$on('query', (event: { duration: number; query: string }) => {
-      if (event.duration >= SLOW_QUERY_MS) {
-        this.logger.warn(
-          `Slow query ${event.duration}ms: ${event.query.slice(0, 300).replace(/\s+/g, ' ')}`,
-        );
-      }
-    });
-  }
-
-  async onModuleDestroy(): Promise<void> {
-    await this.$disconnect();
-  }
-
-  /* ---------------------------------------------------------------------- */
-  /* Transaction helpers                                                     */
-  /* ---------------------------------------------------------------------- */
 
   /**
    * The client handed to a transaction callback. Services accept this type so
@@ -104,9 +66,26 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    * what stops a service from silently opening a second connection and
    * escaping the caller's transaction.
    */
-  get client(): Prisma.TransactionClient {
-    return this as unknown as Prisma.TransactionClient;
+  get client(): DbClient {
+    return db;
   }
+
+  async onModuleInit(): Promise<void> {
+    // ORM 8 connects lazily, so without this the first failure would surface on
+    // the first request instead of at boot.
+    await this.ping();
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await db.close();
+    // The client owns nothing but the runtime: it was handed a caller-supplied
+    // pool, and ORM 8 deliberately does not close one it did not create.
+    if (!pool.ended) await pool.end();
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Transaction helpers                                                     */
+  /* ---------------------------------------------------------------------- */
 
   /**
    * A short interactive transaction.
@@ -116,15 +95,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    * inside — a transaction held open across a Whish round trip would serialise
    * every other writer behind one slow HTTP call.
    */
-  async runInTransaction<T>(
-    fn: (tx: Prisma.TransactionClient) => Promise<T>,
-    options?: { timeoutMs?: number; maxWaitMs?: number; isolationLevel?: Prisma.TransactionIsolationLevel },
-  ): Promise<T> {
-    return this.$transaction(fn, {
-      timeout: options?.timeoutMs ?? 10_000,
-      maxWait: options?.maxWaitMs ?? 5_000,
-      ...(options?.isolationLevel ? { isolationLevel: options.isolationLevel } : {}),
-    });
+  async runInTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
+    return db.transaction(fn);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -146,8 +118,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    * ------------------------
    * This previously used `pg_try_advisory_lock` / `pg_advisory_unlock`. That is
    * wrong against a transaction-pooled connection, which is what a managed
-   * PostgreSQL endpoint gives you (Prisma Postgres pools through PgBouncer in
-   * transaction mode):
+   * PostgreSQL endpoint gives you:
    *
    *   - A session-level advisory lock belongs to a backend *session*, but the
    *     acquire, the job and the release are three separate statements, so
@@ -161,12 +132,8 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
    *
    * A lease row is acquired and released by single, self-contained statements,
    * so it is correct under any pooling mode. It also self-heals: a process that
-   * dies mid-job leaves a row that expires, where an advisory lock could be held
-   * indefinitely.
-   *
-   * The lease must comfortably exceed the slowest job. If it does not, two
-   * instances can overlap — which is survivable here precisely because the jobs
-   * are idempotent, but it is still the reason the value is generous.
+   * dies mid-job leaves a row that expires, where an advisory lock could be
+   * held indefinitely.
    */
   async withAdvisoryLock<T>(
     lockKey: number,
@@ -180,16 +147,20 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
      * the "another instance is doing this" case.
      */
     const holder = randomUUID();
-    const acquired = await this.$queryRaw<{ lock_key: number }[]>`
-      INSERT INTO job_locks (lock_key, holder, expires_at)
-      VALUES (${lockKey}, ${holder}::uuid, now() + make_interval(secs => ${leaseMs / 1000}))
-      ON CONFLICT (lock_key) DO UPDATE
-        SET holder = EXCLUDED.holder,
-            acquired_at = now(),
-            expires_at = EXCLUDED.expires_at
-        WHERE job_locks.expires_at < now()
-      RETURNING lock_key
-    `;
+    const acquired = await db.runtime().query(
+      db.raw.sql`
+        INSERT INTO job_locks (lock_key, holder, expires_at)
+        VALUES (${lockKey}, ${holder}::uuid, now() + make_interval(secs => ${leaseMs / 1000}))
+        ON CONFLICT (lock_key) DO UPDATE
+          SET holder = EXCLUDED.holder,
+              acquired_at = now(),
+              expires_at = EXCLUDED.expires_at
+          WHERE job_locks.expires_at < now()
+        RETURNING lock_key
+      `
+        .returnsRow({ lock_key: 'pg/int4@1' })
+        .build(),
+    );
 
     if (acquired.length === 0) return null;
 
@@ -201,14 +172,18 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
        * instance took it over, this deletes nothing — releasing someone else's
        * lock would be worse than leaving a stale row to expire on its own.
        */
-      await this.$executeRaw`
-        DELETE FROM job_locks WHERE lock_key = ${lockKey} AND holder = ${holder}::uuid
-      `;
+      await db.runtime().execute(
+        db.raw.sql`
+          DELETE FROM job_locks WHERE lock_key = ${lockKey} AND holder = ${holder}::uuid
+        `
+          .affectedCount()
+          .build(),
+      );
     }
   }
 
   /** Readiness probe. Cheap, and does not touch application tables. */
   async ping(): Promise<void> {
-    await this.$queryRaw`SELECT 1`;
+    await db.runtime().query(db.raw.sql`SELECT 1 AS ok`.returnsRow({ ok: 'pg/int4@1' }).build());
   }
 }

@@ -1,9 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { ContentSectionKey, MembershipPeriod, Prisma, Weekday } from '../../generated/prisma/client';
+import { and, not } from '@prisma/orm-postgres/orm-client';
+import type { TimeString, TimestamptzString, Varchar } from '@prisma/orm-postgres/target/codec-types';
 import { instanceToPlain } from 'class-transformer';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
+import type { ContentSectionKey, InputJsonValue, MembershipPeriod, Weekday } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 import type {
   AboutContentDto,
   CreateFaqDto,
@@ -137,33 +141,35 @@ export class ContentService {
       faqs,
       schedule,
     ] = await Promise.all([
-      this.prisma.contentSection.findMany(),
-      this.prisma.service.findMany({
-        where: { status: 'PUBLISHED' },
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-      }),
-      this.prisma.membershipPlan.findMany({
-        where: { status: 'PUBLISHED' },
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-        include: { currency: true },
-      }),
-      this.prisma.trainingPackage.findMany({
-        where: { status: 'PUBLISHED' },
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-        include: { currency: true },
-      }),
-      this.prisma.testimonial.findMany({
-        where: { status: 'PUBLISHED' },
-        orderBy: [{ position: 'asc' }, { submittedAt: 'asc' }],
-      }),
-      this.prisma.faq.findMany({
-        where: { status: 'PUBLISHED' },
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-      }),
-      this.prisma.openingSchedule.findFirst({
-        where: { isActive: true, status: 'PUBLISHED' },
-        include: { days: { include: { periods: { orderBy: { position: 'asc' } } } } },
-      }),
+      this.prisma.orm.public.ContentSections.all(),
+      this.prisma.orm.public.Services
+        .where((service) => service.status.eq('PUBLISHED'))
+        .orderBy([(service) => service.position.asc(), (service) => service.createdAt.asc()])
+        .all(),
+      this.prisma.orm.public.MembershipPlans
+        .where((plan) => plan.status.eq('PUBLISHED'))
+        .orderBy([(plan) => plan.position.asc(), (plan) => plan.createdAt.asc()])
+        .include('currencies')
+        .all(),
+      this.prisma.orm.public.TrainingPackages
+        .where((bundle) => bundle.status.eq('PUBLISHED'))
+        .orderBy([(bundle) => bundle.position.asc(), (bundle) => bundle.createdAt.asc()])
+        .include('currencies')
+        .all(),
+      this.prisma.orm.public.Testimonials
+        .where((review) => review.status.eq('PUBLISHED'))
+        .orderBy([(review) => review.position.asc(), (review) => review.submittedAt.asc()])
+        .all(),
+      this.prisma.orm.public.Faqs
+        .where((faq) => faq.status.eq('PUBLISHED'))
+        .orderBy([(faq) => faq.position.asc(), (faq) => faq.createdAt.asc()])
+        .all(),
+      this.prisma.orm.public.OpeningSchedules
+        .where((schedule) => and(schedule.isActive.eq(true), schedule.status.eq('PUBLISHED')))
+        .include('openingDays', (day) =>
+          day.include('openingPeriods', (period) => period.orderBy((p) => p.position.asc())),
+        )
+        .first(),
     ]);
 
     const byKey = new Map(sections.map((section) => [section.key, section]));
@@ -192,9 +198,11 @@ export class ContentService {
       description: plan.description,
       priceMinor: plan.priceMinor.toString(),
       currencyCode: plan.currencyCode,
-      currencyExponent: plan.currency.exponent,
+      currencyExponent: plan.currencies.exponent,
+      // The column is numeric(12,2); PostgreSQL already renders it with two
+      // decimals, which is what the old Decimal.toFixed(2) produced.
       usdEquivalentDisplay:
-        plan.usdEquivalentDisplay === null ? null : plan.usdEquivalentDisplay.toFixed(2),
+        plan.usdEquivalentDisplay === null ? null : String(plan.usdEquivalentDisplay),
       billingPeriod: plan.billingPeriod,
       benefits: plan.benefits,
       limitations: plan.limitations,
@@ -212,7 +220,7 @@ export class ContentService {
       sessions: bundle.sessions,
       priceMinor: bundle.priceMinor.toString(),
       currencyCode: bundle.currencyCode,
-      currencyExponent: bundle.currency.exponent,
+      currencyExponent: bundle.currencies.exponent,
       billingPeriod: bundle.billingPeriod,
       benefits: bundle.benefits,
       position: bundle.position,
@@ -245,13 +253,13 @@ export class ContentService {
       position: faq.position,
     }));
 
-    const openingHours: PublicOpeningDayView[] = (schedule?.days ?? [])
+    const openingHours: PublicOpeningDayView[] = (schedule?.openingDays ?? [])
       .slice()
       .sort((a, b) => WEEKDAY_ORDER.indexOf(a.weekday) - WEEKDAY_ORDER.indexOf(b.weekday))
       .map((day) => ({
         weekday: day.weekday,
         closed: day.closed,
-        periods: day.periods.map((period) => ({
+        periods: day.openingPeriods.map((period) => ({
           // "HH:MM". A wall-clock time with no date — the column is a Postgres
           // TIME, so serialising it with a fabricated date would invent one.
           opensAt: toClockTime(period.opensAt),
@@ -308,22 +316,26 @@ export class ContentService {
 
   async getAdminContent(): Promise<AdminContentView> {
     const [sections, services, plans, reviews, faqs, schedules] = await Promise.all([
-      this.prisma.contentSection.findMany(),
-      this.prisma.service.findMany({
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-      }),
-      this.prisma.membershipPlan.findMany({
-        orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-        include: { currency: true },
-      }),
-      this.prisma.testimonial.findMany({
-        orderBy: [{ position: 'asc' }, { submittedAt: 'asc' }],
-      }),
-      this.prisma.faq.findMany({ orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
-      this.prisma.openingSchedule.findMany({
-        orderBy: { createdAt: 'asc' },
-        include: { days: { include: { periods: { orderBy: { position: 'asc' } } } } },
-      }),
+      this.prisma.orm.public.ContentSections.all(),
+      this.prisma.orm.public.Services
+        .orderBy([(service) => service.position.asc(), (service) => service.createdAt.asc()])
+        .all(),
+      this.prisma.orm.public.MembershipPlans
+        .orderBy([(plan) => plan.position.asc(), (plan) => plan.createdAt.asc()])
+        .include('currencies')
+        .all(),
+      this.prisma.orm.public.Testimonials
+        .orderBy([(review) => review.position.asc(), (review) => review.submittedAt.asc()])
+        .all(),
+      this.prisma.orm.public.Faqs
+        .orderBy([(faq) => faq.position.asc(), (faq) => faq.createdAt.asc()])
+        .all(),
+      this.prisma.orm.public.OpeningSchedules
+        .orderBy((schedule) => schedule.createdAt.asc())
+        .include('openingDays', (day) =>
+          day.include('openingPeriods', (period) => period.orderBy((p) => p.position.asc())),
+        )
+        .all(),
     ]);
 
     const byKey = new Map(sections.map((section) => [section.key, section]));
@@ -340,8 +352,8 @@ export class ContentService {
         draft: section.draft,
         published: section.published,
         status: section.status,
-        updatedAt: section.updatedAt.toISOString(),
-        publishedAt: section.publishedAt?.toISOString() ?? null,
+        updatedAt: toIso(section.updatedAt),
+        publishedAt: toIso(section.publishedAt),
       };
     };
 
@@ -361,7 +373,7 @@ export class ContentService {
       image: service.image,
       status: service.status,
       position: service.position,
-      updatedAt: service.updatedAt.toISOString(),
+      updatedAt: toIso(service.updatedAt),
     }));
 
     const planViews: MembershipPlanItemView[] = plans.map((plan) => ({
@@ -369,7 +381,7 @@ export class ContentService {
       type: toPlanPeriod(plan.period),
       name: plan.name,
       description: plan.description,
-      price: toMajorUnits(plan.priceMinor, plan.currency.exponent),
+      price: toMajorUnits(plan.priceMinor, plan.currencies.exponent),
       currency: plan.currencyCode,
       durationDays: plan.durationDays,
       billingPeriod: plan.billingPeriod,
@@ -377,7 +389,7 @@ export class ContentService {
       featured: plan.featured,
       status: plan.status,
       position: plan.position,
-      updatedAt: plan.updatedAt.toISOString(),
+      updatedAt: toIso(plan.updatedAt),
     }));
 
     const reviewViews: TestimonialItemView[] = reviews.map((review) => ({
@@ -389,8 +401,8 @@ export class ContentService {
       status: review.status,
       source: review.source,
       reviewerPhone: review.reviewerPhone,
-      submittedAt: review.submittedAt.toISOString(),
-      reviewedAt: review.reviewedAt?.toISOString() ?? null,
+      submittedAt: toIso(review.submittedAt),
+      reviewedAt: toIso(review.reviewedAt),
       position: review.position,
     }));
 
@@ -400,19 +412,19 @@ export class ContentService {
       answer: faq.answer,
       status: faq.status,
       position: faq.position,
-      updatedAt: faq.updatedAt.toISOString(),
+      updatedAt: toIso(faq.updatedAt),
     }));
 
     const scheduleViews: OpeningScheduleView[] = schedules.map((schedule) => ({
       id: schedule.id,
       name: schedule.name,
-      days: schedule.days
+      days: schedule.openingDays
         .slice()
         .sort((a, b) => WEEKDAY_ORDER.indexOf(a.weekday) - WEEKDAY_ORDER.indexOf(b.weekday))
         .map((day) => ({
           weekday: day.weekday,
           closed: day.closed,
-          periods: day.periods.map((period) => ({
+          periods: day.openingPeriods.map((period) => ({
             id: period.id,
             opensAt: toClockTime(period.opensAt),
             closesAt: toClockTime(period.closesAt),
@@ -420,7 +432,7 @@ export class ContentService {
         })),
       active: schedule.isActive,
       status: schedule.status,
-      updatedAt: schedule.updatedAt.toISOString(),
+      updatedAt: toIso(schedule.updatedAt),
     }));
 
     return {
@@ -459,15 +471,16 @@ export class ContentService {
   ): Promise<AdminContentView> {
     const key = SINGLETON_KEY[section];
 
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.contentSection.findUnique({ where: { key } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.ContentSections.first({ key });
       if (!existing) throw errors.notFound(`content section ${key}`);
 
-      await tx.contentSection.update({
-        where: { key },
+      await tx.orm.public.ContentSections.where({ key }).update({
         // The draft is replaced whole: this is the section's payload, and a
         // merge would leave a field the editor removed still published.
-        data: { draft: json(payload), updatedById: actor.userId },
+        draft: json(payload),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        updatedById: actor.userId,
       });
 
       await this.audit.recordByUser(actor, {
@@ -494,18 +507,16 @@ export class ContentService {
     const key = SINGLETON_KEY[section];
     const now = new Date();
 
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.contentSection.findUnique({ where: { key } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.ContentSections.first({ key });
       if (!existing) throw errors.notFound(`content section ${key}`);
 
-      await tx.contentSection.update({
-        where: { key },
-        data: {
-          published: json(existing.draft),
-          status: 'PUBLISHED',
-          publishedAt: now,
-          updatedById: actor.userId,
-        },
+      await tx.orm.public.ContentSections.where({ key }).update({
+        published: json(existing.draft),
+        status: 'PUBLISHED',
+        publishedAt: asTimestamp<TimestamptzString<6>>(now),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        updatedById: actor.userId,
       });
 
       await this.audit.recordByUser(actor, {
@@ -530,16 +541,17 @@ export class ContentService {
   ): Promise<AdminContentView> {
     const key = SINGLETON_KEY[section];
 
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.contentSection.findUnique({ where: { key } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.ContentSections.first({ key });
       if (!existing) throw errors.notFound(`content section ${key}`);
 
       // HIDDEN, not DRAFT. The published snapshot is kept so republishing does
       // not require the draft to have survived, and so the editor's "unpublished
       // changes" comparison still means something.
-      await tx.contentSection.update({
-        where: { key },
-        data: { status: 'HIDDEN', updatedById: actor.userId },
+      await tx.orm.public.ContentSections.where({ key }).update({
+        status: 'HIDDEN',
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        updatedById: actor.userId,
       });
 
       await this.audit.recordByUser(actor, {
@@ -573,8 +585,8 @@ export class ContentService {
   ): Promise<AdminContentView> {
     const sectionKey = HEADING_KEY[key];
 
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.contentSection.findUnique({ where: { key: sectionKey } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.ContentSections.first({ key: sectionKey });
       if (!existing) throw errors.notFound(`content section ${sectionKey}`);
 
       const current = (existing.draft ?? {}) as Record<string, unknown>;
@@ -583,9 +595,10 @@ export class ContentService {
         if (value !== undefined) merged[field] = value;
       }
 
-      await tx.contentSection.update({
-        where: { key: sectionKey },
-        data: { draft: json(merged), updatedById: actor.userId },
+      await tx.orm.public.ContentSections.where({ key: sectionKey }).update({
+        draft: json(merged),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        updatedById: actor.userId,
       });
 
       await this.audit.recordByUser(actor, {
@@ -606,18 +619,19 @@ export class ContentService {
   /* ======================================================================== */
 
   async createService(input: CreateServiceDto, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const last = await tx.service.findFirst({ orderBy: { position: 'desc' } });
-      const created = await tx.service.create({
-        data: {
-          title: json(input.title),
-          description: json(input.description),
-          icon: input.icon,
-          image: input.image === undefined ? undefined : json(input.image),
-          // DRAFT: a new card is not on the site until someone publishes it.
-          status: 'DRAFT',
-          position: (last?.position ?? -1) + 1,
-        },
+    await this.prisma.runInTransaction(async (tx) => {
+      const last = await tx.orm.public.Services
+        .orderBy((service) => service.position.desc())
+        .first();
+      const created = await tx.orm.public.Services.create({
+        title: json(input.title),
+        description: json(input.description),
+        icon: input.icon,
+        ...(input.image === undefined ? {} : { image: json(input.image) }),
+        // DRAFT: a new card is not on the site until someone publishes it.
+        status: 'DRAFT',
+        position: (last?.position ?? -1) + 1,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -638,18 +652,16 @@ export class ContentService {
     patch: UpdateServiceDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.service.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Services.first({ id });
       if (!existing) throw errors.notFound('service');
 
-      await tx.service.update({
-        where: { id },
-        data: {
-          ...(patch.title ? { title: json(patch.title) } : {}),
-          ...(patch.description ? { description: json(patch.description) } : {}),
-          ...(patch.icon ? { icon: patch.icon } : {}),
-          ...(patch.image ? { image: json(patch.image) } : {}),
-        },
+      await tx.orm.public.Services.where({ id }).update({
+        ...(patch.title ? { title: json(patch.title) } : {}),
+        ...(patch.description ? { description: json(patch.description) } : {}),
+        ...(patch.icon ? { icon: patch.icon } : {}),
+        ...(patch.image ? { image: json(patch.image) } : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -670,10 +682,13 @@ export class ContentService {
     status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.service.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Services.first({ id });
       if (!existing) throw errors.notFound('service');
-      await tx.service.update({ where: { id }, data: { status } });
+      await tx.orm.public.Services.where({ id }).update({
+        status,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
@@ -694,7 +709,9 @@ export class ContentService {
   /* ======================================================================== */
 
   async createPlan(input: CreatePlanDto, actor: ContentActor): Promise<AdminContentView> {
-    const currency = await this.prisma.currency.findUnique({ where: { code: input.currency } });
+    const currency = await this.prisma.orm.public.Currencies.first({
+      code: asVarchar<3>(input.currency),
+    });
     if (!currency) {
       // The amount has no meaning without a currency this system knows the
       // exponent of, so the plan cannot be priced at all.
@@ -705,30 +722,31 @@ export class ContentService {
       throw errors.validation({ includedPerCycle: ['mustBePositive'] });
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      const last = await tx.membershipPlan.findFirst({ orderBy: { position: 'desc' } });
-      const created = await tx.membershipPlan.create({
-        data: {
-          name: json(input.name),
-          description: json(input.description),
-          period: toPlanEnum(input.type),
-          durationDays: input.durationDays,
-          priceMinor: toMinorUnits(input.price, currency.exponent),
-          currencyCode: currency.code,
-          usdEquivalentDisplay: null,
-          entitlementMode: input.entitlementMode ?? 'PAY_PER_CLASS',
-          includedPerCycle:
-            (input.entitlementMode ?? 'PAY_PER_CLASS') === 'INCLUDED'
-              ? (input.includedPerCycle ?? null)
-              : null,
-          perClassPriceMinor: null,
-          benefits: json(input.features),
-          limitations: json(input.limitations ?? []),
-          billingPeriod: json(input.billingPeriod),
-          featured: input.featured,
-          status: 'DRAFT',
-          position: (last?.position ?? -1) + 1,
-        },
+    await this.prisma.runInTransaction(async (tx) => {
+      const last = await tx.orm.public.MembershipPlans
+        .orderBy((plan) => plan.position.desc())
+        .first();
+      const created = await tx.orm.public.MembershipPlans.create({
+        name: json(input.name),
+        description: json(input.description),
+        period: toPlanEnum(input.type),
+        durationDays: input.durationDays,
+        priceMinor: toMinorUnits(input.price, currency.exponent),
+        currencyCode: currency.code,
+        usdEquivalentDisplay: null,
+        entitlementMode: input.entitlementMode ?? 'PAY_PER_CLASS',
+        includedPerCycle:
+          (input.entitlementMode ?? 'PAY_PER_CLASS') === 'INCLUDED'
+            ? (input.includedPerCycle ?? null)
+            : null,
+        perClassPriceMinor: null,
+        benefits: json(input.features),
+        limitations: json(input.limitations ?? []),
+        billingPeriod: json(input.billingPeriod),
+        featured: input.featured,
+        status: 'DRAFT',
+        position: (last?.position ?? -1) + 1,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -749,56 +767,56 @@ export class ContentService {
     patch: UpdatePlanDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.membershipPlan.findUnique({
-        where: { id },
-        include: { currency: true },
-      });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.MembershipPlans
+        .where({ id })
+        .include('currencies')
+        .first();
       if (!existing) throw errors.notFound('plan');
 
       // Re-pricing in a different currency means the stored minor amount must be
       // recomputed against the NEW exponent, or 55 would become 55 cents.
       let priceMinor: bigint | undefined;
-      let currencyCode: string | undefined;
+      let currencyCode: Varchar<3> | undefined;
       if (patch.currency !== undefined && patch.currency !== existing.currencyCode) {
-        const currency = await tx.currency.findUnique({ where: { code: patch.currency } });
+        const currency = await tx.orm.public.Currencies.first({
+          code: asVarchar<3>(patch.currency),
+        });
         if (!currency) throw errors.validation({ currency: ['unknownCurrency'] });
         currencyCode = currency.code;
         priceMinor = toMinorUnits(
-          patch.price ?? toMajorUnits(existing.priceMinor, existing.currency.exponent),
+          patch.price ?? toMajorUnits(existing.priceMinor, existing.currencies.exponent),
           currency.exponent,
         );
       } else if (patch.price !== undefined) {
-        priceMinor = toMinorUnits(patch.price, existing.currency.exponent);
+        priceMinor = toMinorUnits(patch.price, existing.currencies.exponent);
       }
 
       const nextMode = patch.entitlementMode ?? existing.entitlementMode;
 
-      await tx.membershipPlan.update({
-        where: { id },
-        data: {
-          ...(patch.name ? { name: json(patch.name) } : {}),
-          ...(patch.description ? { description: json(patch.description) } : {}),
-          ...(patch.type ? { period: toPlanEnum(patch.type) } : {}),
-          ...(patch.durationDays !== undefined ? { durationDays: patch.durationDays } : {}),
-          ...(priceMinor !== undefined ? { priceMinor } : {}),
-          ...(currencyCode !== undefined ? { currencyCode } : {}),
-          ...(patch.features ? { benefits: json(patch.features) } : {}),
-          ...(patch.limitations ? { limitations: json(patch.limitations) } : {}),
-          ...(patch.billingPeriod ? { billingPeriod: json(patch.billingPeriod) } : {}),
-          ...(patch.featured !== undefined ? { featured: patch.featured } : {}),
-          ...(patch.entitlementMode ? { entitlementMode: patch.entitlementMode } : {}),
-          // An allowance without the mode that gives it meaning is dropped
-          // rather than stored as a number nothing reads.
-          ...(patch.includedPerCycle !== undefined || patch.entitlementMode
-            ? {
-                includedPerCycle:
-                  nextMode === 'INCLUDED'
-                    ? (patch.includedPerCycle ?? existing.includedPerCycle)
-                    : null,
-              }
-            : {}),
-        },
+      await tx.orm.public.MembershipPlans.where({ id }).update({
+        ...(patch.name ? { name: json(patch.name) } : {}),
+        ...(patch.description ? { description: json(patch.description) } : {}),
+        ...(patch.type ? { period: toPlanEnum(patch.type) } : {}),
+        ...(patch.durationDays !== undefined ? { durationDays: patch.durationDays } : {}),
+        ...(priceMinor !== undefined ? { priceMinor } : {}),
+        ...(currencyCode !== undefined ? { currencyCode } : {}),
+        ...(patch.features ? { benefits: json(patch.features) } : {}),
+        ...(patch.limitations ? { limitations: json(patch.limitations) } : {}),
+        ...(patch.billingPeriod ? { billingPeriod: json(patch.billingPeriod) } : {}),
+        ...(patch.featured !== undefined ? { featured: patch.featured } : {}),
+        ...(patch.entitlementMode ? { entitlementMode: patch.entitlementMode } : {}),
+        // An allowance without the mode that gives it meaning is dropped
+        // rather than stored as a number nothing reads.
+        ...(patch.includedPerCycle !== undefined || patch.entitlementMode
+          ? {
+              includedPerCycle:
+                nextMode === 'INCLUDED'
+                  ? (patch.includedPerCycle ?? existing.includedPerCycle)
+                  : null,
+            }
+          : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -821,8 +839,8 @@ export class ContentService {
     status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.membershipPlan.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.MembershipPlans.first({ id });
       if (!existing) throw errors.notFound('plan');
 
       if (status === 'PUBLISHED' && isEmptyJson(existing.billingPeriod)) {
@@ -831,14 +849,12 @@ export class ContentService {
         throw errors.validation({ billingPeriod: ['isNotEmpty'] });
       }
 
-      await tx.membershipPlan.update({
-        where: { id },
-        data: {
-          status,
-          ...(status === 'PUBLISHED' && existing.publishedAt === null
-            ? { publishedAt: new Date() }
-            : {}),
-        },
+      await tx.orm.public.MembershipPlans.where({ id }).update({
+        status,
+        ...(status === 'PUBLISHED' && existing.publishedAt === null
+          ? { publishedAt: asTimestamp<TimestamptzString<6>>(new Date()) }
+          : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
@@ -861,15 +877,14 @@ export class ContentService {
   /* ======================================================================== */
 
   async createFaq(input: CreateFaqDto, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const last = await tx.faq.findFirst({ orderBy: { position: 'desc' } });
-      const created = await tx.faq.create({
-        data: {
-          question: json(input.question),
-          answer: json(input.answer),
-          status: 'DRAFT',
-          position: (last?.position ?? -1) + 1,
-        },
+    await this.prisma.runInTransaction(async (tx) => {
+      const last = await tx.orm.public.Faqs.orderBy((faq) => faq.position.desc()).first();
+      const created = await tx.orm.public.Faqs.create({
+        question: json(input.question),
+        answer: json(input.answer),
+        status: 'DRAFT',
+        position: (last?.position ?? -1) + 1,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -886,16 +901,14 @@ export class ContentService {
   }
 
   async updateFaq(id: string, patch: UpdateFaqDto, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.faq.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Faqs.first({ id });
       if (!existing) throw errors.notFound('faq');
 
-      await tx.faq.update({
-        where: { id },
-        data: {
-          ...(patch.question ? { question: json(patch.question) } : {}),
-          ...(patch.answer ? { answer: json(patch.answer) } : {}),
-        },
+      await tx.orm.public.Faqs.where({ id }).update({
+        ...(patch.question ? { question: json(patch.question) } : {}),
+        ...(patch.answer ? { answer: json(patch.answer) } : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -916,10 +929,13 @@ export class ContentService {
     status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.faq.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Faqs.first({ id });
       if (!existing) throw errors.notFound('faq');
-      await tx.faq.update({ where: { id }, data: { status } });
+      await tx.orm.public.Faqs.where({ id }).update({
+        status,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
@@ -943,23 +959,24 @@ export class ContentService {
     input: CreateTestimonialDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const last = await tx.testimonial.findFirst({ orderBy: { position: 'desc' } });
-      const created = await tx.testimonial.create({
-        data: {
-          name: json(input.name),
-          quote: json(input.quote),
-          role: input.role === undefined ? undefined : json(input.role),
-          rating: input.rating ?? null,
-          // A review written by the desk is published on the desk's authority;
-          // a review arriving from a public form is a different path and still
-          // lands PENDING. There is no public submission form today.
-          status: 'PUBLISHED',
-          source: 'ADMIN',
-          reviewerPhone: input.reviewerPhone ?? null,
-          reviewedAt: new Date(),
-          position: (last?.position ?? -1) + 1,
-        },
+    await this.prisma.runInTransaction(async (tx) => {
+      const last = await tx.orm.public.Testimonials
+        .orderBy((review) => review.position.desc())
+        .first();
+      const created = await tx.orm.public.Testimonials.create({
+        name: json(input.name),
+        quote: json(input.quote),
+        ...(input.role === undefined ? {} : { role: json(input.role) }),
+        rating: input.rating ?? null,
+        // A review written by the desk is published on the desk's authority;
+        // a review arriving from a public form is a different path and still
+        // lands PENDING. There is no public submission form today.
+        status: 'PUBLISHED',
+        source: 'ADMIN',
+        reviewerPhone:
+          input.reviewerPhone === undefined ? null : asVarchar<32>(input.reviewerPhone),
+        reviewedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        position: (last?.position ?? -1) + 1,
       });
 
       await this.audit.recordByUser(actor, {
@@ -983,13 +1000,13 @@ export class ContentService {
    * a member's words become public and it deserves its own line in the log.
    */
   async approveTestimonial(id: string, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.testimonial.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Testimonials.first({ id });
       if (!existing) throw errors.notFound('review');
 
-      await tx.testimonial.update({
-        where: { id },
-        data: { status: 'PUBLISHED', reviewedAt: new Date() },
+      await tx.orm.public.Testimonials.where({ id }).update({
+        status: 'PUBLISHED',
+        reviewedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -1011,13 +1028,13 @@ export class ContentService {
     status: 'PENDING' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.testimonial.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Testimonials.first({ id });
       if (!existing) throw errors.notFound('review');
 
-      await tx.testimonial.update({
-        where: { id },
-        data: { status, reviewedAt: status === 'PENDING' ? existing.reviewedAt : new Date() },
+      await tx.orm.public.Testimonials.where({ id }).update({
+        status,
+        reviewedAt: status === 'PENDING' ? existing.reviewedAt : asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -1039,20 +1056,26 @@ export class ContentService {
   /* ======================================================================== */
 
   async createSchedule(input: CreateScheduleDto, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const created = await tx.openingSchedule.create({
-        data: {
-          name: json(input.name),
-          // Never active on creation. The database allows exactly one active
-          // schedule, and a second one arriving active would collide with the
-          // first rather than error usefully.
-          isActive: false,
-          status: 'DRAFT',
-          days: {
-            create: WEEKDAY_ORDER.map((weekday) => ({ weekday, closed: false })),
-          },
-        },
+    await this.prisma.runInTransaction(async (tx) => {
+      const created = await tx.orm.public.OpeningSchedules.create({
+        name: json(input.name),
+        // Never active on creation. The database allows exactly one active
+        // schedule, and a second one arriving active would collide with the
+        // first rather than error usefully.
+        isActive: false,
+        status: 'DRAFT',
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
+
+      // The week is its own rows, written in the same transaction, so a schedule
+      // never exists without its seven days.
+      for (const weekday of WEEKDAY_ORDER) {
+        await tx.orm.public.OpeningDays.create({
+          scheduleId: created.id,
+          weekday,
+          closed: false,
+        });
+      }
 
       await this.audit.recordByUser(actor, {
         action: 'CONTENT_SAVED',
@@ -1072,40 +1095,44 @@ export class ContentService {
     patch: UpdateScheduleDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.openingSchedule.findUnique({
-        where: { id },
-        include: { days: true },
-      });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.OpeningSchedules
+        .where({ id })
+        .include('openingDays')
+        .first();
       if (!existing) throw errors.notFound('opening schedule');
 
       if (patch.name) {
-        await tx.openingSchedule.update({ where: { id }, data: { name: json(patch.name) } });
+        await tx.orm.public.OpeningSchedules.where({ id }).update({
+          name: json(patch.name),
+          updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        });
       }
 
       if (patch.days) {
         for (const day of patch.days) {
-          const stored = existing.days.find((candidate) => candidate.weekday === day.weekday);
+          const stored = existing.openingDays.find(
+            (candidate) => candidate.weekday === day.weekday,
+          );
           if (!stored) continue;
 
           // Periods are replaced whole. A time block the editor removed must
           // actually go, and a diff would leave it behind.
-          await tx.openingPeriod.deleteMany({ where: { dayId: stored.id } });
-          await tx.openingDay.update({
-            where: { id: stored.id },
-            data: {
-              closed: day.closed,
-              periods: day.closed
-                ? undefined
-                : {
-                    create: day.periods.map((period, index) => ({
-                      opensAt: toTimeOfDay(period.opensAt),
-                      closesAt: toTimeOfDay(period.closesAt),
-                      position: index,
-                    })),
-                  },
-            },
+          await tx.orm.public.OpeningPeriods.where({ dayId: stored.id }).deleteAll();
+          await tx.orm.public.OpeningDays.where({ id: stored.id }).update({
+            closed: day.closed,
           });
+
+          if (!day.closed) {
+            for (const [index, period] of day.periods.entries()) {
+              await tx.orm.public.OpeningPeriods.create({
+                dayId: stored.id,
+                opensAt: toTimeOfDay(period.opensAt),
+                closesAt: toTimeOfDay(period.closesAt),
+                position: index,
+              });
+            }
+          }
         }
       }
 
@@ -1132,17 +1159,17 @@ export class ContentService {
    * two steps would fail on the index rather than on the rule.
    */
   async activateSchedule(id: string, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.openingSchedule.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.OpeningSchedules.first({ id });
       if (!existing) throw errors.notFound('opening schedule');
 
-      await tx.openingSchedule.updateMany({
-        where: { isActive: true, NOT: { id } },
-        data: { isActive: false },
-      });
-      await tx.openingSchedule.update({
-        where: { id },
-        data: { isActive: true, status: 'PUBLISHED' },
+      await tx.orm.public.OpeningSchedules
+        .where((schedule) => and(schedule.isActive.eq(true), not(schedule.id.eq(id))))
+        .updateAll({ isActive: false, updatedAt: asTimestamp<TimestamptzString<6>>(new Date()) });
+      await tx.orm.public.OpeningSchedules.where({ id }).update({
+        isActive: true,
+        status: 'PUBLISHED',
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       });
 
       await this.audit.recordByUser(actor, {
@@ -1160,8 +1187,8 @@ export class ContentService {
   }
 
   async deleteSchedule(id: string, actor: ContentActor): Promise<AdminContentView> {
-    await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.openingSchedule.findUnique({ where: { id } });
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.OpeningSchedules.first({ id });
       if (!existing) throw errors.notFound('opening schedule');
 
       if (existing.isActive) {
@@ -1170,7 +1197,7 @@ export class ContentService {
         throw errors.invalidState({ reason: 'scheduleIsActive' });
       }
 
-      await tx.openingSchedule.delete({ where: { id } });
+      await tx.orm.public.OpeningSchedules.where({ id }).delete();
 
       await this.audit.recordByUser(actor, {
         action: 'CONTENT_ARCHIVED',
@@ -1202,13 +1229,13 @@ export class ContentService {
     orderedIds: string[],
     actor: ContentActor,
   ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.runInTransaction(async (tx) => {
       const existing =
         collection === 'service'
-          ? await tx.service.findMany({ select: { id: true } })
+          ? await tx.orm.public.Services.select('id').all()
           : collection === 'membershipPlan'
-            ? await tx.membershipPlan.findMany({ select: { id: true } })
-            : await tx.faq.findMany({ select: { id: true } });
+            ? await tx.orm.public.MembershipPlans.select('id').all()
+            : await tx.orm.public.Faqs.select('id').all();
 
       const known = new Set(existing.map((row) => row.id));
       const unique = new Set(orderedIds);
@@ -1222,11 +1249,20 @@ export class ContentService {
 
       for (const [position, id] of orderedIds.entries()) {
         if (collection === 'service') {
-          await tx.service.update({ where: { id }, data: { position } });
+          await tx.orm.public.Services.where({ id }).update({
+            position,
+            updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+          });
         } else if (collection === 'membershipPlan') {
-          await tx.membershipPlan.update({ where: { id }, data: { position } });
+          await tx.orm.public.MembershipPlans.where({ id }).update({
+            position,
+            updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+          });
         } else {
-          await tx.faq.update({ where: { id }, data: { position } });
+          await tx.orm.public.Faqs.where({ id }).update({
+            position,
+            updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+          });
         }
       }
 
@@ -1275,8 +1311,8 @@ export class ContentService {
  * nor a schema change. `instanceToPlain` drops it and keeps only the validated
  * fields, including recursively for nested lists like a plan's features.
  */
-function json(value: unknown): Prisma.InputJsonValue {
-  return instanceToPlain(value) as Prisma.InputJsonValue;
+function json(value: unknown): InputJsonValue {
+  return instanceToPlain(value) as InputJsonValue;
 }
 
 /**
@@ -1332,17 +1368,26 @@ function isEmptyJson(value: unknown): boolean {
 /**
  * A Postgres TIME, as "HH:MM".
  *
- * Prisma materialises a TIME on the epoch date, so the date part is an artefact
- * and must not be serialised — the site wants a wall-clock time, not an instant.
+ * The contract reads a TIME as its own text ("09:00:00"), so this trims the
+ * seconds the column carries rather than formatting an epoch-dated Date — the
+ * site wants a wall-clock time to the minute, which is all the old client ever
+ * produced from that fabricated date.
  */
-function toClockTime(value: Date): string {
-  return `${String(value.getUTCHours()).padStart(2, '0')}:${String(value.getUTCMinutes()).padStart(2, '0')}`;
+function toClockTime(value: string): string {
+  const [hours = '', minutes = ''] = value.split(':');
+  return `${hours}:${minutes}`;
 }
 
-/** "HH:MM" back to the epoch-dated Date a TIME column expects. */
-function toTimeOfDay(value: string): Date {
-  const [hours, minutes] = value.split(':').map((part) => Number(part));
-  return new Date(Date.UTC(1970, 0, 1, hours ?? 0, minutes ?? 0, 0, 0));
+/**
+ * "HH:MM" as the value a TIME column takes.
+ *
+ * The old client materialised a TIME on the epoch date, so this rebuilt that
+ * Date from the wall-clock string. Under contract-driven reads the column is
+ * plain time text, so the "HH:MM" the form already holds is exactly what the
+ * column stores — nothing to convert.
+ */
+function toTimeOfDay(value: string): TimeString<0> {
+  return value as TimeString<0>;
 }
 
 /**

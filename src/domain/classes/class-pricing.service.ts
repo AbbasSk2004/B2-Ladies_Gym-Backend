@@ -1,5 +1,14 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '../../generated/prisma/client';
+import type { TxContext } from '../../core/prisma/db';
+
+/**
+ * The `orm` surface shared by the process-wide client and an open transaction.
+ *
+ * The resolver is called both inside the capacity transaction (a booking) and
+ * on its own (a preview), so the client it is handed is whichever the caller
+ * has — and only `orm` is read from it either way.
+ */
+type OrmClient = Pick<TxContext, 'orm'>;
 
 /** Why a member may or may not take a class. Mirrors the frontend's reasons. */
 export type ClassAccessReason =
@@ -86,21 +95,16 @@ export class ClassPricingService {
    * bookings both see the last remaining included class.
    */
   async resolveForMember(
-    client: Prisma.TransactionClient,
+    client: OrmClient,
     memberId: string,
     session: { priceMinor: bigint; currencyCode: string },
     options: { lockAllowance?: boolean } = {},
   ): Promise<PriceResolution> {
-    const subscription = await client.subscription.findFirst({
-      where: { memberId, status: 'ACTIVE' },
-      select: {
-        id: true,
-        startsAt: true,
-        endsAt: true,
-        currencyAtPurchaseCode: true,
-        entitlementSnapshot: true,
-      },
-    });
+    const subscription = await client.orm.public.Subscriptions
+      .where((s) => s.memberId.eq(memberId))
+      .where((s) => s.status.eq('ACTIVE'))
+      .select('id', 'startsAt', 'endsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot')
+      .first();
 
     const sessionPrice = (
       access: ClassAccess,
@@ -137,9 +141,7 @@ export class ClassPricingService {
      * lock, and an `eligibility` read that took one would block real bookings.
      */
     if (options.lockAllowance) {
-      await client.$queryRaw`
-        SELECT id FROM subscriptions WHERE id = CAST(${subscription.id} AS uuid) FOR UPDATE
-      `;
+      await client.orm.public.Subscriptions.where((s) => s.id.eq(subscription.id)).forUpdate().first();
     }
 
     const base = {
@@ -148,8 +150,11 @@ export class ClassPricingService {
     };
 
     // An ACTIVE subscription always has a period; without one the entitlement
-    // cannot be bounded, so it is treated as not granting anything.
-    if (!subscription.startsAt || !subscription.endsAt) {
+    // cannot be bounded, so it is treated as not granting anything. Held in
+    // locals so the narrowing reaches the allowance count's predicate closures.
+    const periodStart = subscription.startsAt;
+    const periodEnd = subscription.endsAt;
+    if (!periodStart || !periodEnd) {
       return sessionPrice({
         mode: 'NONE',
         reason: 'MEMBERSHIP_NOT_ACTIVE',
@@ -192,14 +197,15 @@ export class ClassPricingService {
       };
     }
 
-    const usedThisCycle = await client.classEnrollment.count({
-      where: {
-        memberId,
-        coveredByPlan: true,
-        status: { not: 'CANCELLED' },
-        requestedAt: { gte: subscription.startsAt, lt: subscription.endsAt },
-      },
-    });
+    const used = await client.orm.public.ClassEnrollments
+      .where((e) => e.memberId.eq(memberId))
+      .where((e) => e.coveredByPlan.eq(true))
+      .where((e) => e.status.neq('CANCELLED'))
+      .where((e) => e.requestedAt.gte(periodStart))
+      .where((e) => e.requestedAt.lt(periodEnd))
+      .aggregate((a) => ({ n: a.count() }));
+
+    const usedThisCycle = used.n;
 
     const remaining = Math.max(0, entitlement.includedPerCycle - usedThisCycle);
 

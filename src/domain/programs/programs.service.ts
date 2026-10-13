@@ -1,8 +1,11 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma, Weekday } from '../../generated/prisma/client';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import type { Weekday } from '../../core/prisma/types';
+import { asNumeric, asTimestamp, asVarchar } from '../../core/prisma/types';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 
 export interface ExerciseView {
   id: string;
@@ -57,9 +60,6 @@ export interface WorkoutDayInput {
   title: string;
 }
 
-const EXERCISE_ORDER = { position: 'asc' } as const;
-const DAY_ORDER = { position: 'asc' } as const;
-
 /**
  * The member's own training programme.
  *
@@ -98,27 +98,16 @@ export class ProgramsService {
 
   /** The whole programme, nested, or `plan: null` when she has not made one. */
   async getForMember(memberId: string): Promise<WorkoutProgramView> {
-    const plan = await this.prisma.workoutPlan.findUnique({
-      where: { memberId },
-      select: {
-        id: true,
-        memberId: true,
-        name: true,
-        createdAt: true,
-        updatedAt: true,
-        days: {
-          orderBy: DAY_ORDER,
-          select: {
-            id: true,
-            planId: true,
-            weekday: true,
-            title: true,
-            position: true,
-            exercises: { orderBy: EXERCISE_ORDER },
-          },
-        },
-      },
-    });
+    const plan = await this.prisma.orm.public.WorkoutPlans
+      .where({ memberId })
+      .select('id', 'memberId', 'name', 'createdAt', 'updatedAt')
+      .include('workoutDays', (days) =>
+        days
+          .orderBy((day) => day.position.asc())
+          .select('id', 'planId', 'weekday', 'title', 'position')
+          .include('exercises', (exercises) => exercises.orderBy((exercise) => exercise.position.asc())),
+      )
+      .first();
 
     if (!plan) return { plan: null, days: [] };
 
@@ -127,10 +116,10 @@ export class ProgramsService {
         id: plan.id,
         memberId: plan.memberId,
         name: plan.name,
-        createdAt: plan.createdAt.toISOString(),
-        updatedAt: plan.updatedAt.toISOString(),
+        createdAt: toIso(plan.createdAt),
+        updatedAt: toIso(plan.updatedAt),
       },
-      days: plan.days.map((day) => ({
+      days: plan.workoutDays.map((day) => ({
         id: day.id,
         planId: day.planId,
         weekday: day.weekday,
@@ -157,12 +146,21 @@ export class ProgramsService {
     name: string,
     actor: ProgramActor,
   ): Promise<WorkoutProgramView> {
-    const plan = await this.prisma.workoutPlan.upsert({
-      where: { memberId },
-      create: { memberId, name },
-      update: { name },
-      select: { id: true, name: true },
-    });
+    // `updated_at` is an ordinary non-nullable column: Prisma 6's `@updatedAt`
+    // set it client-side, and Prisma 8 does not, so the write states it.
+    const updatedAt = asTimestamp<TimestamptzString<6>>(new Date());
+
+    const plan = await this.prisma.orm.public.WorkoutPlans
+      .select('id', 'name')
+      .upsert({
+        create: { memberId, name: asVarchar<120>(name), updatedAt },
+        update: { name: asVarchar<120>(name), updatedAt },
+        // The contract's infer pass recorded `workout_plans.member_id` as a
+        // unique *index*, not a unique constraint, so `conflictOn` is typed with
+        // only the primary key. The runtime resolves the target from the field
+        // names given here, which is what makes this one atomic upsert.
+        conflictOn: { memberId } as unknown as { id: string },
+      });
 
     await this.audit.record({
       action: 'WORKOUT_PLAN_SAVED',
@@ -190,17 +188,18 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const plan = await this.requirePlan(memberId);
 
-    const position = await this.prisma.workoutDay.count({ where: { planId: plan.id } });
+    const { n: position } = await this.prisma.orm.public.WorkoutDays
+      .where({ planId: plan.id })
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
 
-    const day = await this.prisma.workoutDay.create({
-      data: {
+    const day = await this.prisma.orm.public.WorkoutDays
+      .select('id')
+      .create({
         planId: plan.id,
         weekday: input.weekday,
-        title: input.title,
+        title: asVarchar<120>(input.title),
         position,
-      },
-      select: { id: true },
-    });
+      });
 
     await this.audit.record({
       action: 'WORKOUT_DAY_ADDED',
@@ -225,10 +224,9 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const day = await this.requireDay(memberId, dayId);
 
-    await this.prisma.workoutDay.update({
-      where: { id: day.id },
-      data: { weekday: input.weekday, title: input.title },
-    });
+    await this.prisma.orm.public.WorkoutDays
+      .where({ id: day.id })
+      .update({ weekday: input.weekday, title: asVarchar<120>(input.title) });
 
     await this.audit.record({
       action: 'WORKOUT_DAY_UPDATED',
@@ -259,10 +257,12 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const day = await this.requireDay(memberId, dayId);
 
-    const removed = await this.prisma.$transaction(async (tx) => {
-      const exercises = await tx.exercise.deleteMany({ where: { dayId: day.id } });
-      await tx.workoutDay.delete({ where: { id: day.id } });
-      return exercises.count;
+    const removed = await this.prisma.runInTransaction(async (tx) => {
+      const exercisesRemoved = await tx.orm.public.Exercises
+        .where({ dayId: day.id })
+        .deleteAndCount();
+      await tx.orm.public.WorkoutDays.where({ id: day.id }).delete();
+      return exercisesRemoved;
     });
 
     await this.audit.record({
@@ -292,12 +292,13 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const day = await this.requireDay(memberId, dayId);
 
-    const position = await this.prisma.exercise.count({ where: { dayId: day.id } });
+    const { n: position } = await this.prisma.orm.public.Exercises
+      .where({ dayId: day.id })
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
 
-    const exercise = await this.prisma.exercise.create({
-      data: { ...exerciseData(input), dayId: day.id, position },
-      select: { id: true },
-    });
+    const exercise = await this.prisma.orm.public.Exercises
+      .select('id')
+      .create({ ...exerciseData(input), dayId: day.id, position });
 
     await this.audit.record({
       action: 'EXERCISE_ADDED',
@@ -322,10 +323,9 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const exercise = await this.requireExercise(memberId, exerciseId);
 
-    await this.prisma.exercise.update({
-      where: { id: exercise.id },
-      data: exerciseData(input),
-    });
+    await this.prisma.orm.public.Exercises
+      .where({ id: exercise.id })
+      .update(exerciseData(input));
 
     await this.audit.record({
       action: 'EXERCISE_UPDATED',
@@ -349,7 +349,7 @@ export class ProgramsService {
   ): Promise<WorkoutProgramView> {
     const exercise = await this.requireExercise(memberId, exerciseId);
 
-    await this.prisma.exercise.delete({ where: { id: exercise.id } });
+    await this.prisma.orm.public.Exercises.where({ id: exercise.id }).delete();
 
     await this.audit.record({
       action: 'EXERCISE_REMOVED',
@@ -371,10 +371,10 @@ export class ProgramsService {
   /* ------------------------------------------------------------------ */
 
   private async requirePlan(memberId: string): Promise<{ id: string }> {
-    const plan = await this.prisma.workoutPlan.findUnique({
-      where: { memberId },
-      select: { id: true },
-    });
+    const plan = await this.prisma.orm.public.WorkoutPlans
+      .where({ memberId })
+      .select('id')
+      .first();
     // "You have no programme yet" is a 404 on the thing being addressed, not a
     // 400: the day she is trying to add has no parent to belong to.
     if (!plan) throw errors.notFound('workout plan');
@@ -392,10 +392,11 @@ export class ProgramsService {
     memberId: string,
     dayId: string,
   ): Promise<{ id: string; planId: string; title: string }> {
-    const day = await this.prisma.workoutDay.findFirst({
-      where: { id: dayId, plan: { memberId } },
-      select: { id: true, planId: true, title: true },
-    });
+    const day = await this.prisma.orm.public.WorkoutDays
+      .where({ id: dayId })
+      .where((candidate) => candidate.plan.some((plan) => plan.memberId.eq(memberId)))
+      .select('id', 'planId', 'title')
+      .first();
     if (!day) throw errors.notFound('workout day');
     return day;
   }
@@ -404,10 +405,14 @@ export class ProgramsService {
     memberId: string,
     exerciseId: string,
   ): Promise<{ id: string; planId: string; name: string }> {
-    const exercise = await this.prisma.exercise.findFirst({
-      where: { id: exerciseId, day: { plan: { memberId } } },
-      select: { id: true, name: true, day: { select: { planId: true } } },
-    });
+    const exercise = await this.prisma.orm.public.Exercises
+      .where((candidate) => candidate.id.eq(exerciseId))
+      .where((candidate) =>
+        candidate.day.some((day) => day.plan.some((plan) => plan.memberId.eq(memberId))),
+      )
+      .select('id', 'name')
+      .include('day')
+      .first();
     if (!exercise) throw errors.notFound('exercise');
     return { id: exercise.id, name: exercise.name, planId: exercise.day.planId };
   }
@@ -416,24 +421,19 @@ export class ProgramsService {
 /**
  * A kilogram figure crosses the boundary as a decimal *string*.
  *
- * `Decimal` is not a JavaScript number and must never be handed to one: the
- * column is `Decimal(6,2)`, and `parseFloat` on the way in is how a stored 62.35
- * becomes 62.349999999999994. Prisma accepts the string and sends it verbatim.
+ * The column is `Numeric(6, 2)`; the value is formatted to two places here and
+ * handed over as text, so nothing downstream has to remember whether it is
+ * holding a number or a string — and `parseFloat` on the way in, which is how a
+ * stored 62.35 becomes 62.349999999999994, never happens.
  */
-function exerciseData(input: ExerciseInput): {
-  name: string;
-  sets: number;
-  reps: number;
-  weightKg: string | null;
-  notes: string | null;
-} {
+function exerciseData(input: ExerciseInput) {
   return {
-    name: input.name,
+    name: asVarchar<160>(input.name),
     sets: input.sets,
     reps: input.reps,
     weightKg: input.weightKg === undefined || input.weightKg === null
       ? null
-      : input.weightKg.toFixed(2),
+      : asNumeric<6, 2>(input.weightKg.toFixed(2)),
     notes: input.notes ?? null,
   };
 }
@@ -444,7 +444,7 @@ function toExerciseView(exercise: {
   name: string;
   sets: number;
   reps: number;
-  weightKg: Prisma.Decimal | null;
+  weightKg: string | null;
   notes: string | null;
   position: number;
 }): ExerciseView {
@@ -454,7 +454,7 @@ function toExerciseView(exercise: {
     name: exercise.name,
     sets: exercise.sets,
     reps: exercise.reps,
-    weightKg: exercise.weightKg === null ? null : exercise.weightKg.toFixed(2),
+    weightKg: exercise.weightKg,
     notes: exercise.notes,
     position: exercise.position,
   };

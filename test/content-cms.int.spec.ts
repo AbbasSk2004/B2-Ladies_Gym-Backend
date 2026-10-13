@@ -1,5 +1,8 @@
 import request from 'supertest';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { hashPassword } from '../src/core/auth/password';
+import { db } from '../src/core/prisma/db';
+import { asTimestamp, asVarchar, type InputJsonValue } from '../src/core/prisma/types';
 import { importCanonicalContent } from '../prisma/content/import-content';
 import {
   CANONICAL_PLANS,
@@ -8,6 +11,10 @@ import {
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
+
+/** A `Date` as the branded timestamptz text the contract's write payload takes. */
+const ts = (value: Date | string): TimestamptzString<6> =>
+  asTimestamp<TimestamptzString<6>>(value);
 
 /**
  * Phase 9 — the website CMS and the content import.
@@ -38,18 +45,22 @@ describe('website CMS and content import (integration)', () => {
     await resetDatabase(ctx.prisma);
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
-    await ctx.prisma.user.create({
-      data: {
-        role: 'ADMIN',
-        firstName: 'Studio',
-        fatherName: '',
-        familyName: 'Owner',
-        email: 'admin@test.example',
-        emailNormalized: 'admin@test.example',
-        phone: '+96170000000',
-        phoneNormalized: '+96170000000',
-        credential: { create: { passwordHash: hash, params: params as unknown as object } },
-      },
+    const admin = await ctx.prisma.orm.public.Users.create({
+      role: 'ADMIN',
+      firstName: asVarchar<80>('Studio'),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Owner'),
+      email: asVarchar<254>('admin@test.example'),
+      emailNormalized: asVarchar<254>('admin@test.example'),
+      phone: asVarchar<32>('+96170000000'),
+      phoneNormalized: asVarchar<20>('+96170000000'),
+      updatedAt: ts(new Date()),
+    });
+    await ctx.prisma.orm.public.Credentials.create({
+      userId: admin.id,
+      passwordHash: asVarchar<255>(hash),
+      params: params as unknown as InputJsonValue,
+      updatedAt: ts(new Date()),
     });
 
     const login = await request(ctx.app.getHttpServer())
@@ -61,7 +72,7 @@ describe('website CMS and content import (integration)', () => {
 
     // The content a deployment would have imported before the site was switched
     // over. Every test starts from it.
-    await importCanonicalContent(ctx.prisma, { overwrite: true });
+    await importCanonicalContent(db, { overwrite: true });
   });
 
   const asAdmin = (method: 'get' | 'post' | 'put' | 'patch' | 'delete', path: string) =>
@@ -185,10 +196,12 @@ describe('website CMS and content import (integration)', () => {
     });
 
     it('never exposes moderation data on a review', async () => {
-      await ctx.prisma.testimonial.updateMany({
-        where: { id: CANONICAL_TESTIMONIALS[0]!.id },
-        data: { reviewerPhone: '+96171123456', reviewerName: 'Private Name' },
-      });
+      await ctx.prisma.orm.public.Testimonials
+        .where({ id: CANONICAL_TESTIMONIALS[0]!.id })
+        .updateAll({
+          reviewerPhone: asVarchar<32>('+96171123456'),
+          reviewerName: asVarchar<120>('Private Name'),
+        });
 
       const view = await publicHome();
       const serialised = JSON.stringify(view.body);
@@ -206,10 +219,9 @@ describe('website CMS and content import (integration)', () => {
     });
 
     it('serves a review that is pending nowhere', async () => {
-      await ctx.prisma.testimonial.update({
-        where: { id: CANONICAL_TESTIMONIALS[1]!.id },
-        data: { status: 'PENDING' },
-      });
+      await ctx.prisma.orm.public.Testimonials
+        .where({ id: CANONICAL_TESTIMONIALS[1]!.id })
+        .update({ status: 'PENDING' });
       const view = await publicHome();
       const ids = (view.body.reviewItems as { id: string }[]).map((item) => item.id);
       expect(ids).not.toContain(CANONICAL_TESTIMONIALS[1]!.id);
@@ -241,7 +253,7 @@ describe('website CMS and content import (integration)', () => {
         ),
       );
 
-      const stored = await ctx.prisma.membershipPlan.findMany();
+      const stored = await ctx.prisma.orm.public.MembershipPlans.all();
 
       expect(advertised.length).toBe(CANONICAL_PLANS.length);
       for (const card of advertised) {
@@ -287,9 +299,11 @@ describe('website CMS and content import (integration)', () => {
       });
       expect(created.status).toBe(201);
 
-      const plan = await ctx.prisma.membershipPlan.findFirstOrThrow({
-        where: { name: { path: ['en'], equals: 'Evening Only' } },
-      });
+      // The ORM lane has no JSON-path filter, so the English name is matched in
+      // memory over the small catalogue rather than through `name->>'en'`.
+      const plans = await ctx.prisma.orm.public.MembershipPlans.all();
+      const plan = plans.find((candidate) => (candidate.name as { en?: string }).en === 'Evening Only');
+      if (!plan) throw new Error('plan not found: Evening Only');
       // 10.67 × 100 is 1067.0000000000002 in binary floating point.
       expect(plan.priceMinor).toBe(1067n);
       // New content is a draft: nobody sees it until it is published.
@@ -303,12 +317,12 @@ describe('website CMS and content import (integration)', () => {
     });
 
     it('refuses to publish a plan with no billing period label', async () => {
-      const plan = await ctx.prisma.membershipPlan.findFirstOrThrow({
-        where: { id: CANONICAL_PLANS[0]!.id },
-      });
-      await ctx.prisma.membershipPlan.update({
-        where: { id: plan.id },
-        data: { billingPeriod: {}, status: 'DRAFT' },
+      const plan = (await ctx.prisma.orm.public.MembershipPlans.first({
+        id: CANONICAL_PLANS[0]!.id,
+      }))!;
+      await ctx.prisma.orm.public.MembershipPlans.where({ id: plan.id }).update({
+        billingPeriod: {},
+        status: 'DRAFT',
       });
 
       const response = await asAdmin('post', `/admin/content/plans/${plan.id}/status`).send({
@@ -342,7 +356,9 @@ describe('website CMS and content import (integration)', () => {
         .send({ planId, method: 'CASH' });
       expect(purchase.status).toBe(201);
 
-      const sold = await ctx.prisma.subscription.findFirstOrThrow({ where: { planId } });
+      const sold = (await ctx.prisma.orm.public.Subscriptions
+        .where({ planId })
+        .first())!;
       expect(sold.priceAtPurchaseMinor).toBe(5500n);
       expect(sold.durationDaysAtPurchase).toBe(30);
 
@@ -353,9 +369,9 @@ describe('website CMS and content import (integration)', () => {
       });
       expect(edited.status).toBe(200);
 
-      const afterEdit = await ctx.prisma.subscription.findFirstOrThrow({
-        where: { id: sold.id },
-      });
+      const afterEdit = (await ctx.prisma.orm.public.Subscriptions.first({
+        id: sold.id,
+      }))!;
       expect(afterEdit.priceAtPurchaseMinor).toBe(5500n);
       expect(afterEdit.durationDaysAtPurchase).toBe(30);
 
@@ -425,7 +441,7 @@ describe('website CMS and content import (integration)', () => {
 
   describe('the content import', () => {
     it('does nothing on a second run', async () => {
-      const report = await importCanonicalContent(ctx.prisma);
+      const report = await importCanonicalContent(db);
       expect(report.created).toEqual([]);
       expect(report.filled).toEqual([]);
       expect(report.diverged).toEqual([]);
@@ -435,14 +451,13 @@ describe('website CMS and content import (integration)', () => {
 
     it('leaves an administrator edit exactly as it is', async () => {
       const planId = CANONICAL_PLANS[5]!.id;
-      await ctx.prisma.membershipPlan.update({
-        where: { id: planId },
-        data: { name: { en: 'Renamed By The Owner', ar: 'اسم جديد' } },
+      await ctx.prisma.orm.public.MembershipPlans.where({ id: planId }).update({
+        name: { en: 'Renamed By The Owner', ar: 'اسم جديد' },
       });
 
-      const report = await importCanonicalContent(ctx.prisma);
+      const report = await importCanonicalContent(db);
 
-      const plan = await ctx.prisma.membershipPlan.findUniqueOrThrow({ where: { id: planId } });
+      const plan = (await ctx.prisma.orm.public.MembershipPlans.first({ id: planId }))!;
       expect((plan.name as { en: string }).en).toBe('Renamed By The Owner');
       // Reported, not corrected: the import does not decide which side is right.
       const divergence = report.diverged.find((entry) => entry.label.includes('Special Offer'));
@@ -453,21 +468,21 @@ describe('website CMS and content import (integration)', () => {
     it('fills a gap the schema left, and only the gap', async () => {
       const planId = CANONICAL_PLANS[1]!.id;
       // The state the migration left an existing row in.
-      await ctx.prisma.membershipPlan.update({
-        where: { id: planId },
-        data: { billingPeriod: {}, priceMinor: 9999n },
+      await ctx.prisma.orm.public.MembershipPlans.where({ id: planId }).update({
+        billingPeriod: {},
+        priceMinor: 9999n,
       });
 
-      await importCanonicalContent(ctx.prisma);
+      await importCanonicalContent(db);
 
-      const plan = await ctx.prisma.membershipPlan.findUniqueOrThrow({ where: { id: planId } });
+      const plan = (await ctx.prisma.orm.public.MembershipPlans.first({ id: planId }))!;
       expect(plan.billingPeriod).toEqual(CANONICAL_PLANS[1]!.billingPeriod);
       // The price was already set, so it is the owner's, not the import's.
       expect(plan.priceMinor).toBe(9999n);
     });
 
     it('still refuses to publish a site whose settings were never imported', async () => {
-      await ctx.prisma.contentSection.delete({ where: { key: 'SETTINGS' } });
+      await ctx.prisma.orm.public.ContentSections.where({ key: 'SETTINGS' }).delete();
       const response = await publicHome();
       expect(response.status).toBe(404);
     });

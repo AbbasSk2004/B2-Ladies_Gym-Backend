@@ -1,9 +1,23 @@
 import request from 'supertest';
 import { hashPassword } from '../src/core/auth/password';
+import {
+  asTimestamp,
+  asVarchar,
+  type ClassEnrollment,
+  type ClassSession,
+  type InputJsonValue,
+  type Payment,
+} from '../src/core/prisma/types';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
 const DAY = 86_400_000;
+
+/** `findUniqueOrThrow`'s contract: the row is required to be there. */
+function mustExist<T>(row: T | null, label: string): T {
+  if (row === null) throw new Error(`expected ${label} to exist`);
+  return row;
+}
 
 /**
  * Attendance and lockers — Phase 7.
@@ -30,18 +44,22 @@ describe('attendance & lockers (integration)', () => {
     await resetDatabase(ctx.prisma);
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
-    await ctx.prisma.user.create({
-      data: {
-        role: 'ADMIN',
-        firstName: 'Studio',
-        fatherName: '',
-        familyName: 'Owner',
-        email: 'admin@test.example',
-        emailNormalized: 'admin@test.example',
-        phone: '+96170000000',
-        phoneNormalized: '+96170000000',
-        credential: { create: { passwordHash: hash, params: params as unknown as object } },
-      },
+    const admin = await ctx.prisma.orm.public.Users.create({
+      role: 'ADMIN',
+      firstName: asVarchar<80>('Studio'),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Owner'),
+      email: asVarchar<254>('admin@test.example'),
+      emailNormalized: asVarchar<254>('admin@test.example'),
+      phone: asVarchar<32>('+96170000000'),
+      phoneNormalized: asVarchar<20>('+96170000000'),
+      updatedAt: asTimestamp(new Date()),
+    });
+    await ctx.prisma.orm.public.Credentials.create({
+      userId: admin.id,
+      passwordHash: asVarchar<255>(hash),
+      params: params as unknown as InputJsonValue,
+      updatedAt: asTimestamp(new Date()),
     });
 
     const login = await request(ctx.app.getHttpServer())
@@ -57,25 +75,30 @@ describe('attendance & lockers (integration)', () => {
   /* ================================================================== */
 
   async function createMember(phone: string, status: 'ACTIVE' | 'SUSPENDED' = 'ACTIVE') {
-    const user = await ctx.prisma.user.create({
-      data: {
-        role: 'MEMBER',
-        status,
-        firstName: 'Rita',
-        fatherName: 'Elias',
-        familyName: 'Khoury',
-        displayName: 'Rita Khoury',
-        phone,
-        phoneNormalized: phone,
-        member: { create: {} },
-      },
-      include: { member: true },
+    const user = await ctx.prisma.orm.public.Users.create({
+      role: 'MEMBER',
+      status,
+      firstName: asVarchar<80>('Rita'),
+      fatherName: asVarchar<80>('Elias'),
+      familyName: asVarchar<80>('Khoury'),
+      displayName: asVarchar<160>('Rita Khoury'),
+      phone: asVarchar<32>(phone),
+      phoneNormalized: asVarchar<20>(phone),
+      updatedAt: asTimestamp(new Date()),
     });
-    return user.member!.id;
+    const member = await ctx.prisma.orm.public.Members.create({
+      userId: user.id,
+      updatedAt: asTimestamp(new Date()),
+    });
+    return member.id;
   }
 
   function createKey(label: string, state: 'AVAILABLE' | 'OUT_OF_SERVICE' = 'AVAILABLE') {
-    return ctx.prisma.lockerKey.create({ data: { label, state } });
+    return ctx.prisma.orm.public.LockerKeys.create({
+      label: asVarchar<32>(label),
+      state,
+      updatedAt: asTimestamp(new Date()),
+    });
   }
 
   const admin = (method: 'get' | 'post' | 'patch', url: string) =>
@@ -90,30 +113,29 @@ describe('attendance & lockers (integration)', () => {
   /** One finished class with one confirmed place on it. */
   async function finishedClassWithPlace() {
     const memberId = await createMember('+96171111111');
-    const session = await ctx.prisma.classSession.create({
-      data: {
-        title: { en: 'Pilates', ar: 'بيلاتس' },
-        description: { en: 'Low impact', ar: 'هادئ' },
-        coachLabel: { en: 'Coach', ar: 'مدربة' },
-        startsAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
-        durationMinutes: 55,
-        enrollmentDeadline: new Date(Date.now() - 3 * 60 * 60 * 1000),
-        minParticipants: 1,
-        maxParticipants: 12,
-        status: 'CONFIRMED',
-        priceMinor: 400_000n,
-        currencyCode: 'LBP',
-      },
+    const session = await ctx.prisma.orm.public.ClassSessions.create({
+      title: { en: 'Pilates', ar: 'بيلاتس' },
+      description: { en: 'Low impact', ar: 'هادئ' },
+      coachLabel: { en: 'Coach', ar: 'مدربة' },
+      startsAt: asTimestamp<ClassSession['startsAt']>(new Date(Date.now() - 2 * 60 * 60 * 1000)),
+      durationMinutes: 55,
+      enrollmentDeadline: asTimestamp<ClassSession['enrollmentDeadline']>(
+        new Date(Date.now() - 3 * 60 * 60 * 1000),
+      ),
+      minParticipants: 1,
+      maxParticipants: 12,
+      status: 'CONFIRMED',
+      priceMinor: 400_000n,
+      currencyCode: asVarchar<3>('LBP'),
+      updatedAt: asTimestamp(new Date()),
     });
-    const place = await ctx.prisma.classEnrollment.create({
-      data: {
-        sessionId: session.id,
-        memberId,
-        status: 'ACCEPTED',
-        coveredByPlan: true,
-        source: 'ADMIN',
-        confirmedAt: new Date(),
-      },
+    const place = await ctx.prisma.orm.public.ClassEnrollments.create({
+      sessionId: session.id,
+      memberId,
+      status: 'ACCEPTED',
+      coveredByPlan: true,
+      source: 'ADMIN',
+      confirmedAt: asTimestamp<NonNullable<ClassEnrollment['confirmedAt']>>(new Date()),
     });
     return { memberId, session, place };
   }
@@ -143,7 +165,8 @@ describe('attendance & lockers (integration)', () => {
       const response = await checkIn({ memberId });
       expect(response.status).toBe(403);
       expect(response.body.error.code).toBe('USER_SUSPENDED');
-      expect(await ctx.prisma.attendance.count()).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
 
     it('refuses a second open visit for the same member', async () => {
@@ -152,7 +175,10 @@ describe('attendance & lockers (integration)', () => {
 
       const second = await checkIn({ memberId });
       expect(second.status).toBe(409);
-      expect(await ctx.prisma.attendance.count({ where: { memberId } })).toBe(1);
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((visit) => visit.memberId.eq(memberId))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(1);
     });
 
     it('gives one key to one caller when two check in at once', async () => {
@@ -176,12 +202,19 @@ describe('attendance & lockers (integration)', () => {
 
       // One assignment, and — the failure mode the audit singles out — no visit
       // left behind for the member whose check-in lost.
-      expect(await ctx.prisma.lockerAssignment.count({ where: { releasedAt: null } })).toBe(1);
-      expect(await ctx.prisma.attendance.count()).toBe(1);
+      const openAssignments = await ctx.prisma.orm.public.LockerAssignments
+        .where((assignment) => assignment.releasedAt.isNull())
+        .aggregate((a) => ({ n: a.count() }));
+      expect(openAssignments.n).toBe(1);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(1);
 
-      const holder = await ctx.prisma.lockerAssignment.findFirstOrThrow({
-        where: { releasedAt: null },
-      });
+      const holder = mustExist(
+        await ctx.prisma.orm.public.LockerAssignments
+          .where((assignment) => assignment.releasedAt.isNull())
+          .first(),
+        'open assignment',
+      );
       expect(holder.memberId).toBe(first.status === 201 ? rita : nadia);
     });
 
@@ -192,7 +225,8 @@ describe('attendance & lockers (integration)', () => {
       const response = await checkIn({ memberId, lockerKeyId: key.id });
       expect(response.status).toBe(409);
       expect(response.body.error.code).toBe('LOCKER_OUT_OF_SERVICE');
-      expect(await ctx.prisma.attendance.count()).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
   });
 
@@ -229,7 +263,10 @@ describe('attendance & lockers (integration)', () => {
       ]);
 
       expect([first.status, second.status].sort()).toEqual([200, 409]);
-      const row = await ctx.prisma.attendance.findUniqueOrThrow({ where: { id: opened.body.id } });
+      const row = mustExist(
+        await ctx.prisma.orm.public.Attendance.where((visit) => visit.id.eq(opened.body.id)).first(),
+        'visit',
+      );
       expect(row.checkedOutAt).not.toBeNull();
     });
 
@@ -240,7 +277,10 @@ describe('attendance & lockers (integration)', () => {
       const closed = await checkOut(opened.body.id, { force: true });
       expect(closed.body.forcedCheckout).toBe(true);
 
-      const row = await ctx.prisma.attendance.findUniqueOrThrow({ where: { id: opened.body.id } });
+      const row = mustExist(
+        await ctx.prisma.orm.public.Attendance.where((visit) => visit.id.eq(opened.body.id)).first(),
+        'visit',
+      );
       expect(row.forcedCheckout).toBe(true);
     });
   });
@@ -260,9 +300,12 @@ describe('attendance & lockers (integration)', () => {
       expect(board.body[0].holder.id).toBe(memberId);
       // There is no IN_USE to store: the row still says AVAILABLE, and the state
       // is what the open assignment means.
-      expect((await ctx.prisma.lockerKey.findUniqueOrThrow({ where: { id: key.id } })).state).toBe(
-        'AVAILABLE',
-      );
+      expect(
+        mustExist(
+          await ctx.prisma.orm.public.LockerKeys.where((row) => row.id.eq(key.id)).first(),
+          'key',
+        ).state,
+      ).toBe('AVAILABLE');
 
       const withdrawn = await admin('patch', `/admin/lockers/${key.id}/state`).send({
         state: 'OUT_OF_SERVICE',
@@ -286,7 +329,10 @@ describe('attendance & lockers (integration)', () => {
       });
       expect(response.status).toBe(409);
       expect(response.body.error.code).toBe('INVALID_STATE');
-      expect(await ctx.prisma.lockerAssignment.count({ where: { releasedAt: null } })).toBe(1);
+      const openAssignments = await ctx.prisma.orm.public.LockerAssignments
+        .where((assignment) => assignment.releasedAt.isNull())
+        .aggregate((a) => ({ n: a.count() }));
+      expect(openAssignments.n).toBe(1);
     });
   });
 
@@ -329,17 +375,25 @@ describe('attendance & lockers (integration)', () => {
 
       // Nobody has been to the door yet.
       expect(
-        await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: place.id } }),
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).first(),
+          'enrollment',
+        ),
       ).toMatchObject({ status: 'ACCEPTED' });
 
       const admitted = await checkIn({ memberId, classSessionId: session.id });
       expect(admitted.status).toBe(201);
 
       expect(
-        await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: place.id } }),
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).first(),
+          'enrollment',
+        ),
       ).toMatchObject({ status: 'ATTENDED' });
 
-      const visits = await ctx.prisma.attendance.findMany({ where: { memberId } });
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((visit) => visit.memberId.eq(memberId))
+        .all();
       expect(visits).toHaveLength(1);
       expect(visits[0]!.classSessionId).toBe(session.id);
       // Server-generated, and the receptionist who made the call.
@@ -353,10 +407,16 @@ describe('attendance & lockers (integration)', () => {
       await complete(session.id);
 
       expect(
-        await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: place.id } }),
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).first(),
+          'enrollment',
+        ),
       ).toMatchObject({ status: 'ACCEPTED' });
       expect(place.status).not.toBe('ATTENDED');
-      expect(await ctx.prisma.attendance.count({ where: { memberId } })).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((visit) => visit.memberId.eq(memberId))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
 
     it('cannot record the same place twice', async () => {
@@ -370,20 +430,23 @@ describe('attendance & lockers (integration)', () => {
       // One admission. The guard is on the status transition, so the loser
       // changes zero rows rather than writing a second record of her.
       expect([first.status, second.status].sort()).toEqual([201, 409]);
-      expect(await ctx.prisma.attendance.count({ where: { memberId } })).toBe(1);
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((visit) => visit.memberId.eq(memberId))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(1);
     });
 
     it('refuses to admit her to a class that has not been confirmed', async () => {
       const { memberId, session } = await finishedClassWithPlace();
-      await ctx.prisma.classSession.update({
-        where: { id: session.id },
-        data: { status: 'OPEN' },
+      await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).update({
+        status: 'OPEN',
       });
 
       const response = await checkIn({ memberId, classSessionId: session.id });
       expect(response.status).toBe(409);
       expect(response.body.error.code).toBe('INVALID_STATE');
-      expect(await ctx.prisma.attendance.count()).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
 
     it('lets a covered member in without a class-level payment row', async () => {
@@ -394,51 +457,51 @@ describe('attendance & lockers (integration)', () => {
        * payment row was ever created. Looking for settlement evidence would lock
        * her out of a class she has already paid for.
        */
-      expect(await ctx.prisma.payment.count({ where: { enrollmentId: place.id } })).toBe(0);
+      const payments = await ctx.prisma.orm.public.Payments
+        .where((payment) => payment.enrollmentId.eq(place.id))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(payments.n).toBe(0);
 
       expect((await checkIn({ memberId, classSessionId: session.id })).status).toBe(201);
     });
 
     it('refuses an uncovered place that has not been paid for', async () => {
       const { memberId, session, place } = await finishedClassWithPlace();
-      await ctx.prisma.classEnrollment.update({
-        where: { id: place.id },
-        data: { coveredByPlan: false },
+      await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).update({
+        coveredByPlan: false,
       });
-      await ctx.prisma.payment.create({
-        data: {
-          memberId,
-          purpose: 'CLASS',
-          enrollmentId: place.id,
-          amountMinor: 400_000n,
-          currencyCode: 'LBP',
-          status: 'PENDING_CASH',
-        },
+      await ctx.prisma.orm.public.Payments.create({
+        memberId,
+        purpose: 'CLASS',
+        enrollmentId: place.id,
+        amountMinor: 400_000n,
+        currencyCode: asVarchar<3>('LBP'),
+        status: 'PENDING_CASH',
+        updatedAt: asTimestamp(new Date()),
       });
 
       // Choosing cash is not paying. The desk has not been handed the money.
       const response = await checkIn({ memberId, classSessionId: session.id });
       expect(response.status).toBe(409);
       expect(response.body.error.code).toBe('PAYMENT_NOT_PAYABLE');
-      expect(await ctx.prisma.attendance.count()).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
 
     it('admits her once the cash has actually been taken', async () => {
       const { memberId, session, place } = await finishedClassWithPlace();
-      await ctx.prisma.classEnrollment.update({
-        where: { id: place.id },
-        data: { coveredByPlan: false },
+      await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).update({
+        coveredByPlan: false,
       });
-      await ctx.prisma.payment.create({
-        data: {
-          memberId,
-          purpose: 'CLASS',
-          enrollmentId: place.id,
-          amountMinor: 400_000n,
-          currencyCode: 'LBP',
-          status: 'PAID',
-          paidAt: new Date(),
-        },
+      await ctx.prisma.orm.public.Payments.create({
+        memberId,
+        purpose: 'CLASS',
+        enrollmentId: place.id,
+        amountMinor: 400_000n,
+        currencyCode: asVarchar<3>('LBP'),
+        status: 'PAID',
+        paidAt: asTimestamp<NonNullable<Payment['paidAt']>>(new Date()),
+        updatedAt: asTimestamp(new Date()),
       });
 
       expect((await checkIn({ memberId, classSessionId: session.id })).status).toBe(201);
@@ -446,30 +509,29 @@ describe('attendance & lockers (integration)', () => {
 
     it('keeps one physical visit across two classes on the same day', async () => {
       const { memberId, session } = await finishedClassWithPlace();
-      const second = await ctx.prisma.classSession.create({
-        data: {
-          title: { en: 'Yoga', ar: 'يوغا' },
-          description: { en: 'Calm', ar: 'هادئ' },
-          coachLabel: { en: 'Coach', ar: 'مدربة' },
-          startsAt: new Date(Date.now() + 2 * 60 * 60 * 1000),
-          durationMinutes: 55,
-          enrollmentDeadline: new Date(Date.now() + 60 * 60 * 1000),
-          minParticipants: 1,
-          maxParticipants: 12,
-          status: 'CONFIRMED',
-          priceMinor: 400_000n,
-          currencyCode: 'LBP',
-        },
+      const second = await ctx.prisma.orm.public.ClassSessions.create({
+        title: { en: 'Yoga', ar: 'يوغا' },
+        description: { en: 'Calm', ar: 'هادئ' },
+        coachLabel: { en: 'Coach', ar: 'مدربة' },
+        startsAt: asTimestamp<ClassSession['startsAt']>(new Date(Date.now() + 2 * 60 * 60 * 1000)),
+        durationMinutes: 55,
+        enrollmentDeadline: asTimestamp<ClassSession['enrollmentDeadline']>(
+          new Date(Date.now() + 60 * 60 * 1000),
+        ),
+        minParticipants: 1,
+        maxParticipants: 12,
+        status: 'CONFIRMED',
+        priceMinor: 400_000n,
+        currencyCode: asVarchar<3>('LBP'),
+        updatedAt: asTimestamp(new Date()),
       });
-      await ctx.prisma.classEnrollment.create({
-        data: {
-          sessionId: second.id,
-          memberId,
-          status: 'ACCEPTED',
-          coveredByPlan: true,
-          source: 'ADMIN',
-          confirmedAt: new Date(),
-        },
+      await ctx.prisma.orm.public.ClassEnrollments.create({
+        sessionId: second.id,
+        memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: true,
+        source: 'ADMIN',
+        confirmedAt: asTimestamp<NonNullable<ClassEnrollment['confirmedAt']>>(new Date()),
       });
 
       const first = await checkIn({ memberId, classSessionId: session.id });
@@ -478,12 +540,17 @@ describe('attendance & lockers (integration)', () => {
       expect(secondVisit.status).toBe(201);
 
       // She is one woman in one building: two classes, one visit (§7).
-      expect(await ctx.prisma.attendance.count({ where: { memberId } })).toBe(1);
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((visit) => visit.memberId.eq(memberId))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(1);
       expect(secondVisit.body.id).toBe(first.body.id);
       // Both places were recorded as attended.
-      expect(
-        await ctx.prisma.classEnrollment.count({ where: { memberId, status: 'ATTENDED' } }),
-      ).toBe(2);
+      const attended = await ctx.prisma.orm.public.ClassEnrollments
+        .where((place) => place.memberId.eq(memberId))
+        .where((place) => place.status.eq('ATTENDED'))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(attended.n).toBe(2);
     });
 
     it('refuses to admit her to a class she has no place on', async () => {
@@ -495,7 +562,8 @@ describe('attendance & lockers (integration)', () => {
       const response = await checkIn({ memberId, classSessionId: session.id });
       expect(response.status).toBe(409);
       expect(response.body.error.code).toBe('INVALID_STATE');
-      expect(await ctx.prisma.attendance.count()).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
   });
 

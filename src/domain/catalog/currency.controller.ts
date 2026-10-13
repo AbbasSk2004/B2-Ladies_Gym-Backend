@@ -21,10 +21,10 @@ export class CurrencyController {
 
   @Get()
   async list(): Promise<{ code: string; exponent: number }[]> {
-    const rows = await this.prisma.currency.findMany({
-      orderBy: { code: 'asc' },
-      select: { code: true, exponent: true },
-    });
-    return rows;
+    const rows = await this.prisma.orm.public.Currencies
+      .select('code', 'exponent')
+      .orderBy((currency) => currency.code.asc())
+      .all();
+    return rows.map((row) => ({ code: row.code, exponent: row.exponent }));
   }
 }

@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
-import type { LockerAssignment, LockerKey, LockerState, Prisma } from '../../generated/prisma/client';
+import type { LockerAssignment, LockerKey, LockerState } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
+import { PrismaService } from '../../core/prisma/prisma.service';
 
 /**
  * The queries that make a locker key safe to hand out.
@@ -23,8 +25,22 @@ export interface LockedKey {
   note: string | null;
 }
 
+/** An assignment's scalar columns — what the ORM returns without its relations. */
+type AssignmentRow = Omit<
+  LockerAssignment,
+  'assignedBy' | 'attendance' | 'lockerKey' | 'member' | 'releasedBy'
+>;
+
+/** A locker key's scalar columns. */
+type KeyRow = Omit<LockerKey, 'lockerAssignments'>;
+
+/** A `timestamptz` write value; the codec encodes it to PostgreSQL text. */
+type Timestamp = NonNullable<LockerAssignment['releasedAt']>;
+
 @Injectable()
 export class LockerRepository {
+  constructor(private readonly prisma: PrismaService) {}
+
   /**
    * Takes the key row and holds it for the rest of the transaction.
    *
@@ -35,37 +51,51 @@ export class LockerRepository {
    * is correct but arrives as a constraint violation rather than a plain answer.
    */
   async lockForAssignment(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     lockerKeyId: string,
   ): Promise<LockedKey | null> {
-    const rows = await tx.$queryRaw<LockedKey[]>`
-      SELECT id, label, state, note
-      FROM locker_keys
-      WHERE id = CAST(${lockerKeyId} AS uuid)
-      FOR UPDATE
-    `;
-    return rows[0] ?? null;
+    const rows = await tx.query(
+      this.prisma.raw.sql`
+        SELECT id, label, state, note
+        FROM locker_keys
+        WHERE id = CAST(${lockerKeyId} AS uuid)
+        FOR UPDATE
+      `
+        .returnsRow({
+          id: 'pg/uuid@1',
+          label: 'pg/text@1',
+          state: 'pg/text@1',
+          note: 'pg/text@1',
+        })
+        .build(),
+    );
+    const row = rows[0];
+    return row
+      ? { id: row.id, label: row.label, state: row.state as LockerState, note: row.note }
+      : null;
   }
 
   /** The open assignment on a key, if it is out with someone. */
   findOpenForKey(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     lockerKeyId: string,
-  ): Promise<LockerAssignment | null> {
-    return tx.lockerAssignment.findFirst({
-      where: { lockerKeyId, releasedAt: null },
-    });
+  ): Promise<AssignmentRow | null> {
+    return tx.orm.public.LockerAssignments
+      .where((assignment) => assignment.lockerKeyId.eq(lockerKeyId))
+      .where((assignment) => assignment.releasedAt.isNull())
+      .first();
   }
 
   /** The key a visit is holding, if any. At most one by construction. */
   findOpenForVisit(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     attendanceId: string,
-  ): Promise<(LockerAssignment & { lockerKey: LockerKey }) | null> {
-    return tx.lockerAssignment.findFirst({
-      where: { attendanceId, releasedAt: null },
-      include: { lockerKey: true },
-    });
+  ): Promise<(AssignmentRow & { lockerKey: KeyRow | null }) | null> {
+    return tx.orm.public.LockerAssignments
+      .where((assignment) => assignment.attendanceId.eq(attendanceId))
+      .where((assignment) => assignment.releasedAt.isNull())
+      .include('lockerKey')
+      .first();
   }
 
   /**
@@ -77,15 +107,19 @@ export class LockerRepository {
    * against one visit.
    */
   async lockOpenVisit(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     attendanceId: string,
   ): Promise<{ id: string; memberId: string } | null> {
-    const rows = await tx.$queryRaw<{ id: string; member_id: string }[]>`
-      SELECT id, member_id FROM attendance
-      WHERE id = CAST(${attendanceId} AS uuid)
-        AND checked_out_at IS NULL
-      FOR UPDATE
-    `;
+    const rows = await tx.query(
+      this.prisma.raw.sql`
+        SELECT id, member_id FROM attendance
+        WHERE id = CAST(${attendanceId} AS uuid)
+          AND checked_out_at IS NULL
+        FOR UPDATE
+      `
+        .returnsRow({ id: 'pg/uuid@1', member_id: 'pg/uuid@1' })
+        .build(),
+    );
     const row = rows[0];
     return row ? { id: row.id, memberId: row.member_id } : null;
   }
@@ -98,19 +132,20 @@ export class LockerRepository {
    * twice with two different timestamps (§"Check-out").
    */
   async releaseForVisit(
-    tx: Prisma.TransactionClient,
-    input: { attendanceId: string; releasedAt: Date; releasedById: string | null },
+    tx: TxContext,
+    input: { attendanceId: string; releasedAt: Timestamp; releasedById: string | null },
   ): Promise<{ id: string; lockerKeyId: string }[]> {
-    const open = await tx.lockerAssignment.findMany({
-      where: { attendanceId: input.attendanceId, releasedAt: null },
-      select: { id: true, lockerKeyId: true },
-    });
+    const open = await tx.orm.public.LockerAssignments
+      .where((assignment) => assignment.attendanceId.eq(input.attendanceId))
+      .where((assignment) => assignment.releasedAt.isNull())
+      .select('id', 'lockerKeyId')
+      .all();
     if (open.length === 0) return [];
 
-    const { count } = await tx.lockerAssignment.updateMany({
-      where: { id: { in: open.map((row) => row.id) }, releasedAt: null },
-      data: { releasedAt: input.releasedAt, releasedById: input.releasedById },
-    });
+    const count = await tx.orm.public.LockerAssignments
+      .where((assignment) => assignment.id.in(open.map((row) => row.id)))
+      .where((assignment) => assignment.releasedAt.isNull())
+      .updateAndCount({ releasedAt: input.releasedAt, releasedById: input.releasedById });
 
     return count === open.length ? open : [];
   }
@@ -123,16 +158,16 @@ export class LockerRepository {
    * in the building.
    */
   async releaseForKey(
-    tx: Prisma.TransactionClient,
-    input: { lockerKeyId: string; releasedAt: Date; releasedById: string | null },
-  ): Promise<LockerAssignment | null> {
+    tx: TxContext,
+    input: { lockerKeyId: string; releasedAt: Timestamp; releasedById: string | null },
+  ): Promise<AssignmentRow | null> {
     const open = await this.findOpenForKey(tx, input.lockerKeyId);
     if (!open) return null;
 
-    const { count } = await tx.lockerAssignment.updateMany({
-      where: { id: open.id, releasedAt: null },
-      data: { releasedAt: input.releasedAt, releasedById: input.releasedById },
-    });
+    const count = await tx.orm.public.LockerAssignments
+      .where((assignment) => assignment.id.eq(open.id))
+      .where((assignment) => assignment.releasedAt.isNull())
+      .updateAndCount({ releasedAt: input.releasedAt, releasedById: input.releasedById });
     if (count === 0) return null;
 
     return { ...open, releasedAt: input.releasedAt, releasedById: input.releasedById };

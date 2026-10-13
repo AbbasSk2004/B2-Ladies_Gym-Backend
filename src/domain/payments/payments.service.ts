@@ -1,16 +1,22 @@
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import { and, or } from '@prisma/orm-postgres/orm-client';
+import { Injectable, Logger } from '@nestjs/common';
+import { AppError, errors } from '../../core/errors/app-error';
+import { ErrorCode } from '../../core/errors/error-codes';
+import type { Page } from '../../core/http/pagination';
+import type { TxContext } from '../../core/prisma/db';
+import { PrismaService } from '../../core/prisma/prisma.service';
 import type {
+  InputJsonValue,
   PaymentAttemptStatus,
   PaymentEventStatus,
   PaymentMethod,
   PaymentPurpose,
   PaymentStatus,
-  Prisma,
-} from '../../generated/prisma/client';
-import { Injectable, Logger } from '@nestjs/common';
-import { AppError, errors } from '../../core/errors/app-error';
-import { ErrorCode } from '../../core/errors/error-codes';
-import type { Page } from '../../core/http/pagination';
-import { PrismaService } from '../../core/prisma/prisma.service';
+} from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
+import { toIso } from '../../core/util/dates';
+import { escapeLikePattern } from '../../core/util/sql';
 import type { PaymentProvider } from './payment-provider';
 import type { AdminPaymentView, PaymentView } from './views';
 
@@ -97,24 +103,22 @@ export class PaymentsService {
    * one of subscriptionId / enrollmentId is set and that it matches `purpose`.
    */
   async createObligation(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: ObligationInput,
   ): Promise<{ id: string }> {
     const status = input.method === 'CASH' ? 'PENDING_CASH' : 'REQUIRED';
 
-    const payment = await tx.payment.create({
-      data: {
-        memberId: input.memberId,
-        purpose: input.purpose,
-        method: input.method ?? null,
-        status,
-        amountMinor: input.amountMinor,
-        currencyCode: input.currencyCode,
-        subscriptionId: input.subscriptionId ?? null,
-        enrollmentId: input.enrollmentId ?? null,
-        idempotencyKey: input.idempotencyKey ?? null,
-      },
-      select: { id: true },
+    const payment = await tx.orm.public.Payments.select('id').create({
+      memberId: input.memberId,
+      purpose: input.purpose,
+      method: input.method ?? null,
+      status,
+      amountMinor: input.amountMinor,
+      currencyCode: asVarchar<3>(input.currencyCode),
+      subscriptionId: input.subscriptionId ?? null,
+      enrollmentId: input.enrollmentId ?? null,
+      idempotencyKey: input.idempotencyKey ? asVarchar<64>(input.idempotencyKey) : null,
+      updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
     });
 
     return payment;
@@ -130,10 +134,10 @@ export class PaymentsService {
   async findByIdempotencyKey(
     idempotencyKey: string,
   ): Promise<{ id: string; subscriptionId: string | null; enrollmentId: string | null } | null> {
-    return this.prisma.payment.findUnique({
-      where: { idempotencyKey },
-      select: { id: true, subscriptionId: true, enrollmentId: true },
-    });
+    return this.prisma.orm.public.Payments
+      .where((payment) => payment.idempotencyKey.eq(asVarchar<64>(idempotencyKey)))
+      .select('id', 'subscriptionId', 'enrollmentId')
+      .first();
   }
 
   /* ------------------------------------------------------------------ */
@@ -150,26 +154,33 @@ export class PaymentsService {
    * a gap in between.
    */
   async settleCash(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     paymentId: string,
     actorId: string,
   ): Promise<SettledPayment> {
-    const { count } = await tx.payment.updateMany({
-      where: { id: paymentId, status: 'PENDING_CASH', method: 'CASH' },
-      data: {
+    const now = new Date();
+    const count = await tx.orm.public.Payments
+      .where((payment) =>
+        and(
+          payment.id.eq(paymentId),
+          payment.status.eq('PENDING_CASH'),
+          payment.method.eq('CASH'),
+        ),
+      )
+      .updateAndCount({
         status: 'PAID',
-        paidAt: new Date(),
+        paidAt: asTimestamp<TimestamptzString<6>>(now),
         settledById: actorId,
-      },
-    });
+        updatedAt: asTimestamp<TimestamptzString<6>>(now),
+      });
 
     if (count === 0) {
       // Either it was already settled by someone else, or it was never a cash
       // obligation. Both are conflicts, not a bad request.
-      const existing = await tx.payment.findUnique({
-        where: { id: paymentId },
-        select: { status: true, method: true, subscriptionId: true, enrollmentId: true },
-      });
+      const existing = await tx.orm.public.Payments
+        .where({ id: paymentId })
+        .select('status', 'method', 'subscriptionId', 'enrollmentId')
+        .first();
       if (!existing) throw errors.notFound('payment');
       if (existing.status === 'PAID') throw new AppError(ErrorCode.PAYMENT_ALREADY_SETTLED);
       throw new AppError(ErrorCode.PAYMENT_NOT_PAYABLE, {
@@ -177,20 +188,22 @@ export class PaymentsService {
       });
     }
 
-    return tx.payment.findUniqueOrThrow({
-      where: { id: paymentId },
-      select: {
-        id: true,
-        memberId: true,
-        purpose: true,
-        subscriptionId: true,
-        enrollmentId: true,
-        amountMinor: true,
-        currencyCode: true,
-        status: true,
-        provider: true,
-      },
-    });
+    const settled = await tx.orm.public.Payments
+      .where({ id: paymentId })
+      .select(
+        'id',
+        'memberId',
+        'purpose',
+        'subscriptionId',
+        'enrollmentId',
+        'amountMinor',
+        'currencyCode',
+        'status',
+        'provider',
+      )
+      .first();
+    if (!settled) throw errors.notFound('payment');
+    return settled;
   }
 
   /* ------------------------------------------------------------------ */
@@ -211,18 +224,10 @@ export class PaymentsService {
     returnUrl: string;
     provider: PaymentProvider;
   }): Promise<InitiatedAttempt> {
-    const payment = await this.prisma.payment.findUnique({
-      where: { id: input.paymentId },
-      select: {
-        id: true,
-        memberId: true,
-        method: true,
-        status: true,
-        amountMinor: true,
-        currencyCode: true,
-        idempotencyKey: true,
-      },
-    });
+    const payment = await this.prisma.orm.public.Payments
+      .where({ id: input.paymentId })
+      .select('id', 'memberId', 'method', 'status', 'amountMinor', 'currencyCode', 'idempotencyKey')
+      .first();
 
     if (!payment || payment.memberId !== input.memberId) throw errors.notFound('payment');
 
@@ -246,17 +251,14 @@ export class PaymentsService {
     if (reused) return reused;
 
     // 1. Record the intent and COMMIT — with no provider call inside it.
-    const attempt = await this.prisma.paymentAttempt.create({
-      data: {
-        paymentId: payment.id,
-        provider: input.provider.name,
-        status: 'STARTED',
-        // Snapshot of the obligation, so a later change to the payment cannot
-        // rewrite what was actually attempted.
-        amountMinor: payment.amountMinor,
-        currencyCode: payment.currencyCode,
-      },
-      select: { id: true },
+    const attempt = await this.prisma.orm.public.PaymentAttempts.select('id').create({
+      paymentId: payment.id,
+      provider: asVarchar<32>(input.provider.name),
+      status: 'STARTED',
+      // Snapshot of the obligation, so a later change to the payment cannot
+      // rewrite what was actually attempted.
+      amountMinor: payment.amountMinor,
+      currencyCode: asVarchar<3>(payment.currencyCode),
     });
 
     // 2. Call the provider with nothing open.
@@ -272,14 +274,11 @@ export class PaymentsService {
     } catch (error) {
       // The attempt is closed, never deleted: reconciliation and support both
       // need to see that we tried and what came back.
-      await this.prisma.paymentAttempt.update({
-        where: { id: attempt.id },
-        data: {
-          status: 'FAILED',
-          completedAt: new Date(),
-          errorCode: error instanceof AppError ? error.code : 'PROVIDER_ERROR',
-          errorCategory: 'PROVIDER_REQUEST',
-        },
+      await this.prisma.orm.public.PaymentAttempts.where({ id: attempt.id }).update({
+        status: 'FAILED',
+        completedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        errorCode: asVarchar<64>(error instanceof AppError ? error.code : 'PROVIDER_ERROR'),
+        errorCategory: asVarchar<64>('PROVIDER_REQUEST'),
       });
       this.logger.warn(
         `Provider ${input.provider.name} failed to open an attempt for payment ${payment.id}`,
@@ -289,25 +288,25 @@ export class PaymentsService {
 
     // 3. Store what came back. Two short statements, no network call inside.
     await this.prisma.runInTransaction(async (tx) => {
-      await tx.paymentAttempt.update({
-        where: { id: attempt.id },
-        data: {
-          providerReference: result.providerReference,
-          externalId: result.externalId,
-          metadata: {
-            redirectUrl: result.redirectUrl,
-            rawStatus: result.rawStatus,
-          } satisfies Prisma.InputJsonObject,
-        },
+      await tx.orm.public.PaymentAttempts.where({ id: attempt.id }).update({
+        providerReference: asVarchar<128>(result.providerReference),
+        externalId: result.externalId === null ? null : asVarchar<128>(result.externalId),
+        metadata: {
+          redirectUrl: result.redirectUrl,
+          rawStatus: result.rawStatus,
+        } as InputJsonValue,
       });
 
       // `providerReference` is deliberately NOT set here. It is written when the
       // payment actually settles, so it always names the reference that settled
       // it rather than the most recent one that was merely tried.
-      await tx.payment.updateMany({
-        where: { id: payment.id, status: { in: [...PAYABLE_STATUSES] } },
-        data: { status: 'PENDING', provider: input.provider.name },
-      });
+      await tx.orm.public.Payments
+        .where((row) => and(row.id.eq(payment.id), row.status.in([...PAYABLE_STATUSES])))
+        .updateAll({
+          status: 'PENDING',
+          provider: asVarchar<32>(input.provider.name),
+          updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+        });
     });
 
     return {
@@ -320,16 +319,18 @@ export class PaymentsService {
 
   /** An attempt still in flight, if one was opened recently enough to honour. */
   private async findOpenAttempt(paymentId: string): Promise<InitiatedAttempt | null> {
-    const open = await this.prisma.paymentAttempt.findFirst({
-      where: {
-        paymentId,
-        status: 'STARTED',
-        providerReference: { not: null },
-        startedAt: { gt: new Date(Date.now() - OPEN_ATTEMPT_TTL_MS) },
-      },
-      orderBy: { startedAt: 'desc' },
-      select: { id: true, providerReference: true, metadata: true },
-    });
+    const open = await this.prisma.orm.public.PaymentAttempts
+      .where((attempt) =>
+        and(
+          attempt.paymentId.eq(paymentId),
+          attempt.status.eq('STARTED'),
+          attempt.providerReference.isNotNull(),
+          attempt.startedAt.gt(asTimestamp<TimestamptzString<6>>(new Date(Date.now() - OPEN_ATTEMPT_TTL_MS))),
+        ),
+      )
+      .orderBy((attempt) => attempt.startedAt.desc())
+      .select('id', 'providerReference', 'metadata')
+      .first();
 
     if (!open?.providerReference) return null;
 
@@ -358,16 +359,26 @@ export class PaymentsService {
     provider: string,
     providerReference: string,
   ): Promise<string | null> {
-    const attempt = await this.prisma.paymentAttempt.findFirst({
-      where: { provider, providerReference },
-      select: { paymentId: true },
-    });
+    const attempt = await this.prisma.orm.public.PaymentAttempts
+      .where((row) =>
+        and(
+          row.provider.eq(asVarchar<32>(provider)),
+          row.providerReference.eq(asVarchar<128>(providerReference)),
+        ),
+      )
+      .select('paymentId')
+      .first();
     if (attempt) return attempt.paymentId;
 
-    const payment = await this.prisma.payment.findFirst({
-      where: { provider, providerReference },
-      select: { id: true },
-    });
+    const payment = await this.prisma.orm.public.Payments
+      .where((row) =>
+        and(
+          row.provider.eq(asVarchar<32>(provider)),
+          row.providerReference.eq(asVarchar<128>(providerReference)),
+        ),
+      )
+      .select('id')
+      .first();
     return payment?.id ?? null;
   }
 
@@ -384,35 +395,38 @@ export class PaymentsService {
    * because it must not be callable without it.
    */
   async settleFromProvider(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: { paymentId: string; provider: string; providerReference: string },
   ): Promise<{ changed: boolean; payment: SettledPayment }> {
     const now = new Date();
 
-    const { count } = await tx.payment.updateMany({
-      where: { id: input.paymentId, status: { in: ['REQUIRED', 'PENDING'] } },
-      data: {
+    const count = await tx.orm.public.Payments
+      .where((row) =>
+        and(row.id.eq(input.paymentId), row.status.in(['REQUIRED', 'PENDING'])),
+      )
+      .updateAndCount({
         status: 'PAID',
-        paidAt: now,
-        provider: input.provider,
-        providerReference: input.providerReference,
-      },
-    });
+        paidAt: asTimestamp<TimestamptzString<6>>(now),
+        provider: asVarchar<32>(input.provider),
+        providerReference: asVarchar<128>(input.providerReference),
+        updatedAt: asTimestamp<TimestamptzString<6>>(now),
+      });
 
-    const payment = await tx.payment.findUniqueOrThrow({
-      where: { id: input.paymentId },
-      select: {
-        id: true,
-        memberId: true,
-        purpose: true,
-        subscriptionId: true,
-        enrollmentId: true,
-        amountMinor: true,
-        currencyCode: true,
-        status: true,
-        provider: true,
-      },
-    });
+    const payment = await tx.orm.public.Payments
+      .where({ id: input.paymentId })
+      .select(
+        'id',
+        'memberId',
+        'purpose',
+        'subscriptionId',
+        'enrollmentId',
+        'amountMinor',
+        'currencyCode',
+        'status',
+        'provider',
+      )
+      .first();
+    if (!payment) throw errors.notFound('payment');
 
     if (count === 0) {
       if (payment.status === 'PAID') {
@@ -438,27 +452,28 @@ export class PaymentsService {
    * reopening the failed one, which is what §40 requires.
    */
   async failFromProvider(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: { paymentId: string; provider: string; providerReference: string | null },
   ): Promise<boolean> {
-    const { count } = await tx.payment.updateMany({
-      where: { id: input.paymentId, status: { in: ['REQUIRED', 'PENDING'] } },
-      data: { status: 'FAILED', failedAt: new Date() },
-    });
+    const now = new Date();
+    const count = await tx.orm.public.Payments
+      .where((row) =>
+        and(row.id.eq(input.paymentId), row.status.in(['REQUIRED', 'PENDING'])),
+      )
+      .updateAndCount({ status: 'FAILED', failedAt: asTimestamp<TimestamptzString<6>>(now), updatedAt: asTimestamp<TimestamptzString<6>>(now) });
 
     await this.closeAttempts(tx, input.paymentId, 'FAILED');
     return count > 0;
   }
 
   private async closeAttempts(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     paymentId: string,
     status: 'SUCCEEDED' | 'FAILED' | 'ABANDONED',
   ): Promise<void> {
-    await tx.paymentAttempt.updateMany({
-      where: { paymentId, status: 'STARTED' },
-      data: { status, completedAt: new Date() },
-    });
+    await tx.orm.public.PaymentAttempts
+      .where((attempt) => and(attempt.paymentId.eq(paymentId), attempt.status.eq('STARTED')))
+      .updateAll({ status, completedAt: asTimestamp<TimestamptzString<6>>(new Date()) });
   }
 
   /* ------------------------------------------------------------------ */
@@ -490,51 +505,57 @@ export class PaymentsService {
     paymentId: string | null;
     status: PaymentEventStatus;
     rejectionReason?: string | null;
-    payload?: Prisma.InputJsonValue;
+    payload?: InputJsonValue;
   }): Promise<{ id: string; duplicate: boolean }> {
-    const { count } = await this.prisma.paymentEvent.createMany({
-      data: [
+    const count = await this.prisma.orm.public.PaymentEvents.createAndCount(
+      [
         {
-          provider: input.provider,
-          providerEventId: input.providerEventId,
-          eventType: input.eventType,
+          provider: asVarchar<32>(input.provider),
+          providerEventId: asVarchar<128>(input.providerEventId),
+          eventType: input.eventType === null ? null : asVarchar<64>(input.eventType),
           signatureValid: input.signatureValid,
           paymentId: input.paymentId,
           status: input.status,
-          rejectionReason: input.rejectionReason ?? null,
-          payload: input.payload,
+          rejectionReason:
+            input.rejectionReason === null || input.rejectionReason === undefined
+              ? null
+              : asVarchar<128>(input.rejectionReason),
+          payload: input.payload ?? null,
         },
       ],
-      skipDuplicates: true,
-    });
+      // Compiles to ON CONFLICT DO NOTHING, so the UNIQUE(provider,
+      // providerEventId) index decides uniqueness in one statement.
+      { onConflict: 'skip' },
+    );
 
-    const row = await this.prisma.paymentEvent.findUniqueOrThrow({
-      where: {
-        provider_providerEventId: {
-          provider: input.provider,
-          providerEventId: input.providerEventId,
-        },
-      },
-      select: { id: true },
-    });
+    const row = await this.prisma.orm.public.PaymentEvents
+      .where({
+        provider: asVarchar<32>(input.provider),
+        providerEventId: asVarchar<128>(input.providerEventId),
+      })
+      .select('id')
+      .first();
+    if (!row) throw errors.notFound('payment event');
 
     return { id: row.id, duplicate: count === 0 };
   }
 
   /** Closes out an event once its business effect has been applied. */
   async markEventProcessed(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     eventId: string,
     status: PaymentEventStatus,
     rejectionReason?: string | null,
   ): Promise<void> {
-    await tx.paymentEvent.update({
-      where: { id: eventId },
-      data: {
-        status,
-        processedAt: new Date(),
-        ...(rejectionReason !== undefined ? { rejectionReason } : {}),
-      },
+    await tx.orm.public.PaymentEvents.where({ id: eventId }).update({
+      status,
+      processedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      ...(rejectionReason !== undefined
+        ? {
+            rejectionReason:
+              rejectionReason === null ? null : asVarchar<128>(rejectionReason),
+          }
+        : {}),
     });
   }
 
@@ -543,12 +564,13 @@ export class PaymentsService {
   /* ------------------------------------------------------------------ */
 
   async listForMember(memberId: string): Promise<PaymentView[]> {
-    const payments = await this.prisma.payment.findMany({
-      where: { memberId },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-      select: PAYMENT_SELECT,
-    });
+    const payments = await this.prisma.orm.public.Payments
+      .where({ memberId })
+      .select(...PAYMENT_FIELDS)
+      .include('currencies', (currency) => currency.select('exponent'))
+      .orderBy((payment) => payment.createdAt.desc())
+      .limit(100)
+      .all();
     return payments.map(toPaymentView);
   }
 
@@ -558,109 +580,161 @@ export class PaymentsService {
     skip: number;
     q?: string;
   }): Promise<Page<AdminPaymentView>> {
-    const where = paymentSearchFilter(query.q);
+    /**
+     * The admin list's search — a member's display name or phone number.
+     *
+     * Nothing here reaches into the payment's own fields: searching payments by
+     * amount or status is what the status filter will be for, and conflating the
+     * two makes `q` unpredictable.
+     *
+     * The term is escaped before interpolation into the LIKE pattern: a literal
+     * `%`, `_`, or `\` in the search must match that character, not act as a
+     * wildcard.
+     */
+    const term = query.q?.trim();
+    const escapedTerm = term ? escapeLikePattern(term) : undefined;
+    const filtered = escapedTerm
+      ? this.prisma.orm.public.Payments.where((payment) =>
+          payment.member.some((member) =>
+            member.user.some((user) =>
+              or(user.displayName.ilike(`%${escapedTerm}%`), user.phone.like(`%${escapedTerm}%`)),
+            ),
+          ),
+        )
+      : this.prisma.orm.public.Payments;
 
-    const [total, rows] = await Promise.all([
-      this.prisma.payment.count({ where }),
-      this.prisma.payment.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        skip: query.skip,
-        take: query.pageSize,
-        select: ADMIN_PAYMENT_SELECT,
-      }),
+    const [counted, rows] = await Promise.all([
+      filtered.aggregate((aggregate) => ({ total: aggregate.count() })),
+      filtered
+        .select(...PAYMENT_FIELDS)
+        .include('currencies', (currency) => currency.select('exponent'))
+        .include('paymentAttempts', (attempts) =>
+          attempts
+            .select(
+              'id',
+              'provider',
+              'providerReference',
+              'status',
+              'amountMinor',
+              'currencyCode',
+              'startedAt',
+              'completedAt',
+              'errorCode',
+            )
+            .orderBy((attempt) => attempt.startedAt.desc())
+            .limit(20),
+        )
+        .include('paymentEvents', (events) =>
+          events
+            .select(
+              'id',
+              'provider',
+              'providerEventId',
+              'eventType',
+              'status',
+              'signatureValid',
+              'receivedAt',
+              'processedAt',
+              'rejectionReason',
+            )
+            .orderBy((event) => event.receivedAt.desc())
+            .limit(20),
+        )
+        .include('member', (member) =>
+          member.select('id').include('user', (user) => user.select('displayName', 'phone')),
+        )
+        .include('subscription', (subscription) => subscription.select('status'))
+        .include('enrollment', (enrollment) => enrollment.select('status'))
+        .orderBy((payment) => payment.createdAt.desc())
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
     ]);
 
     return {
       items: rows.map(toAdminPaymentView),
       page: query.page,
       pageSize: query.pageSize,
-      total,
-      hasMore: query.skip + rows.length < total,
+      total: counted.total,
+      hasMore: query.skip + rows.length < counted.total,
     };
   }
 
   async getForAdmin(id: string): Promise<AdminPaymentView> {
-    const payment = await this.prisma.payment.findUnique({
-      where: { id },
-      select: ADMIN_PAYMENT_SELECT,
-    });
+    const payment = await this.prisma.orm.public.Payments
+      .where({ id })
+      .select(...PAYMENT_FIELDS)
+      .include('currencies', (currency) => currency.select('exponent'))
+      .include('paymentAttempts', (attempts) =>
+        attempts
+          .select(
+            'id',
+            'provider',
+            'providerReference',
+            'status',
+            'amountMinor',
+            'currencyCode',
+            'startedAt',
+            'completedAt',
+            'errorCode',
+          )
+          .orderBy((attempt) => attempt.startedAt.desc())
+          .limit(20),
+      )
+      .include('paymentEvents', (events) =>
+        events
+          .select(
+            'id',
+            'provider',
+            'providerEventId',
+            'eventType',
+            'status',
+            'signatureValid',
+            'receivedAt',
+            'processedAt',
+            'rejectionReason',
+          )
+          .orderBy((event) => event.receivedAt.desc())
+          .limit(20),
+      )
+      .include('member', (member) =>
+        member.select('id').include('user', (user) => user.select('displayName', 'phone')),
+      )
+      .include('subscription', (subscription) => subscription.select('status'))
+      .include('enrollment', (enrollment) => enrollment.select('status'))
+      .first();
     if (!payment) throw errors.notFound('payment');
     return toAdminPaymentView(payment);
   }
 }
 
+/**
+ * The base projection every payment read shares: the scalar fields the views
+ * report, plus the currency row that carries the exponent.
+ */
+const PAYMENT_FIELDS = [
+  'id',
+  'memberId',
+  'purpose',
+  'method',
+  'status',
+  'amountMinor',
+  'currencyCode',
+  'provider',
+  'providerReference',
+  'settledById',
+  'subscriptionId',
+  'enrollmentId',
+  'createdAt',
+  'paidAt',
+  'failedAt',
+  'refundedAt',
+] as const;
+
+
 /* -------------------------------------------------------------------------- */
 /* Read projections                                                            */
 /* -------------------------------------------------------------------------- */
-
-const PAYMENT_SELECT = {
-  id: true,
-  memberId: true,
-  purpose: true,
-  method: true,
-  status: true,
-  amountMinor: true,
-  currencyCode: true,
-  currency: { select: { exponent: true } },
-  provider: true,
-  providerReference: true,
-  settledById: true,
-  subscriptionId: true,
-  enrollmentId: true,
-  createdAt: true,
-  paidAt: true,
-  failedAt: true,
-  refundedAt: true,
-} as const satisfies Prisma.PaymentSelect;
-
-/**
- * The admin projection adds the provider trail.
- *
- * Attempts and events are capped rather than unbounded — a payment retried
- * twenty times must not turn one row in a list into an unbounded response.
- */
-const ADMIN_PAYMENT_SELECT = {
-  ...PAYMENT_SELECT,
-  attempts: {
-    orderBy: { startedAt: 'desc' },
-    take: 20,
-    select: {
-      id: true,
-      provider: true,
-      providerReference: true,
-      status: true,
-      amountMinor: true,
-      currencyCode: true,
-      startedAt: true,
-      completedAt: true,
-      errorCode: true,
-    },
-  },
-  events: {
-    orderBy: { receivedAt: 'desc' },
-    take: 20,
-    select: {
-      id: true,
-      provider: true,
-      providerEventId: true,
-      eventType: true,
-      status: true,
-      signatureValid: true,
-      receivedAt: true,
-      processedAt: true,
-      rejectionReason: true,
-    },
-  },
-  member: {
-    select: {
-      id: true,
-      user: { select: { displayName: true, phone: true } },
-    },
-  },
-  subscription: { select: { status: true } },
-  enrollment: { select: { status: true } },
-} as const satisfies Prisma.PaymentSelect;
 
 interface PaymentRow {
   id: string;
@@ -670,16 +744,17 @@ interface PaymentRow {
   status: PaymentStatus;
   amountMinor: bigint;
   currencyCode: string;
-  currency: { exponent: number };
+  /** The FK to `currencies` is not null, so the row is always present. */
+  currencies: { exponent: number } | null;
   provider: string | null;
   providerReference: string | null;
   settledById: string | null;
   subscriptionId: string | null;
   enrollmentId: string | null;
-  createdAt: Date;
-  paidAt: Date | null;
-  failedAt: Date | null;
-  refundedAt: Date | null;
+  createdAt: string;
+  paidAt: string | null;
+  failedAt: string | null;
+  refundedAt: string | null;
 }
 
 function toPaymentView(payment: PaymentRow): PaymentView {
@@ -691,102 +766,84 @@ function toPaymentView(payment: PaymentRow): PaymentView {
     status: payment.status,
     amountMinor: payment.amountMinor.toString(),
     currencyCode: payment.currencyCode,
-    currencyExponent: payment.currency.exponent,
+    currencyExponent: payment.currencies!.exponent,
     provider: payment.provider,
     reference: payment.providerReference,
     settledById: payment.settledById,
     subscriptionId: payment.subscriptionId,
     enrollmentId: payment.enrollmentId,
-    createdAt: payment.createdAt.toISOString(),
-    paidAt: payment.paidAt?.toISOString() ?? null,
-    failedAt: payment.failedAt?.toISOString() ?? null,
-    refundedAt: payment.refundedAt?.toISOString() ?? null,
+    createdAt: toIso(payment.createdAt),
+    paidAt: toIso(payment.paidAt),
+    failedAt: toIso(payment.failedAt),
+    refundedAt: toIso(payment.refundedAt),
   };
 }
 
 function toAdminPaymentView(
   payment: PaymentRow & {
-    attempts: {
+    paymentAttempts: {
       id: string;
       provider: string;
       providerReference: string | null;
       status: PaymentAttemptStatus;
       amountMinor: bigint;
       currencyCode: string;
-      startedAt: Date;
-      completedAt: Date | null;
+      startedAt: string;
+      completedAt: string | null;
       errorCode: string | null;
     }[];
-    events: {
+    paymentEvents: {
       id: string;
       provider: string;
       providerEventId: string;
       eventType: string | null;
       status: PaymentEventStatus;
       signatureValid: boolean;
-      receivedAt: Date;
-      processedAt: Date | null;
+      receivedAt: string;
+      processedAt: string | null;
       rejectionReason: string | null;
     }[];
-    member: { id: string; user: { displayName: string | null; phone: string } } | null;
+    member: {
+      id: string;
+      /** `members.user_id` is not null, so the user row is always present. */
+      user: { displayName: string | null; phone: string } | null;
+    } | null;
     subscription: { status: AdminPaymentView['subscriptionStatus'] } | null;
     enrollment: { status: AdminPaymentView['enrollmentStatus'] } | null;
   },
 ): AdminPaymentView {
   return {
     ...toPaymentView(payment),
-    attempts: payment.attempts.map((attempt) => ({
+    attempts: payment.paymentAttempts.map((attempt) => ({
       id: attempt.id,
       provider: attempt.provider,
       providerReference: attempt.providerReference,
       status: attempt.status,
       amountMinor: attempt.amountMinor.toString(),
       currencyCode: attempt.currencyCode,
-      startedAt: attempt.startedAt.toISOString(),
-      completedAt: attempt.completedAt?.toISOString() ?? null,
+      startedAt: toIso(attempt.startedAt),
+      completedAt: toIso(attempt.completedAt),
       errorCode: attempt.errorCode,
     })),
-    events: payment.events.map((event) => ({
+    events: payment.paymentEvents.map((event) => ({
       id: event.id,
       provider: event.provider,
       providerEventId: event.providerEventId,
       eventType: event.eventType,
       status: event.status,
       signatureValid: event.signatureValid,
-      receivedAt: event.receivedAt.toISOString(),
-      processedAt: event.processedAt?.toISOString() ?? null,
+      receivedAt: toIso(event.receivedAt),
+      processedAt: toIso(event.processedAt),
       rejectionReason: event.rejectionReason,
     })),
     member: payment.member
       ? {
           id: payment.member.id,
-          displayName: payment.member.user.displayName ?? '',
-          phone: payment.member.user.phone,
+          displayName: payment.member.user!.displayName ?? '',
+          phone: payment.member.user!.phone,
         }
       : null,
     subscriptionStatus: payment.subscription?.status ?? null,
     enrollmentStatus: payment.enrollment?.status ?? null,
-  };
-}
-
-/**
- * The admin list's search.
- *
- * Matches a member's display name or phone number. Nothing here reaches into
- * the payment's own fields: searching payments by amount or status is what the
- * status filter will be for, and conflating the two makes `q` unpredictable.
- */
-function paymentSearchFilter(q?: string): Prisma.PaymentWhereInput {
-  const term = q?.trim();
-  if (!term) return {};
-  return {
-    member: {
-      user: {
-        OR: [
-          { displayName: { contains: term, mode: 'insensitive' } },
-          { phone: { contains: term } },
-        ],
-      },
-    },
   };
 }

@@ -32,18 +32,36 @@ describe('scheduled-job locking', () => {
   const KEY = 9_001;
   const OTHER_KEY = 9_002;
 
+  /** Both keys this suite owns, cleared before each run and after the last. */
+  const clearLocks = () =>
+    prisma.runtime().execute(
+      prisma.raw.sql`
+        DELETE FROM job_locks WHERE lock_key IN (${KEY}, ${OTHER_KEY})
+      `
+        .affectedCount()
+        .build(),
+    );
+
+  /** Rows for one key, straight from the table rather than through the lock. */
+  const lockRows = (key: number) =>
+    prisma.runtime().query(
+      prisma.raw.sql`SELECT count(*) AS count FROM job_locks WHERE lock_key = ${key}`
+        .returnsRow({ count: 'pg/int8@1' })
+        .build(),
+    );
+
   beforeAll(async () => {
     prisma = new PrismaService();
-    await prisma.$connect();
+    await prisma.ping();
   });
 
   afterAll(async () => {
-    await prisma.$executeRaw`DELETE FROM job_locks WHERE lock_key IN (${KEY}, ${OTHER_KEY})`;
-    await prisma.$disconnect();
+    await clearLocks();
+    await prisma.onModuleDestroy();
   });
 
   beforeEach(async () => {
-    await prisma.$executeRaw`DELETE FROM job_locks WHERE lock_key IN (${KEY}, ${OTHER_KEY})`;
+    await clearLocks();
   });
 
   /* ---------------------------------------------------------------------- */
@@ -55,9 +73,7 @@ describe('scheduled-job locking', () => {
 
     expect(result).toBe('ran');
 
-    const remaining = await prisma.$queryRaw<{ count: bigint }[]>`
-      SELECT count(*) AS count FROM job_locks WHERE lock_key = ${KEY}
-    `;
+    const remaining = await lockRows(KEY);
     expect(Number(remaining[0]!.count)).toBe(0);
   });
 
@@ -138,20 +154,28 @@ describe('scheduled-job locking', () => {
 
   it('lets a caller take over a lease whose expiry has passed', async () => {
     // Simulate a process that died mid-job: a row exists, but its lease is stale.
-    await prisma.$executeRaw`
-      INSERT INTO job_locks (lock_key, holder, expires_at)
-      VALUES (${KEY}, gen_random_uuid(), now() - interval '1 second')
-    `;
+    await prisma.runtime().execute(
+      prisma.raw.sql`
+        INSERT INTO job_locks (lock_key, holder, expires_at)
+        VALUES (${KEY}, gen_random_uuid(), now() - interval '1 second')
+      `
+        .affectedCount()
+        .build(),
+    );
 
     const result = await prisma.withAdvisoryLock(KEY, async () => 'stole-it');
     expect(result).toBe('stole-it');
   });
 
   it('refuses to run while a lease is still live', async () => {
-    await prisma.$executeRaw`
-      INSERT INTO job_locks (lock_key, holder, expires_at)
-      VALUES (${KEY}, gen_random_uuid(), now() + interval '1 hour')
-    `;
+    await prisma.runtime().execute(
+      prisma.raw.sql`
+        INSERT INTO job_locks (lock_key, holder, expires_at)
+        VALUES (${KEY}, gen_random_uuid(), now() + interval '1 hour')
+      `
+        .affectedCount()
+        .build(),
+    );
 
     const result = await prisma.withAdvisoryLock(KEY, async () => 'should-not-run');
     expect(result).toBeNull();
@@ -166,17 +190,23 @@ describe('scheduled-job locking', () => {
     await prisma.withAdvisoryLock(KEY, async () => {
       // While this holder is running, expire its lease and hand it to someone
       // else — exactly what happens if the job outlives its lease.
-      await prisma.$executeRaw`
-        UPDATE job_locks
-           SET holder = ${staleHolder}::uuid, expires_at = now() + interval '1 hour'
-         WHERE lock_key = ${KEY}
-      `;
+      await prisma.runtime().execute(
+        prisma.raw.sql`
+          UPDATE job_locks
+             SET holder = ${staleHolder}::uuid, expires_at = now() + interval '1 hour'
+           WHERE lock_key = ${KEY}
+        `
+          .affectedCount()
+          .build(),
+      );
       return 'done';
     });
 
-    const remaining = await prisma.$queryRaw<{ holder: string }[]>`
-      SELECT holder FROM job_locks WHERE lock_key = ${KEY}
-    `;
+    const remaining = await prisma.runtime().query(
+      prisma.raw.sql`SELECT holder FROM job_locks WHERE lock_key = ${KEY}`
+        .returnsRow({ holder: 'pg/uuid@1' })
+        .build(),
+    );
 
     // The other holder's lease must survive.
     expect(remaining).toHaveLength(1);

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { PaymentPurpose } from '../../generated/prisma/client';
+import type { PaymentPurpose } from '../../core/prisma/types';
 
 /** What a settled payment tells the rest of the application. */
 export interface PaymentSettledEvent {

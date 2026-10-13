@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { asVarchar } from '../src/core/prisma/types';
 import { createTestApp, resetDatabase, CSRF_HEADERS, type TestContext } from './helpers/test-app';
 
 /**
@@ -45,13 +46,12 @@ describe('password reset (integration)', () => {
     expect(signup.status).toBe(201);
 
     if (withEmail) {
-      await ctx.prisma.user.updateMany({
-        where: { phoneNormalized: phone },
-        data: {
-          email: `member${phone.slice(-3)}@example.com`,
-          emailNormalized: `member${phone.slice(-3)}@example.com`,
-        },
-      });
+      await ctx.prisma.orm.public.Users
+        .where((row) => row.phoneNormalized.eq(asVarchar<20>(phone)))
+        .updateAll({
+          email: asVarchar<254>(`member${phone.slice(-3)}@example.com`),
+          emailNormalized: asVarchar<254>(`member${phone.slice(-3)}@example.com`),
+        });
     }
   }
 
@@ -211,10 +211,10 @@ describe('password reset (integration)', () => {
     await requestReset('+96171000009');
     const code = ctx.sentMail[0]?.code as string;
 
-    const stored = await ctx.prisma.passwordResetCode.findFirst({
-      where: { consumedAt: null },
-      select: { codeHash: true },
-    });
+    const stored = await ctx.prisma.orm.public.PasswordResetCodes
+      .where((row) => row.consumedAt.isNull())
+      .select('codeHash')
+      .first();
 
     expect(stored?.codeHash).toBeDefined();
     expect(stored?.codeHash).not.toBe(code);

@@ -13,7 +13,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import type { ClassSessionStatus, PaymentMethod } from '../../../generated/prisma/client';
+import type { ClassSessionStatus, PaymentMethod } from '../../../core/prisma/types';
 import { PaginationQuery } from '../../../core/http/pagination';
 
 const trim = ({ value }: { value: unknown }): unknown =>
