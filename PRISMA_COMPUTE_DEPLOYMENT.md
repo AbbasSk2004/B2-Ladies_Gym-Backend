@@ -197,7 +197,7 @@ bunx prisma service list --branch preview/prisma8
 bunx prisma resource info database --branch preview/prisma8
 ```
 
-### Initialize Schema
+### Replay the Migration Graph
 
 Using the preview database URL from above:
 
@@ -205,20 +205,22 @@ Using the preview database URL from above:
 # Set DATABASE_URL to the preview database URL
 export DATABASE_URL="postgresql://[preview-db-url]"
 
-# Bootstrap database to match contract and sign it
-# This creates all tables, constraints, and signs the contract in one step
-npx prisma db init
+# Replay the committed baseline and migrations from an empty database
+npx prisma db migrate --db "$DATABASE_URL"
+
+# Verify the database marker and live schema against the emitted contract
+npx prisma db verify --db "$DATABASE_URL"
 ```
 
-**Important:** `db init` is the correct command for initializing a new database in Prisma ORM 8. It:
-1. Applies all planned migrations to create the schema
-2. Automatically signs the contract after successful migration
-3. Is idempotent (safe to run on an already-initialized database)
+The preview database starts empty, so replaying the checked-in graph tests the
+same baseline that CI validates. `db migrate` writes the contract marker after
+the migration and schema checks pass. `db verify` then confirms both marker and
+schema state against the emitted contract.
 
 **Do NOT:**
-- Run `db sign` before the schema exists (it will fail)
-- Run `db update` on a new database (it's for schema changes)
-- Use `db migrate` alone (it requires migrations to be planned first)
+- Replace migration replay with `db sign`; signing cannot create a missing migration graph
+- Use `db init` as the migration replay check; it is a separate bootstrap flow
+- Run `db update` as a substitute for the committed migration graph
 
 ### Verify Application Health
 
@@ -316,14 +318,16 @@ bunx prisma git connect https://github.com/AbbasSk2004/B2-Ladies_Gym-Backend
 ### Application Doesn't Start
 
 **Check:**
-1. Database initialized: `npx prisma db init`
-2. Environment variables set in Prisma Console
-3. Health endpoint: `/health`
-4. Readiness endpoint: `/ready`
-5. Service logs: `bunx prisma service logs api --branch preview/prisma8`
+1. Migrations applied: `npx prisma migration status --db "$DATABASE_URL"`
+2. Marker and schema verified: `npx prisma db verify --db "$DATABASE_URL"`
+3. Environment variables set in Prisma Console
+4. Health endpoint: `/health`
+5. Readiness endpoint: `/ready`
+6. Service logs: `bunx prisma service logs api --branch preview/prisma8`
 
 **Common Issues:**
-- Database not initialized with `db init`
+- Checked-in migrations were not applied to the preview database
+- `db verify` reports a missing marker or schema drift
 - Missing required environment variables
 - Wrong DATABASE_URL (should come from rawPostgres() automatically)
 - Application startup error (check logs)
