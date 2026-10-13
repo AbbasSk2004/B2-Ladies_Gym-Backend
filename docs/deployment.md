@@ -406,12 +406,14 @@ npx prisma project env add COOKIE_SECURE=true --role production
 npx prisma auth login              # browser flow; or set PRISMA_SERVICE_TOKEN in CI
 npx prisma auth whoami
 
-PRISMA_REGION=us-east-1 npx prisma deploy compute/module.ts
+npx prisma deploy compute/module.ts --stage preview/prisma8
 ```
 
-The **first** deploy needs a region, or it stops with "project does not exist yet
-and no deploy region is configured". It creates the project (named after the
-module), the branch, the service and the database.
+The root module name is `b2-ladies-gym-backend`, matching the existing Prisma
+Console project. `prisma.config.ts` pins its workspace and the intended
+`eu-west-3` (Europe/Paris) region for the Prisma Cloud extension. An existing
+project keeps its configured region. The explicit `--stage preview/prisma8`
+targets only the preview branch; omitting `--stage` targets production.
 
 `deploy` does not build — run `npm run build:compute` first, every time.
 
