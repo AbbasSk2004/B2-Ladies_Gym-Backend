@@ -80,6 +80,16 @@
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.18.0"
   },
+  "overrides": {
+    "effect": "4.0.0-rc.115",
+    "@effect/sql-d1": "4.0.0-rc.115",
+    "@effect/sql-sqlite-do": "4.0.0-rc.115",
+    "@effect/sql-pg": "4.0.0-rc.115",
+    "@effect/vitest": "4.0.0-rc.115",
+    "@effect/platform-bun": "4.0.0-rc.115",
+    "@effect/platform-node": "4.0.0-rc.115",
+    "@effect/platform-node-shared": "4.0.0-rc.115"
+  },
   "jest": {
     "moduleFileExtensions": [
       "js",
