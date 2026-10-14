@@ -1,6 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
-import { authenticator } from 'otplib';
 import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
@@ -242,10 +241,10 @@ export class IdentityService {
   }
 
   /**
-   * Admin sign-in. Email only, plus TOTP when the account has a secret.
+   * Admin sign-in. Email and password only.
    * The admin account has no signup endpoint and is created by the seed.
    */
-  async adminSignIn(email: string, password: string, totp: string | undefined, meta: RequestMeta): Promise<AuthedUser> {
+  async adminSignIn(email: string, password: string, meta: RequestMeta): Promise<AuthedUser> {
     const emailNormalized = normalizeEmail(email);
     const user = await this.prisma.orm.public.Users
       .where((row) => row.emailNormalized.eq(asVarchar<254>(emailNormalized)))
@@ -274,32 +273,6 @@ export class IdentityService {
     }
 
     if (user.status !== 'ACTIVE') throw errors.suspended();
-
-    // Read from the validated configuration, not `process.env`: this file is
-    // not a second place that knows about the environment, and the value is
-    // guaranteed present in production by the startup guard in app-config.ts.
-    // Empty means "no second factor", which production never permits.
-    const secret = this.config.admin.totpSecret;
-    if (secret) {
-      if (!totp) {
-        throw new AppError(ErrorCode.FORBIDDEN, {
-          message: 'Second factor required',
-          context: { reason: 'totp_required' },
-        });
-      }
-      if (!authenticator.check(totp, secret)) {
-        await this.audit.record({
-          action: 'LOGIN_FAILED',
-          entity: 'SECURITY',
-          entityId: user.id,
-          actorLabel: emailNormalized,
-          metadata: { reason: 'totp' },
-          ip: meta.ip ?? null,
-          userAgent: meta.userAgent ?? null,
-        });
-        throw errors.invalidCredentials();
-      }
-    }
 
     await this.audit.record({
       action: 'SIGN_IN',

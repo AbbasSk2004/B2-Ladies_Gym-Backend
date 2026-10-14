@@ -23,7 +23,6 @@ describe('configuration — production startup guards', () => {
     'CORS_ALLOWED_ORIGINS',
     'DEPLOYMENT_TOPOLOGY',
     'COOKIE_SECURE',
-    'ADMIN_TOTP_SECRET',
     'MAIL_TRANSPORT',
     'MAIL_FROM',
     'SMTP_HOST',
@@ -48,7 +47,6 @@ describe('configuration — production startup guards', () => {
     CORS_ALLOWED_ORIGINS: 'https://b2-ladies-gym.com',
     DEPLOYMENT_TOPOLOGY: 'same-site',
     COOKIE_SECURE: 'true',
-    ADMIN_TOTP_SECRET: 'JBSWY3DPEHPK3PXP',
     MAIL_TRANSPORT: 'smtp',
     MAIL_FROM: 'Ladies Gym <no-reply@b2-ladies-gym.com>',
     SMTP_HOST: 'smtp.provider.example',
@@ -143,14 +141,6 @@ describe('configuration — production startup guards', () => {
     );
   });
 
-  /* ---- The administrator's second factor -------------------------------- */
-
-  it('refuses production with no admin second factor', () => {
-    expect(() => loadProduction({ ADMIN_TOTP_SECRET: undefined })).toThrow(
-      /ADMIN_TOTP_SECRET must be set in production/,
-    );
-  });
-
   /* ---- Payments --------------------------------------------------------- */
 
   it('defaults production to disabled online payments', () => {
@@ -233,9 +223,6 @@ describe('configuration — production startup guards', () => {
       expect(config.isProduction).toBe(false);
       expect(config.payments.provider).toBe('mock');
       expect(config.mail.transport).toBe('log');
-      // A random value here would switch the second factor ON with a secret
-      // nobody can produce a code for, locking the developer out.
-      expect(config.admin.totpSecret).toBe('');
     });
 
     it('still refuses a log transport when explicitly asked for smtp without a host', () => {
