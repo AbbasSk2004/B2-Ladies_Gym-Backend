@@ -1,4 +1,4 @@
-import { assertAdminPassword } from '../prisma/seed';
+import { assertAdminPassword, weakAdminPasswordReason } from '../prisma/seed';
 
 /**
  * The administrator password guard.
@@ -15,10 +15,10 @@ import { assertAdminPassword } from '../prisma/seed';
  *
  * This suite therefore asserts the policy that EXISTS, not the one that would be
  * better. It is worth being plain that the admin has full authority over
- * payments, member data and the website, and there is no second factor unless
- * TOTP is configured — so this guard, weak as it now is, is the whole security
- * boundary. A future reader should not mistake these passing tests for evidence
- * that the account is well protected.
+ * payments, member data and the website, and that no second factor stands behind
+ * the password — so this guard, weak as it still allows the password to be, is
+ * the whole security boundary. A future reader should not mistake these passing
+ * tests for evidence that the account is well protected.
  *
  * The cases that pinned the stricter behaviour are kept below, marked, so
  * reinstating it fails loudly here rather than silently in production.
@@ -75,5 +75,33 @@ describe('admin password policy', () => {
     // either is a deliberate edit here as well as there.
     expect(() => assertAdminPassword('abcdefgh', 'production')).not.toThrow();
     expect(() => assertAdminPassword('12345678', 'production')).not.toThrow();
+  });
+
+  /**
+   * The warning behind the guard.
+   *
+   * The guard admits `12345678` by design, so this is the only thing that makes
+   * the weakness visible instead of silent. It must never echo the password.
+   */
+  describe('the weakness warning', () => {
+    it('flags the documented password the guard admits', () => {
+      expect(weakAdminPasswordReason('12345678')).toMatch(/digits only/);
+    });
+
+    it('flags a short password even when it mixes character types', () => {
+      expect(weakAdminPasswordReason('Ab1!xyz')).toMatch(/characters long/);
+    });
+
+    it('flags a long password built from one character type', () => {
+      expect(weakAdminPasswordReason('abcdefghijklmno')).toMatch(/character types/);
+    });
+
+    it('says nothing about a strong, unique secret', () => {
+      expect(weakAdminPasswordReason('Nadi-2026-Kh0ury!x7')).toBeNull();
+    });
+
+    it('never echoes the password it is judging', () => {
+      expect(weakAdminPasswordReason('12345678')).not.toContain('12345678');
+    });
   });
 });

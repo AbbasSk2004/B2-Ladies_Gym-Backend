@@ -153,13 +153,6 @@ export class AdminSignInDto {
   @IsNotEmpty({ message: 'isNotEmpty' })
   @MaxLength(128)
   password!: string;
-
-  /** Required only when the admin account has a TOTP secret configured. */
-  @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @Matches(/^\d{6}$/, { message: 'isTotp' })
-  totp?: string;
 }
 
 /**

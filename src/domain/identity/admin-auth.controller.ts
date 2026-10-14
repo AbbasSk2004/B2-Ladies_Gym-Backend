@@ -31,7 +31,7 @@ export class AdminAuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ): Promise<{ ok: true }> {
-    const user = await this.identity.adminSignIn(body.email, body.password, body.totp, meta(req));
+    const user = await this.identity.adminSignIn(body.email, body.password, meta(req));
     const token = await this.sessions.create(user.id, 'ADMIN', meta(req));
     this.sessions.setCookie(res, 'ADMIN', token);
     return { ok: true };

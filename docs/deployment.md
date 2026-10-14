@@ -14,7 +14,7 @@ describes what to do; it does not claim anything below has already been done.
 
 | Variable | Notes |
 |----------|-------|
-| `NODE_ENV` | `production` on a real deployment, and load-bearing: a production boot **refuses to start** when `MAIL_TRANSPORT` is unset or `log`, when `MAIL_TRANSPORT=smtp` without `SMTP_HOST` or `MAIL_FROM`, when `ADMIN_TOTP_SECRET` is unset, when `PAYMENT_PROVIDER=mock`, when `COOKIE_SECURE` is false, when `CORS_ALLOWED_ORIGINS` contains a wildcard, or when `DEPLOYMENT_TOPOLOGY=cross-site` is paired with anything other than `COOKIE_SECURE=true`. Every one of those is a boot refusal, not a warning. |
+| `NODE_ENV` | `production` on a real deployment, and load-bearing: a production boot **refuses to start** when `MAIL_TRANSPORT` is unset or `log`, when `MAIL_TRANSPORT=smtp` without `SMTP_HOST` or `MAIL_FROM`, when `PAYMENT_PROVIDER=mock`, when `COOKIE_SECURE` is false, when `CORS_ALLOWED_ORIGINS` contains a wildcard, or when `DEPLOYMENT_TOPOLOGY=cross-site` is paired with anything other than `COOKIE_SECURE=true`. Every one of those is a boot refusal, not a warning. |
 | `DATABASE_URL` | `postgresql://user:password@host:port/database?schema=public` |
 | `API_URL` | The public origin of this API. It is safe to set but **not load-bearing**: the only consumer of `config.apiUrl` is the startup log line in `src/main.ts`. Absolute and return URLs are not built from it. |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated exact origins, and **order matters**: the first entry is the fallback return URL a payment provider sends a member back to (`src/core/http/return-url.ts` reads `allowedOrigins[0]`), and a supplied `returnUrl` is validated against this same allowlist. List the production frontend origin **first**. **Never a wildcard** — the config refuses to start with one, because this API is called with credentials and `origin: *` with credentials is both invalid and unsafe. |
@@ -28,7 +28,6 @@ describes what to do; it does not claim anything below has already been done.
 
 | Variable | Notes |
 |----------|-------|
-| `ADMIN_TOTP_SECRET` | The administrator's TOTP second factor, as a base32 secret. The config **refuses to start** in production without it: the admin account is the only one with authority over payments and member data, there is no account lockout, and an unset secret means the second factor is silently off. Nothing generates one for you — enrol it in an authenticator app before the first admin sign-in. In development an empty value means "no second factor". |
 | `MAIL_TRANSPORT` | `log` or `smtp`. **Required here**, and `log` is refused: the only mail this API sends carries a password-reset code, which is a live credential for the account it belongs to, and application logs are routinely shipped off the host. Use `smtp`. |
 | `MAIL_FROM` | Required when `MAIL_TRANSPORT=smtp`. The built-in default uses a `.example` domain, which no receiving server will accept. |
 | `SMTP_HOST` | Required when `MAIL_TRANSPORT=smtp`. Checked at boot rather than at the first send, so a transport that cannot deliver is found before a member cannot get back into her account. |
@@ -335,7 +334,7 @@ These are **not** configured, and nothing in this repository pretends otherwise.
 | **Live Whish credentials** | None. Online payments are explicitly **disabled** — `PAYMENT_PROVIDER=disabled`, the production default — rather than mock. `disabled` refuses every online attempt by name and rejects every webhook; desk (cash) payments are unaffected. The Whish adapter is deliberately incomplete — see the note in the backend README. Online payments must stay fail-closed until the provider's API documentation, merchant id and webhook secret exist. |
 | **Provider verification** | No real provider call has been made. `disabled` keeps no ledger and returns nothing; `whish` will not even start without `WHISH_BASE_URL` and `WHISH_MERCHANT_ID`. |
 | **Mail** | Enforced at boot: production refuses `MAIL_TRANSPORT=log` and will not start without `smtp` and a real `SMTP_HOST` and `MAIL_FROM`. The remaining blocker is **real SMTP credentials and a verified send** — until those exist the configuration is enforced but no reset code can actually be delivered. |
-| **Admin TOTP** | Now **required** in production: the config refuses to start without `ADMIN_TOTP_SECRET`. Nothing generates the secret, so the operator must enrol one in an authenticator app before the first admin sign-in. |
+| **Admin password** | The administrator's password is the **sole** boundary on the admin account — there is no second factor and no account lockout, and the account has full authority over payments, member data and the website. It must be long, unique and not reused anywhere else, and it must never be committed or logged. Rotate it with the seed's `--reset-admin-password`. |
 | **Object-storage backups** | The workflow is written; the Backblaze bucket and secrets do not exist yet. Until they do, the nightly job **fails on purpose** rather than reporting a backup it did not store. |
 | **Monitoring and alerting** | Not configured. `/health` and `/ready` are what an orchestrator would poll; nothing polls them today. |
 | **A restore drill against production data** | Still not performed. `prisma postgres backup list` and `prisma postgres backup restore` exist in this CLI version, so the platform does take backups, but plan coverage and retention are **not verified** and no restore has been rehearsed against a production-sized dataset. |
@@ -602,8 +601,7 @@ copied into this document, a commit or a log.
 | `DEPLOYMENT_TOPOLOGY` | `cross-site` if the API lives on a different registrable domain from the frontend, else `same-site`. |
 | `COOKIE_SECURE` | `true`; the config refuses to start otherwise. |
 | `ADMIN_EMAIL`, `ADMIN_PHONE`, `ADMIN_FIRST_NAME`, `ADMIN_FAMILY_NAME` | The administrator account, read by the seed. |
-| `ADMIN_PASSWORD` | The administrator's password — strong, unique, supplied through the environment, never committed and never logged. |
-| `ADMIN_TOTP_SECRET` | Base32 TOTP secret for the administrator's second factor. Required. |
+| `ADMIN_PASSWORD` | The administrator's password — strong, unique, supplied through the environment, never committed and never logged. It is the only credential protecting the admin account. |
 | `MAIL_TRANSPORT` | `smtp`; `log` is refused in production. |
 | `MAIL_FROM` | The From header; must not be a `.example` address. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD` | The SMTP relay the reset codes are sent through. |
@@ -701,11 +699,11 @@ application's own `hashPassword` (Argon2id), so the credential it writes is the
 one the running API will verify.
 
 The `ADMIN_*` variables it reads are `ADMIN_EMAIL`, `ADMIN_PHONE`,
-`ADMIN_PASSWORD`, `ADMIN_FIRST_NAME`, `ADMIN_FATHER_NAME`, `ADMIN_FAMILY_NAME`
-and `ADMIN_TOTP_SECRET`.
+`ADMIN_PASSWORD`, `ADMIN_FIRST_NAME`, `ADMIN_FATHER_NAME` and
+`ADMIN_FAMILY_NAME`.
 
-Then verify the admin sign-in works **with** the TOTP code — not merely that the
-row exists.
+Then verify the admin sign-in works with the real password — not merely that the
+row exists. Sign-in is email and password only: there is no second factor.
 
 ### 10.8 Import approved public content only
 

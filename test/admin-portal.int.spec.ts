@@ -95,6 +95,79 @@ describe('admin portal endpoints (integration)', () => {
   }
 
   /* ====================================================================== */
+  /* Admin sign-in                                                           */
+  /* ====================================================================== */
+
+  /**
+   * Sign-in is email and password only — there is no second factor. That makes
+   * the password check and the CSRF header the whole boundary in front of an
+   * account with authority over payments and member data, so both are asserted
+   * here rather than assumed. A login that quietly stopped enforcing either
+   * would still answer 200 to the happy path.
+   */
+  it('issues an admin session for the right password, and that session works', async () => {
+    const login = await request(ctx.app.getHttpServer())
+      .post(`${API}/admin/auth/login`)
+      .set(CSRF_HEADERS)
+      .send({ email: 'admin@test.example', password: 'AdminPass!2345678' });
+
+    expect(login.status).toBe(200);
+
+    const cookies = login.headers['set-cookie'] as unknown as string[];
+    const session = cookies.find((entry) => entry.includes('gym_admin='));
+    expect(session).toBeDefined();
+    // HttpOnly: a script running in the portal cannot read the session it
+    // authenticates with.
+    expect(session).toMatch(/HttpOnly/i);
+
+    // A working session, not merely a Set-Cookie header.
+    const profile = await request(ctx.app.getHttpServer())
+      .get(`${API}/admin/profile`)
+      .set('Cookie', cookies);
+    expect(profile.status).toBe(200);
+  });
+
+  it('refuses a wrong password, and an unknown account, identically', async () => {
+    const attempt = (email: string, password: string) =>
+      request(ctx.app.getHttpServer())
+        .post(`${API}/admin/auth/login`)
+        .set(CSRF_HEADERS)
+        .send({ email, password });
+
+    const wrongPassword = await attempt('admin@test.example', 'not-the-password');
+    expect(wrongPassword.status).toBe(401);
+    expect(wrongPassword.body.error.code).toBe('INVALID_CREDENTIALS');
+
+    // The same answer for an account that does not exist, so the endpoint
+    // cannot be used to discover who the administrator is.
+    const unknownAccount = await attempt('nobody@test.example', 'not-the-password');
+    expect(unknownAccount.status).toBe(401);
+    expect(unknownAccount.body.error.code).toBe('INVALID_CREDENTIALS');
+  });
+
+  it('still refuses a login that omits the CSRF header', async () => {
+    const response = await request(ctx.app.getHttpServer())
+      .post(`${API}/admin/auth/login`)
+      .send({ email: 'admin@test.example', password: 'AdminPass!2345678' });
+
+    expect(response.status).toBe(403);
+    expect(response.body.error.code).toBe('FORBIDDEN');
+  });
+
+  it('no longer accepts a second-factor field at all', async () => {
+    // The field is gone from the DTO, and the global validation pipe rejects
+    // undeclared properties outright — so a stale client still sending `totp`
+    // fails loudly here rather than having it silently ignored.
+    const response = await request(ctx.app.getHttpServer())
+      .post(`${API}/admin/auth/login`)
+      .set(CSRF_HEADERS)
+      .send({ email: 'admin@test.example', password: 'AdminPass!2345678', totp: '123456' });
+
+    expect(response.status).toBe(422);
+    expect(response.body.error.code).toBe('VALIDATION');
+  });
+
+  /* ====================================================================== */
   /* Authorization                                                           */
   /* ====================================================================== */
 

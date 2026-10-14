@@ -66,6 +66,19 @@ export async function createTestApp(): Promise<TestContext> {
  * TRUNCATE rather than DELETE: the audit_log triggers reject row deletes, which
  * is the point of them. Truncate bypasses row-level triggers, which is the
  * deliberate escape hatch no request path can reach.
+ *
+ * ─── WHY THIS FORCES SERIAL SUITES ───────────────────────────────────────────
+ *
+ * This truncates the WHOLE schema, and every integration suite calls it in its
+ * `beforeEach`. Two suites running in parallel against the same database
+ * therefore delete each other's fixtures mid-test: the failure surfaces as a
+ * setup call like `/admin/auth/login` answering 401, because the row it just
+ * created was truncated by a different worker. It is a race, so the set of
+ * failing tests changes from run to run.
+ *
+ * `maxWorkers: 1` in package.json is what prevents it. Giving each worker its
+ * own schema would be faster, but it would need the schema name threaded through
+ * the connection, so serial is the honest fix at this size.
  */
 export async function resetDatabase(prisma: PrismaService): Promise<void> {
   await prisma.runtime().execute(

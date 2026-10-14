@@ -122,14 +122,6 @@ export interface AppConfig {
    */
   trustProxyHops: number;
 
-  admin: {
-    /**
-     * TOTP second factor for the administrator account. Required in
-     * production; empty elsewhere means the second factor is off.
-     */
-    totpSecret: string;
-  };
-
   frontend: {
     revalidateUrl: string;
     revalidateSecret: string;
@@ -359,27 +351,6 @@ export function loadConfiguration(): AppConfig {
       ? requiredInProduction('WHISH_WEBHOOK_SECRET')
       : optional('WHISH_WEBHOOK_SECRET', '');
 
-  /* ---- The administrator's second factor -------------------------------- */
-
-  /**
-   * Required in production, optional — and off — everywhere else.
-   *
-   * Deliberately NOT `requiredInProduction`: that invents a random value
-   * outside production, and a random hex string is not a base32 TOTP secret. It
-   * would switch the second factor ON in development with a secret nobody can
-   * produce a code for, locking the developer out of the admin portal. Empty
-   * means "no second factor", which is a choice only development may make.
-   */
-  const adminTotpSecret = process.env['ADMIN_TOTP_SECRET']?.trim() ?? '';
-
-  if (isProduction && adminTotpSecret === '') {
-    throw new ConfigError(
-      'ADMIN_TOTP_SECRET must be set in production. The administrator account is ' +
-        'the only one with authority over payments and member data, there is no ' +
-        'account lockout, and without this the second factor is silently off.',
-    );
-  }
-
   return Object.freeze({
     env,
     isProduction,
@@ -464,8 +435,6 @@ export function loadConfiguration(): AppConfig {
      * number for a deployment.
      */
     trustProxyHops: int('TRUST_PROXY_HOPS', 1, 0, 5),
-
-    admin: { totpSecret: adminTotpSecret },
 
     frontend: {
       revalidateUrl: optional('FRONTEND_REVALIDATE_URL', ''),

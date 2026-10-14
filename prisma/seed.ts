@@ -83,7 +83,7 @@ function requireEnv(name: string): string {
  *
  * That is a deliberate weakening of the only control standing in front of an
  * account with authority over payments, member data and the published website,
- * and there is no second factor unless TOTP is configured. It is written down
+ * and there is no second factor behind it. It is written down
  * here rather than quietly done, because the next person to read this file will
  * otherwise assume the guard is stricter than it is. Reinstating it is removing
  * one string and raising one number.
@@ -130,6 +130,30 @@ export function assertAdminPassword(password: string, env: string): void {
         `(got ${password.length})${env === 'production' ? ', in production' : ''}.`,
     );
   }
+}
+
+/**
+ * Why an ACCEPTED administrator password is still worth warning about, or null.
+ *
+ * `assertAdminPassword` above is the gate; this is the second opinion for the
+ * passwords that get through it. It exists because the gate was lowered on the
+ * operator's instruction to admit `12345678`, and the password is now the only
+ * control standing in front of an account with full authority over payments and
+ * member data — no second factor, no account lockout.
+ *
+ * It returns a REASON rather than a boolean so the caller can say what is wrong
+ * without ever putting the password itself into a log line.
+ */
+export function weakAdminPasswordReason(password: string): string | null {
+  if (/^\d+$/.test(password)) return 'it is digits only';
+  if (password.length < 12) return `it is only ${password.length} characters long`;
+
+  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((pattern) =>
+    pattern.test(password),
+  ).length;
+  if (classes < 3) return 'it uses fewer than three character types';
+
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -212,6 +236,20 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
     generated = true;
   } else {
     assertAdminPassword(password, process.env.NODE_ENV ?? 'development');
+
+    // Accepted, but not silently. The password is the only control on this
+    // account now, so a weak one is worth saying out loud — once, at the moment
+    // it is written, which is the only moment anyone is looking. The value is
+    // never printed; the reason is enough to find and fix it.
+    const weak = weakAdminPasswordReason(password);
+    if (weak && process.env.NODE_ENV === 'production') {
+      console.warn(
+        `  WARNING: ADMIN_PASSWORD is weak — ${weak}. It is the ONLY control on the ` +
+          'administrator account: there is no second factor and no account lockout, and ' +
+          'the account has full authority over payments and member data. Change it and ' +
+          're-seed with --reset-admin-password.',
+      );
+    }
   }
 
   const { hash, params } = await hashPassword(password, {
@@ -287,11 +325,6 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
     console.log(`  admin: ${email} — PASSWORD RESET, existing sessions revoked`);
   } else {
     console.log(`  admin: ${email}`);
-  }
-
-  const totpSecret = process.env.ADMIN_TOTP_SECRET?.trim();
-  if (totpSecret) {
-    console.log('  admin TOTP: configured (second factor required at sign-in)');
   }
 
   if (generated) {

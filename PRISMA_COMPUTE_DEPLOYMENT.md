@@ -84,8 +84,8 @@ per variable, is `docs/deployment.md` §10.3.
 Two things have changed since this file was first written and are worth calling
 out:
 
-- `ADMIN_TOTP_SECRET`, `MAIL_TRANSPORT`, `MAIL_FROM` and `SMTP_HOST` are now
-  **required in production** — the application refuses to start without them.
+- `MAIL_TRANSPORT`, `MAIL_FROM` and `SMTP_HOST` are now **required in
+  production** — the application refuses to start without them.
 - `DATABASE_URL` is **not** set by hand: `rawPostgres()` supplies the platform's
   connection URL. `PAYMENT_PROVIDER` defaults to `disabled` in production.
 
