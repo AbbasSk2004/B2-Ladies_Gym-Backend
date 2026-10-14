@@ -4,6 +4,8 @@ import { AppModule } from '../../src/app.module';
 import { APP_CONFIG, type AppConfig } from '../../src/core/config/app-config';
 import { MailService } from '../../src/core/mail/mail.service';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
+import { asNumeric, asTimestamp, asVarchar } from '../../src/core/prisma/types';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { configureApp } from '../../src/main';
 
 export interface SentMail {
@@ -66,25 +68,44 @@ export async function createTestApp(): Promise<TestContext> {
  * deliberate escape hatch no request path can reach.
  */
 export async function resetDatabase(prisma: PrismaService): Promise<void> {
-  await prisma.$executeRawUnsafe(`
-    TRUNCATE TABLE
-      "locker_assignments", "locker_keys", "attendance",
-      "class_enrollments", "class_sessions",
-      "payments", "payment_attempts", "payment_events",
-      "subscriptions", "membership_plans", "training_packages",
-      "weight_entries", "notifications",
-      "opening_periods", "opening_days", "opening_schedules",
-      "content_sections", "services", "faqs", "testimonials",
-      "audit_log", "sessions", "password_reset_codes", "credentials",
-      "members", "users", "currencies"
-    RESTART IDENTITY CASCADE
-  `);
+  await prisma.runtime().execute(
+    prisma.raw.sql`
+      TRUNCATE TABLE
+        "locker_assignments", "locker_keys", "attendance",
+        "class_enrollments", "class_sessions",
+        "payments", "payment_attempts", "payment_events",
+        "subscriptions", "membership_plans", "training_packages",
+        "weight_entries", "notifications",
+        "opening_periods", "opening_days", "opening_schedules",
+        "content_sections", "services", "faqs", "testimonials",
+        "audit_log", "sessions", "password_reset_codes", "credentials",
+        "members", "users", "currencies"
+      RESTART IDENTITY CASCADE
+    `
+      .affectedCount()
+      .build(),
+  );
 
-  await prisma.currency.createMany({
-    data: [
-      { code: 'USD', exponent: 2, unitsPerUsd: '1' },
-      { code: 'LBP', exponent: 0, unitsPerUsd: '90000' },
-    ],
+  // One transaction rather than a `createMany`: ORM 8 has no multi-row insert on
+  // the ORM lane, and two currencies appearing one-at-a-time would let a suite
+  // observe a half-seeded table.
+  //
+  // `updatedAt` is set explicitly because Prisma 8 has no `@updatedAt` and the
+  // contract could not express one without a destructive column change, so the
+  // column is NOT NULL with no database default.
+  await prisma.runInTransaction(async (tx) => {
+    await tx.orm.public.Currencies.create({
+      code: asVarchar<3>('USD'),
+      exponent: 2,
+      unitsPerUsd: asNumeric<18, 6>('1'),
+      updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+    });
+    await tx.orm.public.Currencies.create({
+      code: asVarchar<3>('LBP'),
+      exponent: 0,
+      unitsPerUsd: asNumeric<18, 6>('90000'),
+      updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+    });
   });
 }
 

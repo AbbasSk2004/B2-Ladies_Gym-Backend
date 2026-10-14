@@ -1,6 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import type { AuditAction, AuditEntity, Prisma, UserRole } from '@prisma/client';
+import type { AuditAction, AuditEntity, InputJsonValue, UserRole } from '../prisma/types';
+import { asVarchar } from '../prisma/types';
+import type { TxContext } from '../prisma/db';
 import { PrismaService } from '../prisma/prisma.service';
+import { toIso } from '../util/dates';
 
 /** One line of the audit trail, as the admin screen reads it. */
 export interface AuditLogView {
@@ -26,7 +29,7 @@ export interface AuditEntry {
   actorLabel?: string | null;
   ip?: string | null;
   userAgent?: string | null;
-  metadata?: Prisma.InputJsonValue;
+  metadata?: InputJsonValue;
 }
 
 /**
@@ -41,21 +44,19 @@ export interface AuditEntry {
 export class AuditService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async record(entry: AuditEntry, tx?: Prisma.TransactionClient): Promise<void> {
-    const client = tx ?? this.prisma;
-    await client.auditLog.create({
-      data: {
-        action: entry.action,
-        entity: entry.entity,
-        entityId: entry.entityId ?? null,
-        subject: entry.subject?.slice(0, 255) ?? null,
-        actorId: entry.actorId ?? null,
-        actorRole: entry.actorRole ?? null,
-        actorLabel: entry.actorLabel?.slice(0, 254) ?? null,
-        ip: entry.ip ?? null,
-        userAgent: entry.userAgent?.slice(0, 512) ?? null,
-        metadata: entry.metadata,
-      },
+  async record(entry: AuditEntry, tx?: TxContext): Promise<void> {
+    const client = tx ?? this.prisma.client;
+    await client.orm.public.AuditLog.create({
+      action: entry.action,
+      entity: entry.entity,
+      entityId: entry.entityId ?? null,
+      subject: entry.subject ? asVarchar<255>(entry.subject.slice(0, 255)) : null,
+      actorId: entry.actorId ?? null,
+      actorRole: entry.actorRole ?? null,
+      actorLabel: entry.actorLabel ? asVarchar<254>(entry.actorLabel.slice(0, 254)) : null,
+      ip: entry.ip ? asVarchar<45>(entry.ip.slice(0, 45)) : null,
+      userAgent: entry.userAgent ? asVarchar<512>(entry.userAgent.slice(0, 512)) : null,
+      ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
     });
   }
 
@@ -63,7 +64,7 @@ export class AuditService {
   async recordByUser(
     actor: { userId: string; role: UserRole },
     entry: Omit<AuditEntry, 'actorId' | 'actorRole'>,
-    tx?: Prisma.TransactionClient,
+    tx?: TxContext,
   ): Promise<void> {
     await this.record({ ...entry, actorId: actor.userId, actorRole: actor.role }, tx);
   }
@@ -85,27 +86,19 @@ export class AuditService {
     skip: number;
     action?: AuditAction;
   }): Promise<{ items: AuditLogView[]; total: number; page: number; pageSize: number }> {
-    const where = query.action ? { action: query.action } : {};
+    const action = query.action;
+    const filtered = action === undefined
+      ? this.prisma.orm.public.AuditLog
+      : this.prisma.orm.public.AuditLog.where((log) => log.action.eq(action));
 
-    const [rows, total] = await Promise.all([
-      this.prisma.auditLog.findMany({
-        where,
-        orderBy: [{ at: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: {
-          id: true,
-          actorId: true,
-          actorLabel: true,
-          action: true,
-          entity: true,
-          entityId: true,
-          subject: true,
-          at: true,
-        },
-      }),
-      this.prisma.auditLog.count({ where }),
-    ]);
+    const rows = await filtered
+      .select('id', 'actorId', 'actorLabel', 'action', 'entity', 'entityId', 'subject', 'at')
+      .orderBy([(log) => log.at.desc(), (log) => log.id.desc()])
+      .offset(query.skip)
+      .limit(query.pageSize)
+      .all();
+
+    const counted = await filtered.aggregate((aggregate) => ({ total: aggregate.count() }));
 
     return {
       items: rows.map((row) => ({
@@ -116,9 +109,9 @@ export class AuditService {
         entity: row.entity,
         entityId: row.entityId,
         subject: row.subject,
-        at: row.at.toISOString(),
+        at: toIso(row.at),
       })),
-      total,
+      total: counted.total,
       page: query.page,
       pageSize: query.pageSize,
     };

@@ -3,7 +3,7 @@ import type {
   EnrollmentSource,
   EnrollmentStatus,
   PaymentStatus,
-} from '@prisma/client';
+} from '../../core/prisma/types';
 
 /** The coach's suggested decision. A suggestion — never performed automatically. */
 export type ClassRecommendation = 'CONFIRM' | 'CANCEL' | 'SPLIT' | 'NONE';

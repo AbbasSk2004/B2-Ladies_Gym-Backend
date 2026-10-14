@@ -3,6 +3,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { jest } from '@jest/globals';
 
 jest.setTimeout(30_000);
 
@@ -71,3 +73,130 @@ process.env['THROTTLE_ENABLED'] = 'false';
 
 // Never send real mail from a test.
 process.env['MAIL_TRANSPORT'] = 'log';
+
+/**
+ * The CommonJS globals the production sources still use.
+ *
+ * Jest's ESM runtime gives a module no `require` and no `module` — they exist
+ * only inside the CommonJS wrapper Jest builds for CJS files. Three production
+ * modules use them, and none of them may change for the test runner:
+ *
+ *   - `src/core/auth/password.ts` pulls `randomInt` in with
+ *     `require('node:crypto')`.
+ *   - `prisma/seed.ts` and `prisma/content-bootstrap.ts` load the database
+ *     client with `require(...)` rather than `import`, so the `pg.Pool` is not
+ *     built before `.env` has been read (see the comment above that line).
+ *   - `src/main.ts` guards its bootstrap with `require.main === module`.
+ *
+ * Node's own `require` is the faithful stand-in: it is exactly what those
+ * modules get outside Jest (`npm run db:seed` is `tsx prisma/seed.ts`, i.e. a
+ * CommonJS require). `tsx/cjs` is registered so a relative require still
+ * resolves when the target is TypeScript, and a relative specifier is resolved
+ * against the calling module — the rule CommonJS itself uses — so no path is
+ * special-cased here. `module` exists only so `require.main === module` can be
+ * evaluated; it is never the main module, so `main.ts` does not self-start.
+ */
+const nodeModule = (
+  process as unknown as { getBuiltinModule?: (id: string) => typeof import('node:module') }
+).getBuiltinModule?.('module');
+
+if (nodeModule) {
+  const requireFrom = nodeModule.createRequire(resolve(process.cwd(), 'package.json'));
+
+  // Teaches the CommonJS loader to transpile TypeScript, so `require` of a
+  // `.ts` module behaves as it does under `tsx` in development.
+  requireFrom('tsx/cjs');
+
+  /** The file that called `require`, read from the call stack. */
+  const callerFile = (): string | undefined => {
+    const previous = Error.prepareStackTrace;
+    Error.prepareStackTrace = (_error, frames) => frames;
+    const frames = new Error().stack as unknown as NodeJS.CallSite[];
+    Error.prepareStackTrace = previous;
+    return frames[2]?.getFileName() ?? undefined;
+  };
+
+  const shimRequire = (specifier: string): unknown => {
+    if (!specifier.startsWith('.') && !isAbsolute(specifier)) {
+      return requireFrom(specifier);
+    }
+
+    const from = callerFile();
+    const absolute =
+      from === undefined ? resolve(process.cwd(), specifier) : resolve(dirname(from), specifier);
+
+    return requireFrom(absolute);
+  };
+
+  Object.assign(globalThis, { require: shimRequire, module: { exports: {} } });
+}
+
+/**
+ * `structuredClone`, evaluated in the test realm.
+ *
+ * Jest runs every module inside a V8 context of its own, but copies Node's
+ * non-intrinsic globals into that context — `structuredClone` is the host
+ * realm's function, so the objects it returns belong to the host realm. The
+ * ORM 8 runtime identifies a plain record by
+ * `Object.getPrototypeOf(value) === Object.prototype`, which a host-realm
+ * object fails, and its own enum accessor and frozen codec ref both clone with
+ * `structuredClone`. The visible symptom is an enum write failing with
+ * `pg/enum: typeName must be a string (was missing)`: the column's parameters
+ * are cloned, fail the plain-record test, and are dropped.
+ *
+ * Cloning here instead keeps the whole object graph in one realm, which is the
+ * state the application has in production. The implementations match
+ * `structuredClone` for the value kinds a contract carries.
+ */
+function cloneInRealm<T>(value: T, seen: Map<object, unknown>): T {
+  if (value === null || typeof value !== 'object') return value;
+
+  const alreadyCloned = seen.get(value);
+  if (alreadyCloned !== undefined) return alreadyCloned as T;
+
+  if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags) as T;
+  if (value instanceof ArrayBuffer) return value.slice(0) as T;
+  if (ArrayBuffer.isView(value)) {
+    const view = value as ArrayBufferView & { length?: number };
+    const buffer = cloneInRealm(view.buffer as ArrayBuffer, seen);
+    const TypedArrayView = value.constructor as new (
+      buffer: ArrayBuffer,
+      byteOffset: number,
+      length?: number,
+    ) => T;
+    return new TypedArrayView(buffer, view.byteOffset, view.length);
+  }
+
+  if (value instanceof Map) {
+    const clone = new Map();
+    seen.set(value, clone);
+    for (const [key, item] of value) clone.set(cloneInRealm(key, seen), cloneInRealm(item, seen));
+    return clone as T;
+  }
+
+  if (value instanceof Set) {
+    const clone = new Set();
+    seen.set(value, clone);
+    for (const item of value) clone.add(cloneInRealm(item, seen));
+    return clone as T;
+  }
+
+  if (Array.isArray(value)) {
+    const clone: unknown[] = [];
+    seen.set(value, clone);
+    for (const item of value) clone.push(cloneInRealm(item, seen));
+    return clone as T;
+  }
+
+  const clone: Record<string, unknown> = {};
+  seen.set(value, clone);
+  for (const key of Object.keys(value)) {
+    clone[key] = cloneInRealm((value as Record<string, unknown>)[key], seen);
+  }
+  return clone as T;
+}
+
+Object.assign(globalThis, {
+  structuredClone: <T>(value: T): T => cloneInRealm(value, new Map()),
+});

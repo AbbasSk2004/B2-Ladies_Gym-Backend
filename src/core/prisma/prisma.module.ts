@@ -1,16 +1,14 @@
 import { Global, Module } from '@nestjs/common';
-import { APP_CONFIG, type AppConfig } from '../config/app-config';
 import { PrismaService } from './prisma.service';
 
+/**
+ * The client is a module-level singleton in `./db`, so this provider needs no
+ * configuration of its own — the pool reads `DATABASE_URL` and the pool-sizing
+ * variables directly, which the JS driver (not the query engine) consumes.
+ */
 @Global()
 @Module({
-  providers: [
-    {
-      provide: PrismaService,
-      inject: [APP_CONFIG],
-      useFactory: (config: AppConfig) => new PrismaService(config),
-    },
-  ],
+  providers: [PrismaService],
   exports: [PrismaService],
 })
 export class PrismaModule {}

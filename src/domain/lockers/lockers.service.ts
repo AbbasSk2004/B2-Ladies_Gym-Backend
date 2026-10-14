@@ -1,10 +1,13 @@
 import { Injectable } from '@nestjs/common';
-import type { LockerAssignment, LockerKey, Prisma } from '@prisma/client';
+import type { LockerAssignment, LockerKey, User } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 import { LockerRepository } from './locker.repository';
 import type { AssignLockerDto, CreateLockerDto, UpdateLockerDto } from './dto/locker.dto';
 import type { LockerAssignmentView, LockerHolderView, LockerStatus, LockerView } from './views';
@@ -16,30 +19,34 @@ export interface LockerActor {
   userAgent?: string;
 }
 
-const HOLDER_SELECT = {
-  id: true,
-  user: {
-    select: {
-      displayName: true,
-      firstName: true,
-      fatherName: true,
-      familyName: true,
-      phone: true,
-    },
-  },
-} as const satisfies Prisma.MemberSelect;
-
-type HolderRow = Prisma.MemberGetPayload<{ select: typeof HOLDER_SELECT }>;
+/** The member columns a board or history row needs to name a holder. */
+type HolderRow = {
+  id: string;
+  user: Pick<User, 'displayName' | 'firstName' | 'fatherName' | 'familyName' | 'phone'> | null;
+};
 
 function holderView(member: HolderRow | null): LockerHolderView | null {
   if (!member) return null;
+  const user = member.user!;
   const name =
-    member.user.displayName ??
-    [member.user.firstName, member.user.fatherName, member.user.familyName]
-      .filter(Boolean)
-      .join(' ');
-  return { id: member.id, displayName: name, phone: member.user.phone };
+    user.displayName ??
+    [user.firstName, user.fatherName, user.familyName].filter(Boolean).join(' ');
+  return { id: member.id, displayName: name, phone: user.phone };
 }
+
+/** A locker key's scalar columns, with the assignments the board reads. */
+type BoardKey = Pick<LockerKey, 'id' | 'label' | 'state' | 'note' | 'updatedAt'> & {
+  lockerAssignments: (Pick<
+    LockerAssignment,
+    'id' | 'attendanceId' | 'assignedAt'
+  > & { member: HolderRow | null })[];
+};
+
+/**
+ * Prisma 6's `@updatedAt` stamped `updated_at` on every write; the inferred
+ * contract cannot express that attribute, so the column has to be set here.
+ */
+const touchNow = (): LockerKey['updatedAt'] => asTimestamp<LockerKey['updatedAt']>(new Date());
 
 /**
  * The locker board, and the two ways a key leaves it.
@@ -77,14 +84,19 @@ export class LockersService {
    * on a long numeric label, turning a cosmetic concern into a 500.
    */
   async board(): Promise<LockerView[]> {
-    const keys = await this.prisma.lockerKey.findMany({
-      include: {
-        assignments: {
-          where: { releasedAt: null },
-          include: { member: { select: HOLDER_SELECT } },
-        },
-      },
-    });
+    const keys = await this.prisma.orm.public.LockerKeys
+      .include('lockerAssignments', (assignment) =>
+        assignment
+          .where((open) => open.releasedAt.isNull())
+          .include('member', (member) =>
+            member
+              .select('id')
+              .include('user', (user) =>
+                user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone'),
+              ),
+          ),
+      )
+      .all();
 
     return keys
       .map((key) => this.toView(key))
@@ -92,15 +104,19 @@ export class LockersService {
   }
 
   async getBoardKey(lockerKeyId: string): Promise<LockerView> {
-    const key = await this.prisma.lockerKey.findUnique({
-      where: { id: lockerKeyId },
-      include: {
-        assignments: {
-          where: { releasedAt: null },
-          include: { member: { select: HOLDER_SELECT } },
-        },
-      },
-    });
+    const key = await this.prisma.orm.public.LockerKeys
+      .include('lockerAssignments', (assignment) =>
+        assignment
+          .where((open) => open.releasedAt.isNull())
+          .include('member', (member) =>
+            member
+              .select('id')
+              .include('user', (user) =>
+                user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone'),
+              ),
+          ),
+      )
+      .first({ id: lockerKeyId });
     if (!key) throw errors.notFound('locker key');
     return this.toView(key);
   }
@@ -116,26 +132,33 @@ export class LockersService {
     lockerKeyId: string,
     query: { page: number; pageSize: number; skip: number },
   ): Promise<Page<LockerAssignmentView>> {
-    const key = await this.prisma.lockerKey.findUnique({
-      where: { id: lockerKeyId },
-      select: { id: true, label: true },
-    });
+    const key = await this.prisma.orm.public.LockerKeys
+      .select('id', 'label')
+      .first({ id: lockerKeyId });
     if (!key) throw errors.notFound('locker key');
 
-    const [rows, total] = await Promise.all([
-      this.prisma.lockerAssignment.findMany({
-        where: { lockerKeyId },
-        orderBy: [{ assignedAt: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        include: {
-          member: { select: HOLDER_SELECT },
-          assignedBy: { select: { firstName: true, familyName: true } },
-          releasedBy: { select: { firstName: true, familyName: true } },
-        },
-      }),
-      this.prisma.lockerAssignment.count({ where: { lockerKeyId } }),
+    const assignments = this.prisma.orm.public.LockerAssignments.where(
+      (assignment) => assignment.lockerKeyId.eq(lockerKeyId),
+    );
+
+    const [rows, counted] = await Promise.all([
+      assignments
+        .orderBy([(row) => row.assignedAt.desc(), (row) => row.id.desc()])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .include('member', (member) =>
+          member
+            .select('id')
+            .include('user', (user) =>
+              user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone'),
+            ),
+        )
+        .include('assignedBy', (user) => user.select('firstName', 'familyName'))
+        .include('releasedBy', (user) => user.select('firstName', 'familyName'))
+        .all(),
+      assignments.aggregate((aggregate) => ({ total: aggregate.count() })),
     ]);
+    const total = counted.total;
 
     return {
       items: rows.map((row) => ({
@@ -144,9 +167,9 @@ export class LockersService {
         lockerLabel: key.label,
         member: holderView(row.member),
         attendanceId: row.attendanceId,
-        assignedAt: row.assignedAt.toISOString(),
+        assignedAt: toIso(row.assignedAt),
         assignedByLabel: personLabel(row.assignedBy),
-        releasedAt: row.releasedAt?.toISOString() ?? null,
+        releasedAt: toIso(row.releasedAt),
         releasedByLabel: personLabel(row.releasedBy),
       })),
       page: query.page,
@@ -166,8 +189,10 @@ export class LockersService {
      * by the exception filter, so there is no read-then-write here: two admins
      * adding the same label at once already cannot both succeed.
      */
-    const key = await this.prisma.lockerKey.create({
-      data: { label: input.label, note: input.note ?? null },
+    const key = await this.prisma.orm.public.LockerKeys.create({
+      label: asVarchar<32>(input.label),
+      note: input.note === undefined ? null : asVarchar<255>(input.note),
+      updatedAt: touchNow(),
     });
 
     await this.audit.record({
@@ -190,19 +215,18 @@ export class LockersService {
     input: UpdateLockerDto,
     actor: LockerActor,
   ): Promise<LockerView> {
-    const key = await this.prisma.lockerKey.findUnique({
-      where: { id: lockerKeyId },
-      select: { id: true, label: true },
-    });
+    const key = await this.prisma.orm.public.LockerKeys
+      .select('id', 'label')
+      .first({ id: lockerKeyId });
     if (!key) throw errors.notFound('locker key');
 
-    await this.prisma.lockerKey.update({
-      where: { id: lockerKeyId },
-      data: {
-        ...(input.label === undefined ? {} : { label: input.label }),
-        // Absent keeps the note; an explicit null clears it.
-        ...(input.note === undefined ? {} : { note: input.note }),
-      },
+    await this.prisma.orm.public.LockerKeys.where({ id: lockerKeyId }).update({
+      ...(input.label === undefined ? {} : { label: asVarchar<32>(input.label) }),
+      // Absent keeps the note; an explicit null clears it.
+      ...(input.note === undefined
+        ? {}
+        : { note: input.note === null ? null : asVarchar<255>(input.note) }),
+      updatedAt: touchNow(),
     });
 
     await this.audit.record({
@@ -246,7 +270,9 @@ export class LockersService {
         });
       }
 
-      await tx.lockerKey.update({ where: { id: lockerKeyId }, data: { state } });
+      await tx.orm.public.LockerKeys
+        .where({ id: lockerKeyId })
+        .update({ state, updatedAt: touchNow() });
 
       await this.audit.record(
         {
@@ -297,10 +323,11 @@ export class LockersService {
         });
       }
 
-      const already = await tx.lockerAssignment.findFirst({
-        where: { attendanceId: input.attendanceId, releasedAt: null },
-        select: { lockerKeyId: true },
-      });
+      const already = await tx.orm.public.LockerAssignments
+        .where((assignment) => assignment.attendanceId.eq(input.attendanceId))
+        .where((assignment) => assignment.releasedAt.isNull())
+        .select('lockerKeyId')
+        .first();
       if (already) {
         throw new AppError(ErrorCode.INVALID_STATE, {
           message: 'That visit already holds a key — release it first',
@@ -331,7 +358,7 @@ export class LockersService {
    * that transaction ends.
    */
   async lockAssignableKey(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     lockerKeyId: string,
   ): Promise<{ id: string; label: string }> {
     const key = await this.repository.lockForAssignment(tx, lockerKeyId);
@@ -364,7 +391,7 @@ export class LockersService {
    * is the backstop if this is ever called without the lock.
    */
   async attachKeyToVisit(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: {
       lockerKeyId: string;
       attendanceId: string;
@@ -372,18 +399,16 @@ export class LockersService {
       actor: LockerActor;
     },
   ): Promise<{ id: string; label: string }> {
-    const key = await tx.lockerKey.findUniqueOrThrow({
-      where: { id: input.lockerKeyId },
-      select: { id: true, label: true },
-    });
+    const key = await tx.orm.public.LockerKeys
+      .select('id', 'label')
+      .first({ id: input.lockerKeyId });
+    if (!key) throw errors.notFound('locker key');
 
-    const assignment = await tx.lockerAssignment.create({
-      data: {
-        lockerKeyId: key.id,
-        memberId: input.memberId,
-        attendanceId: input.attendanceId,
-        assignedById: input.actor.userId,
-      },
+    const assignment = await tx.orm.public.LockerAssignments.create({
+      lockerKeyId: key.id,
+      memberId: input.memberId,
+      attendanceId: input.attendanceId,
+      assignedById: input.actor.userId,
     });
 
     await this.audit.record(
@@ -422,7 +447,7 @@ export class LockersService {
 
       const released = await this.repository.releaseForKey(tx, {
         lockerKeyId,
-        releasedAt: new Date(),
+        releasedAt: touchNow(),
         releasedById: actor.userId,
       });
       if (!released) {
@@ -459,20 +484,20 @@ export class LockersService {
    * released — are both visible even though they are one transaction.
    */
   async releaseForVisit(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: { attendanceId: string; actor: LockerActor },
   ): Promise<{ lockerKeyId: string; label: string } | null> {
     const released = await this.repository.releaseForVisit(tx, {
       attendanceId: input.attendanceId,
-      releasedAt: new Date(),
+      releasedAt: touchNow(),
       releasedById: input.actor.userId,
     });
     if (released.length === 0) return null;
 
-    const keys = await tx.lockerKey.findMany({
-      where: { id: { in: released.map((row) => row.lockerKeyId) } },
-      select: { id: true, label: true },
-    });
+    const keys = await tx.orm.public.LockerKeys
+      .where((key) => key.id.in(released.map((row) => row.lockerKeyId)))
+      .select('id', 'label')
+      .all();
     const labelFor = new Map(keys.map((key) => [key.id, key.label]));
 
     for (const row of released) {
@@ -498,12 +523,8 @@ export class LockersService {
 
   /* ------------------------------------------------------------------ */
 
-  private toView(
-    key: LockerKey & {
-      assignments: (LockerAssignment & { member: HolderRow | null })[];
-    },
-  ): LockerView {
-    const open = key.assignments[0] ?? null;
+  private toView(key: BoardKey): LockerView {
+    const open = key.lockerAssignments[0] ?? null;
     const status: LockerStatus = open ? 'IN_USE' : key.state;
 
     return {
@@ -512,9 +533,9 @@ export class LockersService {
       status,
       note: key.note,
       holder: holderView(open?.member ?? null),
-      assignedAt: open?.assignedAt.toISOString() ?? null,
+      assignedAt: open ? toIso(open.assignedAt) : null,
       attendanceId: open?.attendanceId ?? null,
-      updatedAt: key.updatedAt.toISOString(),
+      updatedAt: toIso(key.updatedAt),
     };
   }
 }

@@ -1,6 +1,14 @@
 import request from 'supertest';
 import { hashPassword } from '../src/core/auth/password';
-import type { MembershipStatus } from '@prisma/client';
+import {
+  asTimestamp,
+  asVarchar,
+  type ClassEnrollment,
+  type ClassSession,
+  type InputJsonValue,
+  type MembershipStatus,
+  type Subscription,
+} from '../src/core/prisma/types';
 import { MOCK_SIGNATURE_HEADER, MockPaymentProvider } from '../src/domain/payments/providers/mock-payment.provider';
 import { ClassesService } from '../src/domain/classes/classes.service';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
@@ -15,6 +23,12 @@ interface PlanInput {
   priceMinor?: bigint;
   currencyCode?: string;
   period?: 'DAILY' | 'MONTHLY';
+}
+
+/** `findUniqueOrThrow`'s contract: the row is required to be there. */
+function mustExist<T>(row: T | null, label: string): T {
+  if (row === null) throw new Error(`expected ${label} to exist`);
+  return row;
 }
 
 describe('classes (integration)', () => {
@@ -38,18 +52,22 @@ describe('classes (integration)', () => {
     mock.reset();
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
-    await ctx.prisma.user.create({
-      data: {
-        role: 'ADMIN',
-        firstName: 'Studio',
-        fatherName: '',
-        familyName: 'Owner',
-        email: 'admin@test.example',
-        emailNormalized: 'admin@test.example',
-        phone: '+96170000000',
-        phoneNormalized: '+96170000000',
-        credential: { create: { passwordHash: hash, params: params as unknown as object } },
-      },
+    const admin = await ctx.prisma.orm.public.Users.create({
+      role: 'ADMIN',
+      firstName: asVarchar<80>('Studio'),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Owner'),
+      email: asVarchar<254>('admin@test.example'),
+      emailNormalized: asVarchar<254>('admin@test.example'),
+      phone: asVarchar<32>('+96170000000'),
+      phoneNormalized: asVarchar<20>('+96170000000'),
+      updatedAt: asTimestamp(new Date()),
+    });
+    await ctx.prisma.orm.public.Credentials.create({
+      userId: admin.id,
+      passwordHash: asVarchar<255>(hash),
+      params: params as unknown as InputJsonValue,
+      updatedAt: asTimestamp(new Date()),
     });
 
     const login = await request(ctx.app.getHttpServer())
@@ -78,33 +96,33 @@ describe('classes (integration)', () => {
       });
     expect(response.status).toBe(201);
 
-    const user = await ctx.prisma.user.findUniqueOrThrow({
-      where: { phoneNormalized: phone },
-      include: { member: true },
-    });
+    const user = await ctx.prisma.orm.public.Users
+      .where((row) => row.phoneNormalized.eq(asVarchar<20>(phone)))
+      .include('members')
+      .first();
+    const profile = mustExist(user, 'signed-up user').members;
     return {
-      memberId: user.member!.id,
+      memberId: mustExist(profile, 'signed-up member').id,
       cookies: response.headers['set-cookie'] as unknown as string[],
     };
   }
 
   async function createPlan(input: PlanInput) {
-    return ctx.prisma.membershipPlan.create({
-      data: {
-        name: { en: 'Plan', ar: 'خطة' },
-        description: { en: 'Description', ar: 'وصف' },
-        period: input.period ?? 'MONTHLY',
-        durationDays: 30,
-        priceMinor: input.priceMinor ?? 1000n,
-        currencyCode: input.currencyCode ?? 'USD',
-        entitlementMode: input.entitlementMode,
-        includedPerCycle: input.includedPerCycle,
-        perClassPriceMinor: input.perClassPriceMinor,
-        benefits: [],
-        limitations: [],
-        featured: false,
-        status: 'PUBLISHED',
-      },
+    return ctx.prisma.orm.public.MembershipPlans.create({
+      name: { en: 'Plan', ar: 'خطة' },
+      description: { en: 'Description', ar: 'وصف' },
+      period: input.period ?? 'MONTHLY',
+      durationDays: 30,
+      priceMinor: input.priceMinor ?? 1000n,
+      currencyCode: asVarchar<3>(input.currencyCode ?? 'USD'),
+      entitlementMode: input.entitlementMode,
+      includedPerCycle: input.includedPerCycle,
+      perClassPriceMinor: input.perClassPriceMinor,
+      benefits: [],
+      limitations: [],
+      featured: false,
+      status: 'PUBLISHED',
+      updatedAt: asTimestamp(new Date()),
     });
   }
 
@@ -123,24 +141,23 @@ describe('classes (integration)', () => {
     const startsAt = overrides.startsAt ?? new Date(Date.now() - DAY);
     const endsAt = overrides.endsAt ?? new Date(Date.now() + 29 * DAY);
 
-    return ctx.prisma.subscription.create({
-      data: {
-        memberId,
-        planId: plan.id,
-        planNameSnapshot: { en: 'Plan', ar: 'خطة' },
-        priceAtPurchaseMinor: plan.priceMinor,
-        currencyAtPurchaseCode: plan.currencyCode,
-        durationDaysAtPurchase: plan.durationDays,
-        entitlementSnapshot: {
-          mode: plan.entitlementMode,
-          includedPerCycle: plan.includedPerCycle,
-          perClassPriceMinor: plan.perClassPriceMinor?.toString() ?? null,
-        },
-        status: overrides.status ?? 'ACTIVE',
-        requestedAt: startsAt,
-        startsAt,
-        endsAt,
+    return ctx.prisma.orm.public.Subscriptions.create({
+      memberId,
+      planId: plan.id,
+      planNameSnapshot: { en: 'Plan', ar: 'خطة' },
+      priceAtPurchaseMinor: plan.priceMinor,
+      currencyAtPurchaseCode: asVarchar<3>(plan.currencyCode),
+      durationDaysAtPurchase: plan.durationDays,
+      entitlementSnapshot: {
+        mode: plan.entitlementMode,
+        includedPerCycle: plan.includedPerCycle,
+        perClassPriceMinor: plan.perClassPriceMinor?.toString() ?? null,
       },
+      status: overrides.status ?? 'ACTIVE',
+      requestedAt: asTimestamp<Subscription['requestedAt']>(startsAt),
+      startsAt: asTimestamp<NonNullable<Subscription['startsAt']>>(startsAt),
+      endsAt: asTimestamp<NonNullable<Subscription['endsAt']>>(endsAt),
+      updatedAt: asTimestamp(new Date()),
     });
   }
 
@@ -158,21 +175,22 @@ describe('classes (integration)', () => {
     const startsAt = overrides.startsAt ?? new Date(Date.now() + 2 * DAY);
     const durationMinutes = overrides.durationMinutes ?? 55;
 
-    return ctx.prisma.classSession.create({
-      data: {
-        title: { en: 'Reformer Pilates', ar: 'بيلاتس ريفورمير' },
-        description: { en: 'Low impact', ar: 'هادئ' },
-        coachLabel: { en: 'Pilates coach', ar: 'مدربة' },
-        location: { en: 'Studio 1', ar: 'استوديو 1' },
-        startsAt,
-        durationMinutes,
-        enrollmentDeadline: new Date(startsAt.getTime() - 2 * 60 * 60 * 1000),
-        minParticipants: overrides.minParticipants ?? 3,
-        maxParticipants: overrides.maxParticipants ?? 12,
-        status: overrides.status ?? 'OPEN',
-        priceMinor: overrides.priceMinor ?? 400_000n,
-        currencyCode: overrides.currencyCode ?? 'LBP',
-      },
+    return ctx.prisma.orm.public.ClassSessions.create({
+      title: { en: 'Reformer Pilates', ar: 'بيلاتس ريفورمير' },
+      description: { en: 'Low impact', ar: 'هادئ' },
+      coachLabel: { en: 'Pilates coach', ar: 'مدربة' },
+      location: { en: 'Studio 1', ar: 'استوديو 1' },
+      startsAt: asTimestamp<ClassSession['startsAt']>(startsAt),
+      durationMinutes,
+      enrollmentDeadline: asTimestamp<ClassSession['enrollmentDeadline']>(
+        new Date(startsAt.getTime() - 2 * 60 * 60 * 1000),
+      ),
+      minParticipants: overrides.minParticipants ?? 3,
+      maxParticipants: overrides.maxParticipants ?? 12,
+      status: overrides.status ?? 'OPEN',
+      priceMinor: overrides.priceMinor ?? 400_000n,
+      currencyCode: asVarchar<3>(overrides.currencyCode ?? 'LBP'),
+      updatedAt: asTimestamp(new Date()),
     });
   }
 
@@ -228,7 +246,8 @@ describe('classes (integration)', () => {
       // She holds a seat and owes nothing: nobody has decided the class will run.
       expect(reserved.body.paymentStatus).toBe('NOT_REQUIRED');
       expect(reserved.body.paymentId).toBeNull();
-      expect(await ctx.prisma.payment.count()).toBe(0);
+      const payments = await ctx.prisma.orm.public.Payments.aggregate((a) => ({ n: a.count() }));
+      expect(payments.n).toBe(0);
     });
 
     it('raises the obligation on confirmation, and takes the cash without regranting the place', async () => {
@@ -243,10 +262,13 @@ describe('classes (integration)', () => {
       const confirmed = await setStatus(session.id, 'CONFIRMED');
       expect(confirmed.status).toBe(200);
 
-      const afterConfirm = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: reserved.body.id },
-        include: { payments: true },
-      });
+      const afterConfirm = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((place) => place.id.eq(reserved.body.id))
+          .include('payments')
+          .first(),
+        'enrollment',
+      );
       // Confirming the class raises the fee and nothing else: the place was
       // already accepted, and it stays `ACCEPTED`.
       expect(afterConfirm.status).toBe('ACCEPTED');
@@ -258,11 +280,11 @@ describe('classes (integration)', () => {
 
       const paymentId = afterConfirm.payments[0]!.id;
 
-      expect(
-        await ctx.prisma.notification.count({
-          where: { memberId: member.memberId, type: 'PAYMENT_REQUIRED' },
-        }),
-      ).toBe(1);
+      const required = await ctx.prisma.orm.public.Notifications
+        .where((notice) => notice.memberId.eq(member.memberId))
+        .where((notice) => notice._type.eq('PAYMENT_REQUIRED'))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(required.n).toBe(1);
 
       // 2. She chooses cash. Selecting cash is not paying: the place stays
       //    reserved and the money is owed at the door.
@@ -275,26 +297,39 @@ describe('classes (integration)', () => {
       expect(chose.body.redirectUrl).toBeNull();
 
       expect(
-        (await ctx.prisma.payment.findUniqueOrThrow({ where: { id: paymentId } })).status,
+        mustExist(
+          await ctx.prisma.orm.public.Payments.where((row) => row.id.eq(paymentId)).first(),
+          'payment',
+        ).status,
       ).toBe('PENDING_CASH');
       expect(
-        (await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: reserved.body.id } }))
-          .status,
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments
+            .where((row) => row.id.eq(reserved.body.id))
+            .first(),
+          'enrollment',
+        ).status,
       ).toBe('ACCEPTED');
 
       // 3. The desk is handed the money.
       const settled = await cashConfirm(paymentId);
       expect(settled.status).toBe(204);
 
-      const paid = await ctx.prisma.payment.findUniqueOrThrow({ where: { id: paymentId } });
+      const paid = mustExist(
+        await ctx.prisma.orm.public.Payments.where((row) => row.id.eq(paymentId)).first(),
+        'payment',
+      );
       expect(paid.status).toBe('PAID');
       expect(paid.settledById).not.toBeNull();
 
       // 4. The money is settled and the place is untouched — it was hers before
       //    the cash arrived, and settling a fee is not what grants it (§32).
-      const finalEnrollment = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: reserved.body.id },
-      });
+      const finalEnrollment = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((row) => row.id.eq(reserved.body.id))
+          .first(),
+        'enrollment',
+      );
       expect(finalEnrollment.status).toBe('ACCEPTED');
       expect(finalEnrollment.confirmedAt).not.toBeNull();
     });
@@ -321,10 +356,13 @@ describe('classes (integration)', () => {
       expect(reserved.body.paymentStatus).toBe('NOT_REQUIRED');
 
       await setStatus(session.id, 'CONFIRMED');
-      const after = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: reserved.body.id },
-        include: { payments: true },
-      });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((place) => place.id.eq(reserved.body.id))
+          .include('payments')
+          .first(),
+        'enrollment',
+      );
       expect(after.status).toBe('ACCEPTED');
       // §4: no zero-value obligation is manufactured for a covered place.
       expect(after.payments).toHaveLength(0);
@@ -352,7 +390,10 @@ describe('classes (integration)', () => {
         .send({ method: 'CASH' });
 
       expect(chose.status).toBe(409);
-      expect(await ctx.prisma.payment.count({ where: { enrollmentId: reserved.body.id } })).toBe(0);
+      const payments = await ctx.prisma.orm.public.Payments
+        .where((payment) => payment.enrollmentId.eq(reserved.body.id))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(payments.n).toBe(0);
     });
 
     it('refuses a payment method before the class is confirmed', async () => {
@@ -387,7 +428,10 @@ describe('classes (integration)', () => {
       const tooEarly = await setStatus(session.id, 'CONFIRMED');
       expect(tooEarly.status).toBe(409);
       expect(
-        (await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } })).status,
+        mustExist(
+          await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+          'session',
+        ).status,
       ).toBe('OPEN');
     });
 
@@ -426,14 +470,15 @@ describe('classes (integration)', () => {
       ]);
 
       expect([first.status, second.status].sort()).toEqual([200, 409]);
-      expect(
-        await ctx.prisma.payment.count({ where: { enrollmentId: reserved.body.id } }),
-      ).toBe(1);
-      expect(
-        await ctx.prisma.notification.count({
-          where: { memberId: member.memberId, type: 'PAYMENT_REQUIRED' },
-        }),
-      ).toBe(1);
+      const obligations = await ctx.prisma.orm.public.Payments
+        .where((payment) => payment.enrollmentId.eq(reserved.body.id))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(obligations.n).toBe(1);
+      const notices = await ctx.prisma.orm.public.Notifications
+        .where((notice) => notice.memberId.eq(member.memberId))
+        .where((notice) => notice._type.eq('PAYMENT_REQUIRED'))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(notices.n).toBe(1);
     });
   });
 
@@ -457,9 +502,12 @@ describe('classes (integration)', () => {
       const requested = await enroll(member.cookies, session.id);
       expect(requested.status).toBe(201);
 
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: requested.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(requested.body.id))
+          .first(),
+        'payment',
+      );
       expect(payment.amountMinor).toBe(25_00n);
       expect(payment.currencyCode).toBe('USD');
     });
@@ -472,9 +520,12 @@ describe('classes (integration)', () => {
 
       const requested = await enroll(member.cookies, session.id);
 
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: requested.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(requested.body.id))
+          .first(),
+        'payment',
+      );
       expect(payment.amountMinor).toBe(400_000n);
       expect(payment.currencyCode).toBe('LBP');
     });
@@ -499,9 +550,12 @@ describe('classes (integration)', () => {
       const charged = await enroll(member.cookies, second.id);
       expect(charged.body.coveredByPlan).toBe(false);
 
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: charged.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(charged.body.id))
+          .first(),
+        'payment',
+      );
       expect(payment.amountMinor).toBe(10_00n);
       expect(payment.currencyCode).toBe('USD');
     });
@@ -517,17 +571,21 @@ describe('classes (integration)', () => {
       await giveSubscription(member.memberId, plan);
 
       // The desk changes the plan price after she bought her membership.
-      await ctx.prisma.membershipPlan.update({
-        where: { id: plan.id },
-        data: { perClassPriceMinor: 99_00n, entitlementMode: 'INCLUDED', includedPerCycle: null },
+      await ctx.prisma.orm.public.MembershipPlans.where((row) => row.id.eq(plan.id)).update({
+        perClassPriceMinor: 99_00n,
+        entitlementMode: 'INCLUDED',
+        includedPerCycle: null,
       });
 
       const session = await createSession({ status: 'CONFIRMED' });
       const requested = await enroll(member.cookies, session.id);
 
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: requested.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(requested.body.id))
+          .first(),
+        'payment',
+      );
       // Still the price she bought, and still payable — the plan edit changed
       // neither what she owes nor whether she owes it.
       expect(payment.amountMinor).toBe(25_00n);
@@ -552,15 +610,13 @@ describe('classes (integration)', () => {
         status: 'COMPLETED',
         startsAt: new Date(Date.now() - 45 * DAY),
       });
-      await ctx.prisma.classEnrollment.create({
-        data: {
-          sessionId: oldSession.id,
-          memberId: member.memberId,
-          status: 'ACCEPTED',
-          coveredByPlan: true,
-          source: 'MEMBER',
-          requestedAt: new Date(Date.now() - 45 * DAY),
-        },
+      await ctx.prisma.orm.public.ClassEnrollments.create({
+        sessionId: oldSession.id,
+        memberId: member.memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: true,
+        source: 'MEMBER',
+        requestedAt: asTimestamp<ClassEnrollment['requestedAt']>(new Date(Date.now() - 45 * DAY)),
       });
       expect(previous.status).toBe('EXPIRED');
 
@@ -663,11 +719,11 @@ describe('classes (integration)', () => {
       const rejected = first.status === 409 ? first : second;
       expect(rejected.body.error.reason).toBe('FULL');
 
-      expect(
-        await ctx.prisma.classEnrollment.count({
-          where: { sessionId: session.id, status: { not: 'CANCELLED' } },
-        }),
-      ).toBe(1);
+      const places = await ctx.prisma.orm.public.ClassEnrollments
+        .where((place) => place.sessionId.eq(session.id))
+        .where((place) => place.status.neq('CANCELLED'))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(places.n).toBe(1);
     });
 
     it('frees the seat when a place is cancelled', async () => {
@@ -824,9 +880,10 @@ describe('classes (integration)', () => {
 
       const startsAt = new Date(Date.now() + 3 * 60 * 60 * 1000);
       const session = await createSession({ status: 'OPEN', startsAt });
-      await ctx.prisma.classSession.update({
-        where: { id: session.id },
-        data: { enrollmentDeadline: new Date(Date.now() - 60_000) },
+      await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).update({
+        enrollmentDeadline: asTimestamp<ClassSession['enrollmentDeadline']>(
+          new Date(Date.now() - 60_000),
+        ),
       });
 
       const response = await enroll(member.cookies, session.id);
@@ -930,9 +987,10 @@ describe('classes (integration)', () => {
       expect(opened.body.status).toBe('OPEN');
       expect(opened.body.recommendation).toBe('CANCEL'); // below the minimum
 
-      const audit = await ctx.prisma.auditLog.findFirst({
-        where: { action: 'CLASS_OPENED', entityId: created.body.id },
-      });
+      const audit = await ctx.prisma.orm.public.AuditLog
+        .where((row) => row.action.eq('CLASS_OPENED'))
+        .where((row) => row.entityId.eq(created.body.id))
+        .first();
       expect(audit).not.toBeNull();
     });
 
@@ -992,7 +1050,10 @@ describe('classes (integration)', () => {
       const response = await setStatus(session.id, 'CONFIRMED');
       expect(response.status).toBe(409);
 
-      const after = await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+        'session',
+      );
       expect(after.status).toBe('DRAFT');
     });
 
@@ -1013,15 +1074,21 @@ describe('classes (integration)', () => {
 
       await setStatus(session.id, 'CANCELLED');
 
-      const enrollment = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: requested.body.id },
-      });
+      const enrollment = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((row) => row.id.eq(requested.body.id))
+          .first(),
+        'enrollment',
+      );
       expect(enrollment.status).toBe('CANCELLED');
 
       // An unpaid obligation dies with the booking.
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: requested.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(requested.body.id))
+          .first(),
+        'payment',
+      );
       expect(payment.status).toBe('CANCELLED');
     });
 
@@ -1067,7 +1134,10 @@ describe('classes (integration)', () => {
         .send({ status: 'CONFIRMED' })
         .expect(401);
 
-      const after = await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+        'session',
+      );
       expect(after.status).toBe('OPEN');
     });
 
@@ -1089,7 +1159,10 @@ describe('classes (integration)', () => {
       expect(view.body.recommendation).toBe('CONFIRM');
 
       // The recommendation changed nothing on its own.
-      const after = await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+        'session',
+      );
       expect(after.status).toBe('OPEN');
     });
   });
@@ -1118,13 +1191,21 @@ describe('classes (integration)', () => {
       expect(chose.body.redirectUrl).toBeTruthy();
 
       const paymentId = chose.body.paymentId as string;
-      const reference = (await ctx.prisma.paymentAttempt.findFirstOrThrow({ where: { paymentId } }))
-        .providerReference as string;
+      const reference = mustExist(
+        await ctx.prisma.orm.public.PaymentAttempts
+          .where((row) => row.paymentId.eq(paymentId))
+          .first(),
+        'payment attempt',
+      ).providerReference as string;
 
       // Not paid merely because she came back from the redirect.
       expect(
-        (await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: requested.body.id } }))
-          .status,
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments
+            .where((row) => row.id.eq(requested.body.id))
+            .first(),
+          'enrollment',
+        ).status,
       ).toBe('ACCEPTED');
 
       mock.settle(reference);
@@ -1148,7 +1229,10 @@ describe('classes (integration)', () => {
       expect(webhook.body.outcome).toBe('settled');
 
       expect(
-        (await ctx.prisma.payment.findUniqueOrThrow({ where: { id: paymentId } })).status,
+        mustExist(
+          await ctx.prisma.orm.public.Payments.where((row) => row.id.eq(paymentId)).first(),
+          'payment',
+        ).status,
       ).toBe('PAID');
 
       /**
@@ -1157,15 +1241,19 @@ describe('classes (integration)', () => {
        * to perform.
        */
       expect(
-        (await ctx.prisma.classEnrollment.findUniqueOrThrow({ where: { id: requested.body.id } }))
-          .status,
+        mustExist(
+          await ctx.prisma.orm.public.ClassEnrollments
+            .where((row) => row.id.eq(requested.body.id))
+            .first(),
+          'enrollment',
+        ).status,
       ).toBe('ACCEPTED');
 
-      expect(
-        await ctx.prisma.notification.count({
-          where: { memberId: member.memberId, type: 'PAYMENT_CONFIRMED' },
-        }),
-      ).toBe(1);
+      const confirmed = await ctx.prisma.orm.public.Notifications
+        .where((notice) => notice.memberId.eq(member.memberId))
+        .where((notice) => notice._type.eq('PAYMENT_CONFIRMED'))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(confirmed.n).toBe(1);
     });
 
     it('leaves a paid place alone when the booking is later cancelled', async () => {
@@ -1175,9 +1263,12 @@ describe('classes (integration)', () => {
       const session = await createSession({ status: 'CONFIRMED' });
 
       const requested = await enroll(member.cookies, session.id);
-      const payment = await ctx.prisma.payment.findFirstOrThrow({
-        where: { enrollmentId: requested.body.id },
-      });
+      const payment = mustExist(
+        await ctx.prisma.orm.public.Payments
+          .where((row) => row.enrollmentId.eq(requested.body.id))
+          .first(),
+        'payment',
+      );
 
       await request(ctx.app.getHttpServer())
         .post(`${API}/me/enrollments/${requested.body.id}/method`)
@@ -1195,7 +1286,10 @@ describe('classes (integration)', () => {
 
       // The money stays on the books until a refund is recorded.
       expect(
-        (await ctx.prisma.payment.findUniqueOrThrow({ where: { id: payment.id } })).status,
+        mustExist(
+          await ctx.prisma.orm.public.Payments.where((row) => row.id.eq(payment.id)).first(),
+          'payment',
+        ).status,
       ).toBe('PAID');
     });
   });
@@ -1220,21 +1314,24 @@ describe('classes (integration)', () => {
       expect(requested.status).toBe(409); // STARTED — she cannot book a past class
 
       // Place her directly, as a booking made before the session ran.
-      const enrollment = await ctx.prisma.classEnrollment.create({
-        data: {
-          sessionId: session.id,
-          memberId: member.memberId,
-          status: 'ACCEPTED',
-          coveredByPlan: true,
-          source: 'ADMIN',
-          confirmedAt: new Date(Date.now() - 4 * 60 * 60 * 1000),
-        },
+      const enrollment = await ctx.prisma.orm.public.ClassEnrollments.create({
+        sessionId: session.id,
+        memberId: member.memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: true,
+        source: 'ADMIN',
+        confirmedAt: asTimestamp<NonNullable<ClassEnrollment['confirmedAt']>>(
+          new Date(Date.now() - 4 * 60 * 60 * 1000),
+        ),
       });
 
       const completed = await classes.completeDue();
       expect(completed).toBe(1);
 
-      const after = await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+        'session',
+      );
       expect(after.status).toBe('COMPLETED');
       expect(after.completedAt).not.toBeNull();
 
@@ -1244,15 +1341,21 @@ describe('classes (integration)', () => {
        * clock can tell the difference between the woman who came and the woman
        * who paid and stayed home.
        */
-      const place = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: enrollment.id },
-      });
+      const place = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((row) => row.id.eq(enrollment.id))
+          .first(),
+        'enrollment',
+      );
       expect(place.status).toBe('ACCEPTED');
       expect(place.status).not.toBe('ATTENDED');
       expect(place.status).not.toBe('NO_SHOW');
 
       // And nothing was written on her behalf.
-      expect(await ctx.prisma.attendance.count({ where: { classSessionId: session.id } })).toBe(0);
+      const visits = await ctx.prisma.orm.public.Attendance
+        .where((row) => row.classSessionId.eq(session.id))
+        .aggregate((a) => ({ n: a.count() }));
+      expect(visits.n).toBe(0);
     });
 
     it('leaves a session that has not finished alone, and is re-runnable', async () => {
@@ -1261,7 +1364,10 @@ describe('classes (integration)', () => {
       expect(await classes.completeDue()).toBe(0);
       expect(await classes.completeDue()).toBe(0);
 
-      const after = await ctx.prisma.classSession.findUniqueOrThrow({ where: { id: session.id } });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
+        'session',
+      );
       expect(after.status).toBe('OPEN');
     });
   });
@@ -1287,9 +1393,12 @@ describe('classes (integration)', () => {
         .set('Cookie', nadia.cookies)
         .expect(404);
 
-      const after = await ctx.prisma.classEnrollment.findUniqueOrThrow({
-        where: { id: requested.body.id },
-      });
+      const after = mustExist(
+        await ctx.prisma.orm.public.ClassEnrollments
+          .where((row) => row.id.eq(requested.body.id))
+          .first(),
+        'enrollment',
+      );
       expect(after.status).not.toBe('CANCELLED');
     });
 

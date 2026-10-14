@@ -24,43 +24,50 @@
  * one; the suite truncates tables between tests.
  */
 
-import { Prisma, PrismaClient } from '@prisma/client';
+import type { TimeString, TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { DbConstraint } from '../src/core/errors/db-constraints';
+import { PrismaService } from '../src/core/prisma/prisma.service';
+import { asNumeric, asTimestamp, asVarchar } from '../src/core/prisma/types';
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 
 const describeIfDatabase = TEST_DATABASE_URL ? describe : describe.skip;
 
+/** A `Date` as the branded timestamptz text the contract's write payload takes. */
+const ts = (value: Date | string): TimestamptzString<6> =>
+  asTimestamp<TimestamptzString<6>>(value);
+
 describeIfDatabase('database invariants', () => {
-  let prisma: PrismaClient;
+  let prisma: PrismaService;
 
   beforeAll(async () => {
-    prisma = new PrismaClient({
-      datasources: { db: { url: TEST_DATABASE_URL as string } },
-    });
-    await prisma.$connect();
+    prisma = new PrismaService();
   });
 
   afterAll(async () => {
-    await prisma.$disconnect();
+    await prisma.onModuleDestroy();
   });
 
   beforeEach(async () => {
     // TRUNCATE rather than DELETE: the audit_log triggers reject row deletes,
     // which is the point of them. Truncate bypasses row-level triggers, which
     // is the deliberate escape hatch that no request path can reach.
-    await prisma.$executeRawUnsafe(`
-      TRUNCATE TABLE
-        "locker_assignments", "locker_keys", "attendance",
-        "class_enrollments", "class_sessions",
-        "payments", "payment_attempts", "payment_events",
-        "subscriptions", "membership_plans",
-        "weight_entries", "notifications",
-        "opening_periods", "opening_days", "opening_schedules",
-        "audit_log", "sessions", "password_reset_codes", "credentials",
-        "members", "users", "currencies"
-      RESTART IDENTITY CASCADE
-    `);
+    await prisma.runtime().execute(
+      prisma.raw.sql`
+        TRUNCATE TABLE
+          "locker_assignments", "locker_keys", "attendance",
+          "class_enrollments", "class_sessions",
+          "payments", "payment_attempts", "payment_events",
+          "subscriptions", "membership_plans",
+          "weight_entries", "notifications",
+          "opening_periods", "opening_days", "opening_schedules",
+          "audit_log", "sessions", "password_reset_codes", "credentials",
+          "members", "users", "currencies"
+        RESTART IDENTITY CASCADE
+      `
+        .affectedCount()
+        .build(),
+    );
     await seedMinimum();
   });
 
@@ -69,66 +76,79 @@ describeIfDatabase('database invariants', () => {
   /* ---------------------------------------------------------------------- */
 
   async function seedMinimum(): Promise<void> {
-    await prisma.currency.createMany({
-      data: [
-        { code: 'USD', exponent: 2, unitsPerUsd: '1' },
-        { code: 'LBP', exponent: 0, unitsPerUsd: '90000' },
-      ],
+    // One statement per row rather than a `createMany`: ORM 8 has no multi-row
+    // insert on the ORM lane, and two currencies appearing one-at-a-time would
+    // let a suite observe a half-seeded table.
+    await prisma.orm.public.Currencies.create({
+      code: asVarchar<3>('USD'),
+      exponent: 2,
+      unitsPerUsd: asNumeric<18, 6>('1'),
+      updatedAt: ts(new Date()),
+    });
+    await prisma.orm.public.Currencies.create({
+      code: asVarchar<3>('LBP'),
+      exponent: 0,
+      unitsPerUsd: asNumeric<18, 6>('90000'),
+      updatedAt: ts(new Date()),
     });
   }
 
   async function makeMember(label: string): Promise<{ userId: string; memberId: string }> {
-    const user = await prisma.user.create({
-      data: {
-        role: 'MEMBER',
-        firstName: label,
-        fatherName: '',
-        familyName: 'Test',
-        phone: `+9617${label.padStart(6, '0')}`,
-        phoneNormalized: `+9617${label.padStart(6, '0')}`,
-      },
+    const phone = `+9617${label.padStart(6, '0')}`;
+    const user = await prisma.orm.public.Users.create({
+      role: 'MEMBER',
+      firstName: asVarchar<80>(label),
+      fatherName: asVarchar<80>(''),
+      familyName: asVarchar<80>('Test'),
+      phone: asVarchar<32>(phone),
+      phoneNormalized: asVarchar<20>(phone),
+      updatedAt: ts(new Date()),
     });
-    const member = await prisma.member.create({ data: { userId: user.id } });
+    const member = await prisma.orm.public.Members.create({
+      userId: user.id,
+      updatedAt: ts(new Date()),
+    });
     return { userId: user.id, memberId: member.id };
   }
 
   async function makeLocker(label: string): Promise<string> {
-    const key = await prisma.lockerKey.create({ data: { label } });
+    const key = await prisma.orm.public.LockerKeys.create({
+      label: asVarchar<32>(label),
+      updatedAt: ts(new Date()),
+    });
     return key.id;
   }
 
   async function makeSession(): Promise<string> {
-    const session = await prisma.classSession.create({
-      data: {
-        title: { en: 'Test class', ar: 'حصة تجريبية' },
-        description: { en: 'd', ar: 'و' },
-        coachLabel: { en: 'Coach', ar: 'مدرّبة' },
-        startsAt: new Date(Date.now() + 86_400_000),
-        durationMinutes: 60,
-        enrollmentDeadline: new Date(Date.now() + 43_200_000),
-        minParticipants: 1,
-        maxParticipants: 10,
-        status: 'OPEN',
-        priceMinor: 400_000n,
-        currencyCode: 'LBP',
-      },
+    const session = await prisma.orm.public.ClassSessions.create({
+      title: { en: 'Test class', ar: 'حصة تجريبية' },
+      description: { en: 'd', ar: 'و' },
+      coachLabel: { en: 'Coach', ar: 'مدرّبة' },
+      startsAt: ts(new Date(Date.now() + 86_400_000)),
+      durationMinutes: 60,
+      enrollmentDeadline: ts(new Date(Date.now() + 43_200_000)),
+      minParticipants: 1,
+      maxParticipants: 10,
+      status: 'OPEN',
+      priceMinor: 400_000n,
+      currencyCode: asVarchar<3>('LBP'),
+      updatedAt: ts(new Date()),
     });
     return session.id;
   }
 
   async function makePlan(): Promise<string> {
-    const plan = await prisma.membershipPlan.create({
-      data: {
-        name: { en: 'P', ar: 'خ' },
-        description: { en: 'd', ar: 'و' },
-        period: 'MONTHLY',
-        durationDays: 30,
-        priceMinor: 5500n,
-        currencyCode: 'USD',
-        benefits: [],
-        limitations: [],
-        status: 'PUBLISHED',
-      },
+    const plan = await prisma.orm.public.MembershipPlans.create({
+      name: { en: 'P', ar: 'خ' },
+      description: { en: 'd', ar: 'و' },
+      period: 'MONTHLY',
+      durationDays: 30,
+      priceMinor: 5500n,
+      currencyCode: asVarchar<3>('USD'),
+      benefits: [],
+      limitations: [],
+      status: 'PUBLISHED',
+      updatedAt: ts(new Date()),
     });
     return plan.id;
   }
@@ -146,20 +166,24 @@ describeIfDatabase('database invariants', () => {
   /**
    * Asserts a named index or constraint actually exists in the catalogue.
    *
-   * The rejection alone is not enough. Prisma reports column names rather than
-   * the index name for a multi-column violation (`Unique constraint failed on
-   * the fields: (member_id, date)`), so matching the index name against the
+   * The rejection alone is not enough. The driver reports column names rather
+   * than the index name for a multi-column violation (`Unique constraint failed
+   * on the fields: (member_id, date)`), so matching the index name against the
    * error message only works for single-column constraints. Checking the
    * catalogue is what proves the SPECIFIC named index is present — which is the
    * thing that silently disappears if a migration is regenerated from
    * schema.prisma alone.
    */
   async function indexExists(name: string): Promise<boolean> {
-    const rows = await prisma.$queryRaw<{ present: boolean }[]>`
-      SELECT EXISTS (
-        SELECT 1 FROM pg_indexes WHERE indexname = ${name}
-      ) AS present
-    `;
+    const rows = await prisma.runtime().query(
+      prisma.raw.sql`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_indexes WHERE indexname = ${name}
+        ) AS present
+      `
+        .returnsRow({ present: 'pg/bool@1' })
+        .build(),
+    );
     return rows[0]?.present === true;
   }
 
@@ -173,20 +197,24 @@ describeIfDatabase('database invariants', () => {
       const b = await makeMember('2');
       const keyId = await makeLocker('14');
 
-      const sessionA = await prisma.attendance.create({
-        data: { memberId: a.memberId },
+      const sessionA = await prisma.orm.public.Attendance.create({
+        memberId: a.memberId,
       });
-      const sessionB = await prisma.attendance.create({
-        data: { memberId: b.memberId },
+      const sessionB = await prisma.orm.public.Attendance.create({
+        memberId: b.memberId,
       });
 
-      await prisma.lockerAssignment.create({
-        data: { lockerKeyId: keyId, memberId: a.memberId, attendanceId: sessionA.id },
+      await prisma.orm.public.LockerAssignments.create({
+        lockerKeyId: keyId,
+        memberId: a.memberId,
+        attendanceId: sessionA.id,
       });
 
       await expectRejection(
-        prisma.lockerAssignment.create({
-          data: { lockerKeyId: keyId, memberId: b.memberId, attendanceId: sessionB.id },
+        prisma.orm.public.LockerAssignments.create({
+          lockerKeyId: keyId,
+          memberId: b.memberId,
+          attendanceId: sessionB.id,
         }),
       );
 
@@ -198,31 +226,33 @@ describeIfDatabase('database invariants', () => {
       const b = await makeMember('2');
       const keyId = await makeLocker('14');
 
-      const attendanceA = await prisma.attendance.create({ data: { memberId: a.memberId } });
-      const first = await prisma.lockerAssignment.create({
-        data: { lockerKeyId: keyId, memberId: a.memberId, attendanceId: attendanceA.id },
+      const attendanceA = await prisma.orm.public.Attendance.create({ memberId: a.memberId });
+      const first = await prisma.orm.public.LockerAssignments.create({
+        lockerKeyId: keyId,
+        memberId: a.memberId,
+        attendanceId: attendanceA.id,
       });
 
       // Release it.
-      await prisma.lockerAssignment.update({
-        where: { id: first.id },
-        data: { releasedAt: new Date() },
+      await prisma.orm.public.LockerAssignments.where({ id: first.id }).update({
+        releasedAt: ts(new Date()),
       });
-      await prisma.attendance.update({
-        where: { id: attendanceA.id },
-        data: { checkedOutAt: new Date() },
+      await prisma.orm.public.Attendance.where({ id: attendanceA.id }).update({
+        checkedOutAt: ts(new Date()),
       });
 
-      const attendanceB = await prisma.attendance.create({ data: { memberId: b.memberId } });
-      await prisma.lockerAssignment.create({
-        data: { lockerKeyId: keyId, memberId: b.memberId, attendanceId: attendanceB.id },
+      const attendanceB = await prisma.orm.public.Attendance.create({ memberId: b.memberId });
+      await prisma.orm.public.LockerAssignments.create({
+        lockerKeyId: keyId,
+        memberId: b.memberId,
+        attendanceId: attendanceB.id,
       });
 
       // The first holder's record still exists, with both timestamps.
-      const history = await prisma.lockerAssignment.findMany({
-        where: { lockerKeyId: keyId },
-        orderBy: { assignedAt: 'asc' },
-      });
+      const history = await prisma.orm.public.LockerAssignments
+        .where({ lockerKeyId: keyId })
+        .orderBy((row) => row.assignedAt.asc())
+        .all();
       expect(history).toHaveLength(2);
       expect(history[0]?.releasedAt).not.toBeNull();
       expect(history[1]?.releasedAt).toBeNull();
@@ -236,24 +266,23 @@ describeIfDatabase('database invariants', () => {
   describe('attendance', () => {
     it('refuses a second open visit for the same member', async () => {
       const member = await makeMember('1');
-      await prisma.attendance.create({ data: { memberId: member.memberId } });
+      await prisma.orm.public.Attendance.create({ memberId: member.memberId });
 
       await expectRejection(
-        prisma.attendance.create({ data: { memberId: member.memberId } }),
+        prisma.orm.public.Attendance.create({ memberId: member.memberId }),
       );
       expect(await indexExists(DbConstraint.ATTENDANCE_ONE_OPEN_PER_MEMBER)).toBe(true);
     });
 
     it('permits a new visit once the previous one is closed', async () => {
       const member = await makeMember('1');
-      const first = await prisma.attendance.create({ data: { memberId: member.memberId } });
-      await prisma.attendance.update({
-        where: { id: first.id },
-        data: { checkedOutAt: new Date() },
+      const first = await prisma.orm.public.Attendance.create({ memberId: member.memberId });
+      await prisma.orm.public.Attendance.where({ id: first.id }).update({
+        checkedOutAt: ts(new Date()),
       });
 
       await expect(
-        prisma.attendance.create({ data: { memberId: member.memberId } }),
+        prisma.orm.public.Attendance.create({ memberId: member.memberId }),
       ).resolves.toBeDefined();
     });
   });
@@ -267,25 +296,21 @@ describeIfDatabase('database invariants', () => {
       const member = await makeMember('1');
       const sessionId = await makeSession();
 
-      await prisma.classEnrollment.create({
-        data: {
+      await prisma.orm.public.ClassEnrollments.create({
+        sessionId,
+        memberId: member.memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: false,
+        source: 'MEMBER',
+      });
+
+      await expectRejection(
+        prisma.orm.public.ClassEnrollments.create({
           sessionId,
           memberId: member.memberId,
           status: 'ACCEPTED',
           coveredByPlan: false,
           source: 'MEMBER',
-        },
-      });
-
-      await expectRejection(
-        prisma.classEnrollment.create({
-          data: {
-            sessionId,
-            memberId: member.memberId,
-            status: 'ACCEPTED',
-            coveredByPlan: false,
-            source: 'MEMBER',
-          },
         }),
       );
       expect(await indexExists(DbConstraint.ENROLLMENTS_ONE_LIVE_PER_MEMBER_SESSION)).toBe(true);
@@ -295,27 +320,23 @@ describeIfDatabase('database invariants', () => {
       const member = await makeMember('1');
       const sessionId = await makeSession();
 
-      const first = await prisma.classEnrollment.create({
-        data: {
-          sessionId,
-          memberId: member.memberId,
-          status: 'CANCELLED',
-          coveredByPlan: false,
-          source: 'MEMBER',
-          cancelledAt: new Date(),
-        },
+      const first = await prisma.orm.public.ClassEnrollments.create({
+        sessionId,
+        memberId: member.memberId,
+        status: 'CANCELLED',
+        coveredByPlan: false,
+        source: 'MEMBER',
+        cancelledAt: ts(new Date()),
       });
       expect(first.status).toBe('CANCELLED');
 
       await expect(
-        prisma.classEnrollment.create({
-          data: {
-            sessionId,
-            memberId: member.memberId,
-            status: 'ACCEPTED',
-            coveredByPlan: false,
-            source: 'MEMBER',
-          },
+        prisma.orm.public.ClassEnrollments.create({
+          sessionId,
+          memberId: member.memberId,
+          status: 'ACCEPTED',
+          coveredByPlan: false,
+          source: 'MEMBER',
         }),
       ).resolves.toBeDefined();
     });
@@ -330,35 +351,33 @@ describeIfDatabase('database invariants', () => {
       const member = await makeMember('1');
       const planId = await makePlan();
 
-      await prisma.subscription.create({
-        data: {
-          memberId: member.memberId,
-          planId,
-          planNameSnapshot: { en: 'P', ar: 'خ' },
-          priceAtPurchaseMinor: 5500n,
-          currencyAtPurchaseCode: 'USD',
-          durationDaysAtPurchase: 30,
-          entitlementSnapshot: { mode: 'NONE' },
-          status: 'ACTIVE',
-          startsAt: new Date(),
-          endsAt: new Date(Date.now() + 86_400_000 * 30),
-        },
+      await prisma.orm.public.Subscriptions.create({
+        memberId: member.memberId,
+        planId,
+        planNameSnapshot: { en: 'P', ar: 'خ' },
+        priceAtPurchaseMinor: 5500n,
+        currencyAtPurchaseCode: asVarchar<3>('USD'),
+        durationDaysAtPurchase: 30,
+        entitlementSnapshot: { mode: 'NONE' },
+        status: 'ACTIVE',
+        startsAt: ts(new Date()),
+        endsAt: ts(new Date(Date.now() + 86_400_000 * 30)),
+        updatedAt: ts(new Date()),
       });
 
       // The renewal is what a single "at most one open" index would have broken.
       await expect(
-        prisma.subscription.create({
-          data: {
-            memberId: member.memberId,
-            planId,
-            planNameSnapshot: { en: 'P', ar: 'خ' },
-            priceAtPurchaseMinor: 5500n,
-            currencyAtPurchaseCode: 'USD',
-            durationDaysAtPurchase: 30,
-            entitlementSnapshot: { mode: 'NONE' },
-            status: 'PENDING_PAYMENT',
-            isRenewal: true,
-          },
+        prisma.orm.public.Subscriptions.create({
+          memberId: member.memberId,
+          planId,
+          planNameSnapshot: { en: 'P', ar: 'خ' },
+          priceAtPurchaseMinor: 5500n,
+          currencyAtPurchaseCode: asVarchar<3>('USD'),
+          durationDaysAtPurchase: 30,
+          entitlementSnapshot: { mode: 'NONE' },
+          status: 'PENDING_PAYMENT',
+          isRenewal: true,
+          updatedAt: ts(new Date()),
         }),
       ).resolves.toBeDefined();
     });
@@ -372,15 +391,23 @@ describeIfDatabase('database invariants', () => {
         planId,
         planNameSnapshot: { en: 'P', ar: 'خ' },
         priceAtPurchaseMinor: 5500n,
-        currencyAtPurchaseCode: 'USD',
+        currencyAtPurchaseCode: asVarchar<3>('USD'),
         durationDaysAtPurchase: 30,
         entitlementSnapshot: { mode: 'NONE' },
       };
 
-      await prisma.subscription.create({ data: { ...base, status: 'ACTIVE' } });
+      await prisma.orm.public.Subscriptions.create({
+        ...base,
+        status: 'ACTIVE',
+        updatedAt: ts(new Date()),
+      });
 
       await expectRejection(
-        prisma.subscription.create({ data: { ...base, status: 'ACTIVE' } }),
+        prisma.orm.public.Subscriptions.create({
+          ...base,
+          status: 'ACTIVE',
+          updatedAt: ts(new Date()),
+        }),
       );
       expect(await indexExists(DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER)).toBe(true);
     });
@@ -394,15 +421,23 @@ describeIfDatabase('database invariants', () => {
         planId,
         planNameSnapshot: { en: 'P', ar: 'خ' },
         priceAtPurchaseMinor: 5500n,
-        currencyAtPurchaseCode: 'USD',
+        currencyAtPurchaseCode: asVarchar<3>('USD'),
         durationDaysAtPurchase: 30,
         entitlementSnapshot: { mode: 'NONE' },
       };
 
-      await prisma.subscription.create({ data: { ...base, status: 'PENDING_PAYMENT' } });
+      await prisma.orm.public.Subscriptions.create({
+        ...base,
+        status: 'PENDING_PAYMENT',
+        updatedAt: ts(new Date()),
+      });
 
       await expectRejection(
-        prisma.subscription.create({ data: { ...base, status: 'PENDING_APPROVAL' } }),
+        prisma.orm.public.Subscriptions.create({
+          ...base,
+          status: 'PENDING_APPROVAL',
+          updatedAt: ts(new Date()),
+        }),
       );
       expect(await indexExists(DbConstraint.SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER)).toBe(true);
     });
@@ -414,13 +449,19 @@ describeIfDatabase('database invariants', () => {
 
   describe('opening schedules', () => {
     it('refuses a second active schedule', async () => {
-      await prisma.openingSchedule.create({
-        data: { name: { en: 'Regular', ar: 'عادي' }, isActive: true, status: 'PUBLISHED' },
+      await prisma.orm.public.OpeningSchedules.create({
+        name: { en: 'Regular', ar: 'عادي' },
+        isActive: true,
+        status: 'PUBLISHED',
+        updatedAt: ts(new Date()),
       });
 
       await expectRejection(
-        prisma.openingSchedule.create({
-          data: { name: { en: 'Summer', ar: 'صيف' }, isActive: true, status: 'PUBLISHED' },
+        prisma.orm.public.OpeningSchedules.create({
+          name: { en: 'Summer', ar: 'صيف' },
+          isActive: true,
+          status: 'PUBLISHED',
+          updatedAt: ts(new Date()),
         }),
       );
       expect(await indexExists(DbConstraint.OPENING_SCHEDULES_SINGLE_ACTIVE)).toBe(true);
@@ -443,15 +484,15 @@ describeIfDatabase('database invariants', () => {
       const b = await makeMember('2');
       expect(a.memberId).not.toBe(b.memberId);
 
-      await prisma.user.update({
-        where: { id: a.userId },
-        data: { email: 'x@example.com', emailNormalized: 'x@example.com' },
+      await prisma.orm.public.Users.where({ id: a.userId }).update({
+        email: asVarchar<254>('x@example.com'),
+        emailNormalized: asVarchar<254>('x@example.com'),
       });
 
       await expectRejection(
-        prisma.user.update({
-          where: { id: b.userId },
-          data: { email: 'X@example.com', emailNormalized: 'x@example.com' },
+        prisma.orm.public.Users.where({ id: b.userId }).update({
+          email: asVarchar<254>('X@example.com'),
+          emailNormalized: asVarchar<254>('x@example.com'),
         }),
       );
       expect(await indexExists(DbConstraint.USERS_EMAIL_NORMALIZED_KEY)).toBe(true);
@@ -466,30 +507,28 @@ describeIfDatabase('database invariants', () => {
     it('refuses a payment whose purpose does not match its link', async () => {
       const member = await makeMember('1');
       const planId = await makePlan();
-      const subscription = await prisma.subscription.create({
-        data: {
-          memberId: member.memberId,
-          planId,
-          planNameSnapshot: { en: 'P', ar: 'خ' },
-          priceAtPurchaseMinor: 5500n,
-          currencyAtPurchaseCode: 'USD',
-          durationDaysAtPurchase: 30,
-          entitlementSnapshot: { mode: 'NONE' },
-          status: 'PENDING_PAYMENT',
-        },
+      const subscription = await prisma.orm.public.Subscriptions.create({
+        memberId: member.memberId,
+        planId,
+        planNameSnapshot: { en: 'P', ar: 'خ' },
+        priceAtPurchaseMinor: 5500n,
+        currencyAtPurchaseCode: asVarchar<3>('USD'),
+        durationDaysAtPurchase: 30,
+        entitlementSnapshot: { mode: 'NONE' },
+        status: 'PENDING_PAYMENT',
+        updatedAt: ts(new Date()),
       });
 
       // purpose = CLASS but linked to a subscription: contradictory.
       await expectRejection(
-        prisma.payment.create({
-          data: {
-            memberId: member.memberId,
-            purpose: 'CLASS',
-            status: 'REQUIRED',
-            amountMinor: 5500n,
-            currencyCode: 'USD',
-            subscriptionId: subscription.id,
-          },
+        prisma.orm.public.Payments.create({
+          memberId: member.memberId,
+          purpose: 'CLASS',
+          status: 'REQUIRED',
+          amountMinor: 5500n,
+          currencyCode: asVarchar<3>('USD'),
+          subscriptionId: subscription.id,
+          updatedAt: ts(new Date()),
         }),
       );
     });
@@ -497,26 +536,23 @@ describeIfDatabase('database invariants', () => {
     it('refuses a membership for both a subscription and an enrolment', async () => {
       const member = await makeMember('1');
       const sessionId = await makeSession();
-      const enrollment = await prisma.classEnrollment.create({
-        data: {
-          sessionId,
-          memberId: member.memberId,
-          status: 'ACCEPTED',
-          coveredByPlan: false,
-          source: 'MEMBER',
-        },
+      const enrollment = await prisma.orm.public.ClassEnrollments.create({
+        sessionId,
+        memberId: member.memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: false,
+        source: 'MEMBER',
       });
 
       await expectRejection(
-        prisma.payment.create({
-          data: {
-            memberId: member.memberId,
-            purpose: 'MEMBERSHIP',
-            status: 'REQUIRED',
-            amountMinor: 5500n,
-            currencyCode: 'USD',
-            enrollmentId: enrollment.id,
-          },
+        prisma.orm.public.Payments.create({
+          memberId: member.memberId,
+          purpose: 'MEMBERSHIP',
+          status: 'REQUIRED',
+          amountMinor: 5500n,
+          currencyCode: asVarchar<3>('USD'),
+          enrollmentId: enrollment.id,
+          updatedAt: ts(new Date()),
         }),
       );
     });
@@ -524,14 +560,13 @@ describeIfDatabase('database invariants', () => {
     it('refuses a negative amount', async () => {
       const member = await makeMember('1');
       await expectRejection(
-        prisma.payment.create({
-          data: {
-            memberId: member.memberId,
-            purpose: 'CLASS',
-            status: 'REQUIRED',
-            amountMinor: -1n,
-            currencyCode: 'USD',
-          },
+        prisma.orm.public.Payments.create({
+          memberId: member.memberId,
+          purpose: 'CLASS',
+          status: 'REQUIRED',
+          amountMinor: -1n,
+          currencyCode: asVarchar<3>('USD'),
+          updatedAt: ts(new Date()),
         }),
       );
     });
@@ -551,14 +586,12 @@ describeIfDatabase('database invariants', () => {
     it('refuses a second obligation for the same place', async () => {
       const member = await makeMember('1');
       const sessionId = await makeSession();
-      const enrollment = await prisma.classEnrollment.create({
-        data: {
-          sessionId,
-          memberId: member.memberId,
-          status: 'ACCEPTED',
-          coveredByPlan: false,
-          source: 'MEMBER',
-        },
+      const enrollment = await prisma.orm.public.ClassEnrollments.create({
+        sessionId,
+        memberId: member.memberId,
+        status: 'ACCEPTED',
+        coveredByPlan: false,
+        source: 'MEMBER',
       });
 
       const obligation = {
@@ -566,13 +599,14 @@ describeIfDatabase('database invariants', () => {
         purpose: 'CLASS' as const,
         status: 'REQUIRED' as const,
         amountMinor: 5500n,
-        currencyCode: 'USD',
+        currencyCode: asVarchar<3>('USD'),
         enrollmentId: enrollment.id,
+        updatedAt: ts(new Date()),
       };
 
-      await prisma.payment.create({ data: obligation });
+      await prisma.orm.public.Payments.create(obligation);
 
-      await expectRejection(prisma.payment.create({ data: obligation }));
+      await expectRejection(prisma.orm.public.Payments.create(obligation));
       expect(await indexExists(DbConstraint.PAYMENTS_ONE_PER_ENROLLMENT)).toBe(true);
     });
 
@@ -584,112 +618,118 @@ describeIfDatabase('database invariants', () => {
         planId,
         planNameSnapshot: { en: 'P', ar: 'خ' },
         priceAtPurchaseMinor: 5500n,
-        currencyAtPurchaseCode: 'USD',
+        currencyAtPurchaseCode: asVarchar<3>('USD'),
         durationDaysAtPurchase: 30,
         entitlementSnapshot: { mode: 'NONE' },
       };
 
       // Two consecutive memberships: two obligations, both with a NULL
       // enrollment_id. A plain unique index would have refused the second.
-      const first = await prisma.subscription.create({
-        data: { ...snapshot, status: 'EXPIRED' },
+      const first = await prisma.orm.public.Subscriptions.create({
+        ...snapshot,
+        status: 'EXPIRED',
+        updatedAt: ts(new Date()),
       });
-      const second = await prisma.subscription.create({
-        data: { ...snapshot, status: 'PENDING_PAYMENT' },
+      const second = await prisma.orm.public.Subscriptions.create({
+        ...snapshot,
+        status: 'PENDING_PAYMENT',
+        updatedAt: ts(new Date()),
       });
 
       for (const subscriptionId of [first.id, second.id]) {
-        await prisma.payment.create({
-          data: {
-            memberId: member.memberId,
-            purpose: 'MEMBERSHIP',
-            status: 'REQUIRED',
-            amountMinor: 5500n,
-            currencyCode: 'USD',
-            subscriptionId,
-          },
+        await prisma.orm.public.Payments.create({
+          memberId: member.memberId,
+          purpose: 'MEMBERSHIP',
+          status: 'REQUIRED',
+          amountMinor: 5500n,
+          currencyCode: asVarchar<3>('USD'),
+          subscriptionId,
+          updatedAt: ts(new Date()),
         });
       }
 
-      expect(await prisma.payment.count({ where: { memberId: member.memberId } })).toBe(2);
+      const { n: paymentCount } = await prisma.orm.public.Payments
+        .where({ memberId: member.memberId })
+        .aggregate((aggregate) => ({ n: aggregate.count() }));
+      expect(paymentCount).toBe(2);
     });
 
     it('refuses both a birth date and a birth year', async () => {
       const member = await makeMember('1');
       await expectRejection(
-        prisma.member.update({
-          where: { id: member.memberId },
-          data: { birthDate: new Date('1994-03-17'), birthYear: 1994 },
+        prisma.orm.public.Members.where({ id: member.memberId }).update({
+          birthDate: '1994-03-17',
+          birthYear: 1994,
         }),
       );
     });
 
     it('refuses a class whose minimum exceeds its maximum', async () => {
       await expectRejection(
-        prisma.classSession.create({
-          data: {
-            title: { en: 'T', ar: 'ح' },
-            description: { en: 'd', ar: 'و' },
-            coachLabel: { en: 'C', ar: 'م' },
-            startsAt: new Date(Date.now() + 86_400_000),
-            durationMinutes: 60,
-            enrollmentDeadline: new Date(Date.now() + 3600_000),
-            minParticipants: 10,
-            maxParticipants: 5,
-            status: 'DRAFT',
-            priceMinor: 0n,
-            currencyCode: 'LBP',
-          },
+        prisma.orm.public.ClassSessions.create({
+          title: { en: 'T', ar: 'ح' },
+          description: { en: 'd', ar: 'و' },
+          coachLabel: { en: 'C', ar: 'م' },
+          startsAt: ts(new Date(Date.now() + 86_400_000)),
+          durationMinutes: 60,
+          enrollmentDeadline: ts(new Date(Date.now() + 3600_000)),
+          minParticipants: 10,
+          maxParticipants: 5,
+          status: 'DRAFT',
+          priceMinor: 0n,
+          currencyCode: asVarchar<3>('LBP'),
+          updatedAt: ts(new Date()),
         }),
       );
     });
 
     it('refuses an opening period that closes before it opens', async () => {
-      const schedule = await prisma.openingSchedule.create({
-        data: { name: { en: 'S', ar: 'ج' }, isActive: false, status: 'DRAFT' },
+      const schedule = await prisma.orm.public.OpeningSchedules.create({
+        name: { en: 'S', ar: 'ج' },
+        isActive: false,
+        status: 'DRAFT',
+        updatedAt: ts(new Date()),
       });
-      const day = await prisma.openingDay.create({
-        data: { scheduleId: schedule.id, weekday: 'MON', closed: false },
+      const day = await prisma.orm.public.OpeningDays.create({
+        scheduleId: schedule.id,
+        weekday: 'MON',
+        closed: false,
       });
 
       await expectRejection(
-        prisma.openingPeriod.create({
-          data: {
-            dayId: day.id,
-            opensAt: new Date('1970-01-01T21:00:00Z'),
-            closesAt: new Date('1970-01-01T08:00:00Z'),
-          },
+        prisma.orm.public.OpeningPeriods.create({
+          dayId: day.id,
+          opensAt: asTimestamp<TimeString<0>>('21:00:00'),
+          closesAt: asTimestamp<TimeString<0>>('08:00:00'),
         }),
       );
     });
 
     it('refuses an empty localised name', async () => {
       await expectRejection(
-        prisma.membershipPlan.create({
-          data: {
-            name: { en: 'Plan', ar: '' },
-            description: { en: 'd', ar: 'و' },
-            period: 'MONTHLY',
-            durationDays: 30,
-            priceMinor: 100n,
-            currencyCode: 'USD',
-            benefits: [],
-            limitations: [],
-            status: 'DRAFT',
-          },
+        prisma.orm.public.MembershipPlans.create({
+          name: { en: 'Plan', ar: '' },
+          description: { en: 'd', ar: 'و' },
+          period: 'MONTHLY',
+          durationDays: 30,
+          priceMinor: 100n,
+          currencyCode: asVarchar<3>('USD'),
+          benefits: [],
+          limitations: [],
+          status: 'DRAFT',
+          updatedAt: ts(new Date()),
         }),
       );
     });
 
     it('refuses a published content section with no published payload', async () => {
       await expectRejection(
-        prisma.contentSection.create({
-          data: {
-            key: 'HERO',
-            draft: { a: 1 },
-            published: Prisma.DbNull,
-            status: 'PUBLISHED',
-          },
+        prisma.orm.public.ContentSections.create({
+          key: 'HERO',
+          draft: { a: 1 },
+          published: null,
+          status: 'PUBLISHED',
+          updatedAt: ts(new Date()),
         }),
       );
     });
@@ -701,22 +741,25 @@ describeIfDatabase('database invariants', () => {
 
   describe('audit log', () => {
     it('refuses an update', async () => {
-      const entry = await prisma.auditLog.create({
-        data: { action: 'SIGN_IN', entity: 'SECURITY', subject: 'test' },
+      const entry = await prisma.orm.public.AuditLog.create({
+        action: 'SIGN_IN',
+        entity: 'SECURITY',
+        subject: asVarchar<255>('test'),
       });
       await expectRejection(
-        prisma.auditLog.update({
-          where: { id: entry.id },
-          data: { subject: 'tampered' },
+        prisma.orm.public.AuditLog.where({ id: entry.id }).update({
+          subject: asVarchar<255>('tampered'),
         }),
       );
     });
 
     it('refuses a delete', async () => {
-      const entry = await prisma.auditLog.create({
-        data: { action: 'SIGN_IN', entity: 'SECURITY', subject: 'test' },
+      const entry = await prisma.orm.public.AuditLog.create({
+        action: 'SIGN_IN',
+        entity: 'SECURITY',
+        subject: asVarchar<255>('test'),
       });
-      await expectRejection(prisma.auditLog.delete({ where: { id: entry.id } }));
+      await expectRejection(prisma.orm.public.AuditLog.where({ id: entry.id }).delete());
     });
   });
 
@@ -727,15 +770,19 @@ describeIfDatabase('database invariants', () => {
   describe('weight entries', () => {
     it('refuses two readings on the same day', async () => {
       const member = await makeMember('1');
-      const date = new Date('2026-10-01');
+      const date = '2026-10-01';
 
-      await prisma.weightEntry.create({
-        data: { memberId: member.memberId, date, weightKg: 62 },
+      await prisma.orm.public.WeightEntries.create({
+        memberId: member.memberId,
+        date,
+        weightKg: asNumeric<5, 2>('62.00'),
       });
 
       await expectRejection(
-        prisma.weightEntry.create({
-          data: { memberId: member.memberId, date, weightKg: 61 },
+        prisma.orm.public.WeightEntries.create({
+          memberId: member.memberId,
+          date,
+          weightKg: asNumeric<5, 2>('61.00'),
         }),
       );
       expect(await indexExists(DbConstraint.WEIGHT_ENTRIES_MEMBER_DATE_KEY)).toBe(true);

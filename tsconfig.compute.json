@@ -1,0 +1,27 @@
+{
+  "//": [
+    "Typecheck configuration for the Prisma Compute layer only.",
+    "",
+    "These files are ESM and import ESM-only packages (@prisma/composer,",
+    "@prisma/composer-prisma-cloud), while the application itself compiles to",
+    "CommonJS. They are therefore typechecked separately rather than pretending",
+    "to share a module system with the Nest app.",
+    "",
+    "`allowImportingTsExtensions` is what the Composer authoring guide asks for:",
+    "relative imports inside the entry graph carry an explicit `.ts` extension,",
+    "because that form resolves in every tool that reads the graph. That option",
+    "requires `noEmit`, which is fine — the bundle is produced by `bun build`,",
+    "not by tsc."
+  ],
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "declaration": false,
+    "incremental": false,
+    "types": ["node"]
+  },
+  "include": ["compute/**/*.ts", "prisma.config.ts"]
+}

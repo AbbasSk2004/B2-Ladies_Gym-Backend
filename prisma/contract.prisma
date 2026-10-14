@@ -1,0 +1,892 @@
+// use prisma-8
+// Contract inferred from the live database schema. Edit as needed, then run `prisma contract emit`.
+
+namespace public {
+  model Currencies {
+    code             VarChar(3)            @id(map: "currencies_pkey")
+    exponent         Int
+    unitsPerUsd      Numeric(18, 6)?       @map("units_per_usd")
+    rateAsOf         TimestamptzString(6)? @map("rate_as_of")
+    updatedAt        TimestamptzString(6) @map("updated_at")
+    classSessions    ClassSessions[]
+    membershipPlans  MembershipPlans[]
+    payments         Payments[]
+    subscriptions    Subscriptions[]
+    trainingPackages TrainingPackages[]
+
+    @@check(expression: "((exponent >= 0) AND (exponent <= 4))", map: "currencies_exponent_range")
+    @@map("currencies")
+  }
+
+  model ClassSessions {
+    id                 Uuid                        @id(map: "class_sessions_pkey") @default(uuid(7))
+    title              Jsonb
+    description        Jsonb
+    coachLabel         Jsonb                       @map("coach_label")
+    location           Jsonb?
+    startsAt           TimestamptzString(6)        @map("starts_at")
+    durationMinutes    Int                         @map("duration_minutes")
+    enrollmentDeadline TimestamptzString(6)        @map("enrollment_deadline")
+    minParticipants    Int                         @map("min_participants")
+    maxParticipants    Int                         @map("max_participants")
+    status             pg.enum(ClassSessionStatus) @default("DRAFT")
+    priceMinor         BigInt                      @map("price_minor")
+    currencyCode       VarChar(3)                  @map("currency_code")
+    notes              String?
+    createdAt          TimestamptzString(6)        @default(now()) @map("created_at")
+    updatedAt          TimestamptzString(6)        @map("updated_at")
+    cancelledAt        TimestamptzString(6)?       @map("cancelled_at")
+    completedAt        TimestamptzString(6)?       @map("completed_at")
+    attendances        Attendance[]
+    classEnrollments   ClassEnrollments[]
+    currencies         Currencies                  @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "class_sessions_currency_code_fkey", index: false)
+
+    @@index([startsAt], map: "class_sessions_starts_at_idx")
+    @@index([status, startsAt], map: "class_sessions_status_starts_at_idx")
+    @@check(expression: "((min_participants >= 1) AND (max_participants >= min_participants))", map: "class_sessions_capacity_valid")
+    @@check(expression: "(enrollment_deadline <= starts_at)", map: "class_sessions_deadline_before_start")
+    @@check(expression: "(duration_minutes > 0)", map: "class_sessions_duration_positive")
+    @@check(expression: "(price_minor >= 0)", map: "class_sessions_price_non_negative")
+    @@check(expression: "((jsonb_typeof(title) = 'object'::text) AND (title ? 'en'::text) AND (title ? 'ar'::text) AND (length(btrim((title ->> 'en'::text))) > 0) AND (length(btrim((title ->> 'ar'::text))) > 0))", map: "class_sessions_title_localized")
+    @@map("class_sessions")
+  }
+
+  model Users {
+    id                                 Uuid                 @id(map: "users_pkey") @default(uuid(7))
+    role                               pg.enum(UserRole)
+    firstName                          VarChar(80)          @map("first_name")
+    fatherName                         VarChar(80)          @map("father_name")
+    familyName                         VarChar(80)          @map("family_name")
+    displayName                        VarChar(160)?        @map("display_name")
+    email                              VarChar(254)?
+    emailNormalized                    VarChar(254)?        @map("email_normalized")
+    phone                              VarChar(32)
+    phoneNormalized                    VarChar(20)          @map("phone_normalized")
+    status                             pg.enum(UserStatus)  @default("ACTIVE")
+    createdAt                          TimestamptzString(6) @default(now()) @map("created_at")
+    updatedAt                          TimestamptzString(6) @map("updated_at")
+    attendances                        Attendance[]
+    auditLogs                          AuditLog[]
+    contentSections                    ContentSections[]
+    credentials                        Credentials?
+    members                            Members?
+    passwordResetCodes                 PasswordResetCodes[]
+    payments                           Payments[]
+    sessions                           Sessions[]
+    subscriptions                      Subscriptions[]
+    lockerAssignments                  LockerAssignments[]  @relation(name: "locker_assignments_assigned_by_id_fkey")
+    lockerAssignmentsLockerAssignments LockerAssignments[]  @relation(name: "locker_assignments_released_by_id_fkey")
+
+    @@index(expression: "lower(display_name::text)", map: "users_display_name_trgm_idx", where: "(display_name IS NOT NULL)", type: "gin")
+    @@index([emailNormalized], map: "users_email_normalized_key", unique: true)
+    @@index([familyName, firstName], map: "users_family_name_first_name_idx")
+    @@index(expression: "lower((((first_name::text || ' '::text) || father_name::text) || ' '::text) || family_name::text)", map: "users_name_trgm_idx", type: "gin")
+    @@index([phoneNormalized], map: "users_phone_normalized_key", unique: true)
+    @@index([phoneNormalized], map: "users_phone_normalized_prefix_idx")
+    @@index([role, status], map: "users_role_status_idx")
+    @@map("users")
+  }
+
+  model Members {
+    id                Uuid                  @id(map: "members_pkey") @default(uuid(7))
+    userId            Uuid                  @map("user_id")
+    memberSince       TimestamptzString(6)  @default(now()) @map("member_since")
+    birthDate         DateString?           @map("birth_date")
+    birthYear         SmallInt?             @map("birth_year")
+    goalWeightKg      Numeric(5, 2)?        @map("goal_weight_kg")
+    emergencyContact  VarChar(32)?          @map("emergency_contact")
+    note              String?
+    archivedAt        TimestamptzString(6)? @map("archived_at")
+    createdAt         TimestamptzString(6)  @default(now()) @map("created_at")
+    updatedAt         TimestamptzString(6)  @map("updated_at")
+    attendances       Attendance[]
+    classEnrollments  ClassEnrollments[]
+    lockerAssignments LockerAssignments[]
+    notifications     Notifications[]
+    payments          Payments[]
+    subscriptions     Subscriptions[]
+    weightEntries     WeightEntries[]
+    workoutPlans      WorkoutPlans?
+    user              Users                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "members_user_id_fkey")
+
+    @@index([archivedAt], map: "members_archived_at_idx")
+    @@index([userId], map: "members_user_id_key", unique: true)
+    @@check(expression: "((birth_date IS NULL) OR (birth_year IS NULL))", map: "members_birth_date_xor_year")
+    @@check(expression: "((birth_year IS NULL) OR ((birth_year >= 1900) AND (birth_year <= 2100)))", map: "members_birth_year_range")
+    @@check(expression: "((goal_weight_kg IS NULL) OR ((goal_weight_kg > (0)::numeric) AND (goal_weight_kg < (400)::numeric)))", map: "members_goal_weight_range")
+    @@map("members")
+  }
+
+  model Attendance {
+    id                Uuid                  @id(map: "attendance_pkey") @default(uuid(7))
+    memberId          Uuid                  @map("member_id")
+    checkedInAt       TimestamptzString(6)  @default(now()) @map("checked_in_at")
+    checkedOutAt      TimestamptzString(6)? @map("checked_out_at")
+    classSessionId    Uuid?                 @map("class_session_id")
+    recordedById      Uuid?                 @map("recorded_by_id")
+    forcedCheckout    Boolean               @default(false) @map("forced_checkout")
+    lockerAssignments LockerAssignments[]
+    classSession      ClassSessions?        @relation(fields: [classSessionId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_class_session_id_fkey")
+    member            Members               @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "attendance_member_id_fkey", index: "attendance_member_id_checked_in_at_idx")
+    recordedBy        Users?                @relation(fields: [recordedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_recorded_by_id_fkey", index: false)
+
+    @@index([checkedInAt, id], map: "attendance_checked_in_at_id_idx")
+    @@index([classSessionId], map: "attendance_class_session_id_idx")
+    @@index([memberId, checkedInAt], map: "attendance_member_id_checked_in_at_idx")
+    @@index([memberId], map: "attendance_one_open_per_member", where: "(checked_out_at IS NULL)", unique: true)
+    @@map("attendance")
+  }
+
+  model AuditLog {
+    id         Uuid                 @id(map: "audit_log_pkey") @default(uuid(7))
+    actorId    Uuid?                @map("actor_id")
+    actorRole  pg.enum(UserRole)?   @map("actor_role")
+    actorLabel VarChar(254)?        @map("actor_label")
+    action     pg.enum(AuditAction)
+    entity     pg.enum(AuditEntity)
+    entityId   Uuid?                @map("entity_id")
+    subject    VarChar(255)?
+    at         TimestamptzString(6) @default(now())
+    ip         VarChar(45)?
+    userAgent  VarChar(512)?        @map("user_agent")
+    metadata   Jsonb?
+    actor      Users?               @relation(fields: [actorId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "audit_log_actor_id_fkey", index: "audit_log_actor_id_at_idx")
+
+    @@index([action, at], map: "audit_log_action_at_idx")
+    @@index([actorId, at], map: "audit_log_actor_id_at_idx")
+    @@index([at, id], map: "audit_log_at_id_idx")
+    @@index([entity, entityId, at], map: "audit_log_entity_entity_id_at_idx")
+    @@map("audit_log")
+  }
+
+  model ClassEnrollments {
+    id            Uuid                      @id(map: "class_enrollments_pkey") @default(uuid(7))
+    sessionId     Uuid                      @map("session_id")
+    memberId      Uuid                      @map("member_id")
+    status        pg.enum(EnrollmentStatus)
+    coveredByPlan Boolean                   @map("covered_by_plan")
+    source        pg.enum(EnrollmentSource)
+    requestedAt   TimestamptzString(6)      @default(now()) @map("requested_at")
+    approvedAt    TimestamptzString(6)?     @map("approved_at")
+    confirmedAt   TimestamptzString(6)?     @map("confirmed_at")
+    cancelledAt   TimestamptzString(6)?     @map("cancelled_at")
+    payments      Payments[]
+    member        Members                   @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "class_enrollments_member_id_fkey", index: "class_enrollments_member_id_requested_at_idx")
+    session       ClassSessions             @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "class_enrollments_session_id_fkey", index: "class_enrollments_session_id_status_idx")
+
+    @@index([memberId, requestedAt], map: "class_enrollments_member_id_requested_at_idx")
+    @@index([sessionId, status], map: "class_enrollments_session_id_status_idx")
+    @@index([sessionId, memberId], map: "enrollments_one_live_per_member_session", where: "(status <> 'CANCELLED'::\"EnrollmentStatus\")", unique: true)
+    @@map("class_enrollments")
+  }
+
+  model ContentSections {
+    key         pg.enum(ContentSectionKey) @id(map: "content_sections_pkey")
+    draft       Jsonb
+    published   Jsonb?
+    status      pg.enum(SectionStatus)     @default("DRAFT")
+    updatedAt   TimestamptzString(6)       @map("updated_at")
+    publishedAt TimestamptzString(6)?      @map("published_at")
+    updatedById Uuid?                      @map("updated_by_id")
+    updatedBy   Users?                     @relation(fields: [updatedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "content_sections_updated_by_id_fkey", index: false)
+
+    @@index([status], map: "content_sections_status_idx")
+    @@check(expression: "((status <> 'PUBLISHED'::\"SectionStatus\") OR (published IS NOT NULL))", map: "content_sections_published_requires_payload")
+    @@map("content_sections")
+  }
+
+  model Credentials {
+    userId             Uuid                  @id(map: "credentials_pkey") @map("user_id")
+    passwordHash       VarChar(255)          @map("password_hash")
+    algo               VarChar(32)           @default("argon2id")
+    params             Jsonb?
+    mustChangePassword Boolean               @default(false) @map("must_change_password")
+    passwordChangedAt  TimestamptzString(6)? @map("password_changed_at")
+    createdAt          TimestamptzString(6)  @default(now()) @map("created_at")
+    updatedAt          TimestamptzString(6)  @map("updated_at")
+    user               Users                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "credentials_user_id_fkey")
+
+    @@map("credentials")
+  }
+
+  model WorkoutPlans {
+    id          Uuid                 @id(map: "workout_plans_pkey") @default(uuid(7))
+    memberId    Uuid                 @map("member_id")
+    name        VarChar(120)
+    createdAt   TimestamptzString(6) @default(now()) @map("created_at")
+    updatedAt   TimestamptzString(6) @map("updated_at")
+    workoutDays WorkoutDays[]
+    member      Members              @relation(fields: [memberId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "workout_plans_member_id_fkey")
+
+    @@index([memberId], map: "workout_plans_member_id_key", unique: true)
+    @@map("workout_plans")
+  }
+
+  model WorkoutDays {
+    id        Uuid             @id(map: "workout_days_pkey") @default(uuid(7))
+    planId    Uuid             @map("plan_id")
+    weekday   pg.enum(Weekday)
+    title     VarChar(120)
+    position  Int              @default(0)
+    exercises Exercises[]
+    plan      WorkoutPlans     @relation(fields: [planId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "workout_days_plan_id_fkey", index: "workout_days_plan_id_position_idx")
+
+    @@index([planId, position], map: "workout_days_plan_id_position_idx")
+    @@map("workout_days")
+  }
+
+  model Exercises {
+    id       Uuid           @id(map: "exercises_pkey") @default(uuid(7))
+    dayId    Uuid           @map("day_id")
+    name     VarChar(160)
+    sets     Int
+    reps     Int
+    weightKg Numeric(6, 2)? @map("weight_kg")
+    notes    String?
+    position Int            @default(0)
+    day      WorkoutDays    @relation(fields: [dayId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "exercises_day_id_fkey", index: "exercises_day_id_position_idx")
+
+    @@index([dayId, position], map: "exercises_day_id_position_idx")
+    @@check(expression: "(\"position\" >= 0)", map: "exercises_position_non_negative")
+    @@check(expression: "(reps > 0)", map: "exercises_reps_positive")
+    @@check(expression: "(sets > 0)", map: "exercises_sets_positive")
+    @@check(expression: "((weight_kg IS NULL) OR (weight_kg >= (0)::numeric))", map: "exercises_weight_non_negative")
+    @@map("exercises")
+  }
+
+  model Faqs {
+    id        Uuid                   @id(map: "faqs_pkey") @default(uuid(7))
+    question  Jsonb
+    answer    Jsonb
+    status    pg.enum(ContentStatus) @default("DRAFT")
+    position  Int                    @default(0)
+    createdAt TimestamptzString(6)   @default(now()) @map("created_at")
+    updatedAt TimestamptzString(6)   @map("updated_at")
+
+    @@index([status, position], map: "faqs_status_position_idx")
+    @@check(expression: "((jsonb_typeof(question) = 'object'::text) AND (question ? 'en'::text) AND (question ? 'ar'::text) AND (length(btrim((question ->> 'en'::text))) > 0) AND (length(btrim((question ->> 'ar'::text))) > 0))", map: "faqs_question_localized")
+    @@map("faqs")
+  }
+
+  model JobLocks {
+    lockKey    Int                  @id(map: "job_locks_pkey") @map("lock_key")
+    holder     Uuid
+    acquiredAt TimestamptzString(6) @default(now()) @map("acquired_at")
+    expiresAt  TimestamptzString(6) @map("expires_at")
+
+    @@index([expiresAt], map: "job_locks_expires_at_idx")
+    @@map("job_locks")
+  }
+
+  model LockerKeys {
+    id                Uuid                 @id(map: "locker_keys_pkey") @default(uuid(7))
+    label             VarChar(32)
+    state             pg.enum(LockerState) @default("AVAILABLE")
+    note              VarChar(255)?
+    createdAt         TimestamptzString(6) @default(now()) @map("created_at")
+    updatedAt         TimestamptzString(6) @map("updated_at")
+    lockerAssignments LockerAssignments[]
+
+    @@index([label], map: "locker_keys_label_key", unique: true)
+    @@index([state], map: "locker_keys_state_idx")
+    @@map("locker_keys")
+  }
+
+  model LockerAssignments {
+    id           Uuid                  @id(map: "locker_assignments_pkey") @default(uuid(7))
+    lockerKeyId  Uuid                  @map("locker_key_id")
+    memberId     Uuid                  @map("member_id")
+    attendanceId Uuid                  @map("attendance_id")
+    assignedAt   TimestamptzString(6)  @default(now()) @map("assigned_at")
+    assignedById Uuid?                 @map("assigned_by_id")
+    releasedAt   TimestamptzString(6)? @map("released_at")
+    releasedById Uuid?                 @map("released_by_id")
+    assignedBy   Users?                @relation(name: "locker_assignments_assigned_by_id_fkey", fields: [assignedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "locker_assignments_assigned_by_id_fkey", index: false)
+    attendance   Attendance            @relation(fields: [attendanceId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "locker_assignments_attendance_id_fkey")
+    lockerKey    LockerKeys            @relation(fields: [lockerKeyId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "locker_assignments_locker_key_id_fkey", index: false)
+    member       Members               @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "locker_assignments_member_id_fkey", index: "locker_assignments_member_id_assigned_at_idx")
+    releasedBy   Users?                @relation(name: "locker_assignments_released_by_id_fkey", fields: [releasedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "locker_assignments_released_by_id_fkey", index: false)
+
+    @@index([attendanceId], map: "locker_assignments_attendance_id_idx")
+    @@index([memberId, assignedAt], map: "locker_assignments_member_id_assigned_at_idx")
+    @@index([lockerKeyId], map: "locker_assignments_one_open_per_key", where: "(released_at IS NULL)", unique: true)
+    @@index([releasedAt], map: "locker_assignments_released_at_idx")
+    @@map("locker_assignments")
+  }
+
+  model MembershipPlans {
+    id                   Uuid                      @id(map: "membership_plans_pkey") @default(uuid(7))
+    name                 Jsonb
+    description          Jsonb
+    period               pg.enum(MembershipPeriod)
+    durationDays         Int                       @map("duration_days")
+    priceMinor           BigInt                    @map("price_minor")
+    currencyCode         VarChar(3)                @map("currency_code")
+    usdEquivalentDisplay Numeric(12, 2)?           @map("usd_equivalent_display")
+    entitlementMode      pg.enum(EntitlementMode)  @default("NONE") @map("entitlement_mode")
+    includedPerCycle     Int?                      @map("included_per_cycle")
+    perClassPriceMinor   BigInt?                   @map("per_class_price_minor")
+    benefits             Jsonb
+    limitations          Jsonb
+    featured             Boolean                   @default(false)
+    status               pg.enum(ContentStatus)    @default("DRAFT")
+    position             Int                       @default(0)
+    createdAt            TimestamptzString(6)      @default(now()) @map("created_at")
+    updatedAt            TimestamptzString(6)      @map("updated_at")
+    publishedAt          TimestamptzString(6)?     @map("published_at")
+    billingPeriod        Jsonb                     @default(json`{}`) @map("billing_period")
+    subscriptions        Subscriptions[]
+    currencies           Currencies                @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "membership_plans_currency_code_fkey", index: false)
+
+    @@index([status, position], map: "membership_plans_status_position_idx")
+    @@check(expression: "(jsonb_typeof(billing_period) = 'object'::text)", map: "membership_plans_billing_period_shape")
+    @@check(expression: "((jsonb_typeof(description) = 'object'::text) AND (description ? 'en'::text) AND (description ? 'ar'::text))", map: "membership_plans_description_localized")
+    @@check(expression: "(duration_days > 0)", map: "membership_plans_duration_positive")
+    @@check(expression: "((jsonb_typeof(name) = 'object'::text) AND (name ? 'en'::text) AND (name ? 'ar'::text) AND (length(btrim((name ->> 'en'::text))) > 0) AND (length(btrim((name ->> 'ar'::text))) > 0))", map: "membership_plans_name_localized")
+    @@check(expression: "(price_minor >= 0)", map: "membership_plans_price_non_negative")
+    @@map("membership_plans")
+  }
+
+  model Notifications {
+    id        Uuid                      @id(map: "notifications_pkey") @default(uuid(7))
+    memberId  Uuid                      @map("member_id")
+    _type     pg.enum(NotificationType) @map("type")
+    data      Jsonb
+    dedupeKey VarChar(128)              @map("dedupe_key")
+    createdAt TimestamptzString(6)      @default(now()) @map("created_at")
+    readAt    TimestamptzString(6)?     @map("read_at")
+    member    Members                   @relation(fields: [memberId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "notifications_member_id_fkey", index: "notifications_member_id_created_at_idx")
+
+    @@index([memberId, createdAt], map: "notifications_member_id_created_at_idx")
+    @@index([memberId, readAt], map: "notifications_member_id_read_at_idx")
+    @@index([memberId, _type, dedupeKey], map: "notifications_member_id_type_dedupe_key_key", unique: true)
+    @@map("notifications")
+  }
+
+  model OpeningSchedules {
+    id          Uuid                   @id(map: "opening_schedules_pkey") @default(uuid(7))
+    name        Jsonb
+    isActive    Boolean                @default(false) @map("is_active")
+    status      pg.enum(ContentStatus) @default("DRAFT")
+    createdAt   TimestamptzString(6)   @default(now()) @map("created_at")
+    updatedAt   TimestamptzString(6)   @map("updated_at")
+    openingDays OpeningDays[]
+
+    @@index([isActive], map: "opening_schedules_is_active_idx")
+    @@index(expression: "(true)", map: "opening_schedules_single_active", where: "is_active", unique: true)
+    @@map("opening_schedules")
+  }
+
+  model OpeningDays {
+    id             Uuid             @id(map: "opening_days_pkey") @default(uuid(7))
+    scheduleId     Uuid             @map("schedule_id")
+    weekday        pg.enum(Weekday)
+    closed         Boolean          @default(false)
+    openingPeriods OpeningPeriods[]
+    schedule       OpeningSchedules @relation(fields: [scheduleId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "opening_days_schedule_id_fkey", index: "opening_days_schedule_id_weekday_key")
+
+    @@index([scheduleId, weekday], map: "opening_days_schedule_id_weekday_key", unique: true)
+    @@map("opening_days")
+  }
+
+  model OpeningPeriods {
+    id       Uuid          @id(map: "opening_periods_pkey") @default(uuid(7))
+    dayId    Uuid          @map("day_id")
+    opensAt  TimeString(0) @map("opens_at")
+    closesAt TimeString(0) @map("closes_at")
+    position Int           @default(0)
+    day      OpeningDays   @relation(fields: [dayId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "opening_periods_day_id_fkey", index: "opening_periods_day_id_position_idx")
+
+    @@index([dayId, position], map: "opening_periods_day_id_position_idx")
+    @@check(expression: "(opens_at < closes_at)", map: "opening_periods_opens_before_closes")
+    @@check(expression: "(\"position\" >= 0)", map: "opening_periods_positive_position")
+    @@map("opening_periods")
+  }
+
+  model PasswordResetCodes {
+    id          Uuid                  @id(map: "password_reset_codes_pkey") @default(uuid(7))
+    userId      Uuid                  @map("user_id")
+    codeHash    VarChar(64)           @map("code_hash")
+    expiresAt   TimestamptzString(6)  @map("expires_at")
+    consumedAt  TimestamptzString(6)? @map("consumed_at")
+    attempts    Int                   @default(0)
+    requestedIp VarChar(45)?          @map("requested_ip")
+    createdAt   TimestamptzString(6)  @default(now()) @map("created_at")
+    user        Users                 @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "password_reset_codes_user_id_fkey", index: "password_reset_codes_user_id_consumed_at_idx")
+
+    @@index([expiresAt], map: "password_reset_codes_expires_at_idx")
+    @@index([userId, consumedAt], map: "password_reset_codes_user_id_consumed_at_idx")
+    @@map("password_reset_codes")
+  }
+
+  model Subscriptions {
+    id                     Uuid                      @id(map: "subscriptions_pkey") @default(uuid(7))
+    memberId               Uuid                      @map("member_id")
+    planId                 Uuid                      @map("plan_id")
+    planNameSnapshot       Jsonb                     @map("plan_name_snapshot")
+    priceAtPurchaseMinor   BigInt                    @map("price_at_purchase_minor")
+    currencyAtPurchaseCode VarChar(3)                @map("currency_at_purchase_code")
+    durationDaysAtPurchase Int                       @map("duration_days_at_purchase")
+    entitlementSnapshot    Jsonb                     @map("entitlement_snapshot")
+    status                 pg.enum(MembershipStatus)
+    requestedAt            TimestamptzString(6)      @default(now()) @map("requested_at")
+    startsAt               TimestamptzString(6)?     @map("starts_at")
+    endsAt                 TimestamptzString(6)?     @map("ends_at")
+    approvedAt             TimestamptzString(6)?     @map("approved_at")
+    approvedById           Uuid?                     @map("approved_by_id")
+    isRenewal              Boolean                   @default(false) @map("is_renewal")
+    createdAt              TimestamptzString(6)      @default(now()) @map("created_at")
+    updatedAt              TimestamptzString(6)      @map("updated_at")
+    payments               Payments[]
+    approvedBy             Users?                    @relation(fields: [approvedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "subscriptions_approved_by_id_fkey", index: false)
+    currencies             Currencies                @relation(fields: [currencyAtPurchaseCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_currency_at_purchase_code_fkey", index: false)
+    member                 Members                   @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_member_id_fkey", index: "subscriptions_member_id_requested_at_idx")
+    plan                   MembershipPlans           @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_plan_id_fkey")
+
+    @@index([memberId, requestedAt], map: "subscriptions_member_id_requested_at_idx")
+    @@index([memberId], map: "subscriptions_one_active_per_member", where: "(status = 'ACTIVE'::\"MembershipStatus\")", unique: true)
+    @@index([memberId], map: "subscriptions_one_pending_per_member", where: "(status = ANY (ARRAY['PENDING_PAYMENT'::\"MembershipStatus\", 'PENDING_APPROVAL'::\"MembershipStatus\"]))", unique: true)
+    @@index([planId], map: "subscriptions_plan_id_idx")
+    @@index([status, endsAt], map: "subscriptions_status_ends_at_idx")
+    @@map("subscriptions")
+  }
+
+  model Payments {
+    id                Uuid                    @id(map: "payments_pkey") @default(uuid(7))
+    memberId          Uuid                    @map("member_id")
+    purpose           pg.enum(PaymentPurpose)
+    method            pg.enum(PaymentMethod)?
+    status            pg.enum(PaymentStatus)
+    amountMinor       BigInt                  @map("amount_minor")
+    currencyCode      VarChar(3)              @map("currency_code")
+    subscriptionId    Uuid?                   @map("subscription_id")
+    enrollmentId      Uuid?                   @map("enrollment_id")
+    provider          VarChar(32)?
+    providerReference VarChar(128)?           @map("provider_reference")
+    idempotencyKey    VarChar(64)?            @map("idempotency_key")
+    settledById       Uuid?                   @map("settled_by_id")
+    note              String?
+    createdAt         TimestamptzString(6)    @default(now()) @map("created_at")
+    paidAt            TimestamptzString(6)?   @map("paid_at")
+    failedAt          TimestamptzString(6)?   @map("failed_at")
+    refundedAt        TimestamptzString(6)?   @map("refunded_at")
+    refundAmountMinor BigInt?                 @map("refund_amount_minor")
+    refundReason      String?                 @map("refund_reason")
+    updatedAt         TimestamptzString(6)    @map("updated_at")
+    paymentAttempts   PaymentAttempts[]
+    paymentEvents     PaymentEvents[]
+    currencies        Currencies              @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "payments_currency_code_fkey", index: false)
+    enrollment        ClassEnrollments?       @relation(fields: [enrollmentId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "payments_enrollment_id_fkey")
+    member            Members                 @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "payments_member_id_fkey", index: "payments_member_id_created_at_idx")
+    settledBy         Users?                  @relation(fields: [settledById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "payments_settled_by_id_fkey", index: false)
+    subscription      Subscriptions?          @relation(fields: [subscriptionId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "payments_subscription_id_fkey")
+
+    @@index([createdAt, id], map: "payments_created_at_id_idx")
+    @@index([enrollmentId], map: "payments_enrollment_id_idx")
+    @@index([idempotencyKey], map: "payments_idempotency_key_key", unique: true)
+    @@index([memberId, createdAt], map: "payments_member_id_created_at_idx")
+    @@index([enrollmentId], map: "payments_one_obligation_per_enrollment", where: "(enrollment_id IS NOT NULL)", unique: true)
+    @@index([providerReference], map: "payments_provider_reference_key", unique: true)
+    @@index([status, currencyCode], map: "payments_status_currency_code_idx")
+    @@index([subscriptionId], map: "payments_subscription_id_idx")
+    @@check(expression: "(amount_minor >= 0)", map: "payments_amount_non_negative")
+    @@check(expression: "((status <> 'PAID'::\"PaymentStatus\") OR (paid_at IS NOT NULL))", map: "payments_paid_has_timestamp")
+    @@check(expression: "(((purpose = 'MEMBERSHIP'::\"PaymentPurpose\") AND (subscription_id IS NOT NULL) AND (enrollment_id IS NULL)) OR ((purpose = 'CLASS'::\"PaymentPurpose\") AND (enrollment_id IS NOT NULL) AND (subscription_id IS NULL)))", map: "payments_purpose_matches_link")
+    @@check(expression: "((refund_amount_minor IS NULL) OR (refund_amount_minor >= 0))", map: "payments_refund_amount_non_negative")
+    @@check(expression: "((refund_amount_minor IS NULL) OR (refund_amount_minor <= amount_minor))", map: "payments_refund_within_amount")
+    @@map("payments")
+  }
+
+  model PaymentAttempts {
+    id                Uuid                          @id(map: "payment_attempts_pkey") @default(uuid(7))
+    paymentId         Uuid                          @map("payment_id")
+    provider          VarChar(32)
+    providerReference VarChar(128)?                 @map("provider_reference")
+    externalId        VarChar(128)?                 @map("external_id")
+    status            pg.enum(PaymentAttemptStatus)
+    amountMinor       BigInt                        @map("amount_minor")
+    currencyCode      VarChar(3)                    @map("currency_code")
+    startedAt         TimestamptzString(6)          @default(now()) @map("started_at")
+    completedAt       TimestamptzString(6)?         @map("completed_at")
+    errorCode         VarChar(64)?                  @map("error_code")
+    errorCategory     VarChar(64)?                  @map("error_category")
+    metadata          Jsonb?
+    payment           Payments                      @relation(fields: [paymentId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "payment_attempts_payment_id_fkey", index: "payment_attempts_payment_id_started_at_idx")
+
+    @@index([paymentId, startedAt], map: "payment_attempts_payment_id_started_at_idx")
+    @@index([provider, providerReference], map: "payment_attempts_provider_provider_reference_key", unique: true)
+    @@index([status, startedAt], map: "payment_attempts_status_started_at_idx")
+    @@map("payment_attempts")
+  }
+
+  model PaymentEvents {
+    id              Uuid                        @id(map: "payment_events_pkey") @default(uuid(7))
+    provider        VarChar(32)
+    providerEventId VarChar(128)                @map("provider_event_id")
+    eventType       VarChar(64)?                @map("event_type")
+    paymentId       Uuid?                       @map("payment_id")
+    status          pg.enum(PaymentEventStatus) @default("RECEIVED")
+    signatureValid  Boolean                     @default(false) @map("signature_valid")
+    receivedAt      TimestamptzString(6)        @default(now()) @map("received_at")
+    processedAt     TimestamptzString(6)?       @map("processed_at")
+    rejectionReason VarChar(128)?               @map("rejection_reason")
+    payload         Jsonb?
+    payment         Payments?                   @relation(fields: [paymentId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "payment_events_payment_id_fkey")
+
+    @@index([paymentId], map: "payment_events_payment_id_idx")
+    @@index([provider, providerEventId], map: "payment_events_provider_provider_event_id_key", unique: true)
+    @@index([status, receivedAt], map: "payment_events_status_received_at_idx")
+    @@map("payment_events")
+  }
+
+  model PrismaMigrations {
+    id                VarChar(36)        @id(map: "_prisma_migrations_pkey")
+    checksum          VarChar(64)
+    finishedAt        TimestamptzString? @map("finished_at")
+    migrationName     VarChar(255)       @map("migration_name")
+    logs              String?
+    rolledBackAt      TimestamptzString? @map("rolled_back_at")
+    startedAt         TimestamptzString  @default(now()) @map("started_at")
+    appliedStepsCount Int                @default(0) @map("applied_steps_count")
+
+    @@map("_prisma_migrations")
+  }
+
+  model Services {
+    id          Uuid                   @id(map: "services_pkey") @default(uuid(7))
+    title       Jsonb
+    description Jsonb
+    icon        pg.enum(ServiceIcon)
+    image       Jsonb?
+    status      pg.enum(ContentStatus) @default("DRAFT")
+    position    Int                    @default(0)
+    createdAt   TimestamptzString(6)   @default(now()) @map("created_at")
+    updatedAt   TimestamptzString(6)   @map("updated_at")
+
+    @@index([status, position], map: "services_status_position_idx")
+    @@check(expression: "((jsonb_typeof(title) = 'object'::text) AND (title ? 'en'::text) AND (title ? 'ar'::text) AND (length(btrim((title ->> 'en'::text))) > 0) AND (length(btrim((title ->> 'ar'::text))) > 0))", map: "services_title_localized")
+    @@map("services")
+  }
+
+  model Sessions {
+    id            Uuid                     @id(map: "sessions_pkey") @default(uuid(7))
+    userId        Uuid                     @map("user_id")
+    tokenHash     VarChar(64)              @map("token_hash")
+    audience      pg.enum(SessionAudience)
+    issuedAt      TimestamptzString(6)     @default(now()) @map("issued_at")
+    expiresAt     TimestamptzString(6)     @map("expires_at")
+    idleExpiresAt TimestamptzString(6)     @map("idle_expires_at")
+    lastSeenAt    TimestamptzString(6)     @default(now()) @map("last_seen_at")
+    revokedAt     TimestamptzString(6)?    @map("revoked_at")
+    revokedReason VarChar(64)?             @map("revoked_reason")
+    rotatedFromId Uuid?                    @map("rotated_from_id")
+    ip            VarChar(45)?
+    userAgent     VarChar(512)?            @map("user_agent")
+    user          Users                    @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "sessions_user_id_fkey", index: "sessions_user_id_audience_idx")
+
+    @@index([expiresAt], map: "sessions_expires_at_idx")
+    @@index([revokedAt], map: "sessions_revoked_at_idx")
+    @@index([tokenHash], map: "sessions_token_hash_key", unique: true)
+    @@index([userId, audience], map: "sessions_user_id_audience_idx")
+    @@map("sessions")
+  }
+
+  model Testimonials {
+    id            Uuid                       @id(map: "testimonials_pkey") @default(uuid(7))
+    name          Jsonb
+    quote         Jsonb
+    role          Jsonb?
+    rating        Int?
+    status        pg.enum(TestimonialStatus) @default("PENDING")
+    source        pg.enum(TestimonialSource)
+    reviewerPhone VarChar(32)?               @map("reviewer_phone")
+    reviewerName  VarChar(120)?              @map("reviewer_name")
+    submittedAt   TimestamptzString(6)       @default(now()) @map("submitted_at")
+    reviewedAt    TimestamptzString(6)?      @map("reviewed_at")
+    position      Int                        @default(0)
+
+    @@index([status, position], map: "testimonials_status_position_idx")
+    @@index([status, submittedAt], map: "testimonials_status_submitted_at_idx")
+    @@check(expression: "((jsonb_typeof(quote) = 'object'::text) AND (quote ? 'en'::text) AND (quote ? 'ar'::text) AND (length(btrim((quote ->> 'en'::text))) > 0) AND (length(btrim((quote ->> 'ar'::text))) > 0))", map: "testimonials_quote_localized")
+    @@check(expression: "((rating IS NULL) OR ((rating >= 1) AND (rating <= 5)))", map: "testimonials_rating_range")
+    @@map("testimonials")
+  }
+
+  model TrainingPackages {
+    id            Uuid                   @id(map: "training_packages_pkey") @default(uuid(7))
+    name          Jsonb
+    description   Jsonb
+    sessions      Int
+    priceMinor    BigInt                 @map("price_minor")
+    currencyCode  VarChar(3)             @map("currency_code")
+    billingPeriod Jsonb                  @default(json`{}`) @map("billing_period")
+    benefits      Jsonb
+    status        pg.enum(ContentStatus) @default("DRAFT")
+    position      Int                    @default(0)
+    createdAt     TimestamptzString(6)   @default(now()) @map("created_at")
+    updatedAt     TimestamptzString(6)   @map("updated_at")
+    publishedAt   TimestamptzString(6)?  @map("published_at")
+    currencies    Currencies             @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "training_packages_currency_code_fkey", index: false)
+
+    @@index([status, position], map: "training_packages_status_position_idx")
+    @@check(expression: "(jsonb_typeof(billing_period) = 'object'::text)", map: "training_packages_billing_period_shape")
+    @@check(expression: "((jsonb_typeof(description) = 'object'::text) AND (description ? 'en'::text) AND (description ? 'ar'::text))", map: "training_packages_description_localized")
+    @@check(expression: "((jsonb_typeof(name) = 'object'::text) AND (name ? 'en'::text) AND (name ? 'ar'::text) AND (length(btrim((name ->> 'en'::text))) > 0) AND (length(btrim((name ->> 'ar'::text))) > 0))", map: "training_packages_name_localized")
+    @@check(expression: "(\"position\" >= 0)", map: "training_packages_position_non_negative")
+    @@check(expression: "(price_minor >= 0)", map: "training_packages_price_non_negative")
+    @@check(expression: "(sessions > 0)", map: "training_packages_sessions_positive")
+    @@map("training_packages")
+  }
+
+  model WeightEntries {
+    id        Uuid                 @id(map: "weight_entries_pkey") @default(uuid(7))
+    memberId  Uuid                 @map("member_id")
+    date      DateString
+    weightKg  Numeric(5, 2)        @map("weight_kg")
+    note      VarChar(500)?
+    createdAt TimestamptzString(6) @default(now()) @map("created_at")
+    member    Members              @relation(fields: [memberId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "weight_entries_member_id_fkey", index: "weight_entries_member_id_date_idx")
+
+    @@index([memberId, date], map: "weight_entries_member_id_date_idx")
+    @@index([memberId, date], map: "weight_entries_member_id_date_key", unique: true)
+    @@check(expression: "((weight_kg > (0)::numeric) AND (weight_kg < (400)::numeric))", map: "weight_entries_weight_range")
+    @@map("weight_entries")
+  }
+
+  native_enum AuditAction {
+    SIGN_IN = "SIGN_IN"
+    SIGN_OUT = "SIGN_OUT"
+    LOGIN_FAILED = "LOGIN_FAILED"
+    SESSION_REVOKED = "SESSION_REVOKED"
+    PASSWORD_CHANGED = "PASSWORD_CHANGED"
+    PASSWORD_RESET_REQUESTED = "PASSWORD_RESET_REQUESTED"
+    PASSWORD_RESET_COMPLETED = "PASSWORD_RESET_COMPLETED"
+    MEMBER_ACCOUNT_LINKED = "MEMBER_ACCOUNT_LINKED"
+    MEMBER_ACCOUNT_UNLINKED = "MEMBER_ACCOUNT_UNLINKED"
+    RATE_LIMIT_TRIPPED = "RATE_LIMIT_TRIPPED"
+    CONTENT_SAVED = "CONTENT_SAVED"
+    CONTENT_PUBLISHED = "CONTENT_PUBLISHED"
+    CONTENT_UNPUBLISHED = "CONTENT_UNPUBLISHED"
+    CONTENT_ARCHIVED = "CONTENT_ARCHIVED"
+    MEMBER_CREATED = "MEMBER_CREATED"
+    MEMBER_UPDATED = "MEMBER_UPDATED"
+    MEMBER_SUSPENDED = "MEMBER_SUSPENDED"
+    MEMBER_REACTIVATED = "MEMBER_REACTIVATED"
+    MEMBER_ARCHIVED = "MEMBER_ARCHIVED"
+    MEMBERSHIP_CREATED = "MEMBERSHIP_CREATED"
+    MEMBERSHIP_APPROVED = "MEMBERSHIP_APPROVED"
+    MEMBERSHIP_CANCELLED = "MEMBERSHIP_CANCELLED"
+    MEMBERSHIP_EXPIRED = "MEMBERSHIP_EXPIRED"
+    PAYMENT_CASH_MARKED_PAID = "PAYMENT_CASH_MARKED_PAID"
+    PAYMENT_ONLINE_SETTLED = "PAYMENT_ONLINE_SETTLED"
+    PAYMENT_REFUNDED = "PAYMENT_REFUNDED"
+    CLASS_CREATED = "CLASS_CREATED"
+    CLASS_UPDATED = "CLASS_UPDATED"
+    CLASS_OPENED = "CLASS_OPENED"
+    CLASS_CONFIRMED = "CLASS_CONFIRMED"
+    CLASS_CANCELLED = "CLASS_CANCELLED"
+    CLASS_COMPLETED = "CLASS_COMPLETED"
+    ENROLLMENT_ADDED = "ENROLLMENT_ADDED"
+    ENROLLMENT_CANCELLED = "ENROLLMENT_CANCELLED"
+    ATTENDANCE_CHECK_IN = "ATTENDANCE_CHECK_IN"
+    ATTENDANCE_CHECK_OUT = "ATTENDANCE_CHECK_OUT"
+    LOCKER_ASSIGNED = "LOCKER_ASSIGNED"
+    LOCKER_RELEASED = "LOCKER_RELEASED"
+    LOCKER_UPDATED = "LOCKER_UPDATED"
+    TESTIMONIAL_APPROVED = "TESTIMONIAL_APPROVED"
+    TESTIMONIAL_HIDDEN = "TESTIMONIAL_HIDDEN"
+    PROFILE_UPDATED = "PROFILE_UPDATED"
+    WORKOUT_PLAN_SAVED = "WORKOUT_PLAN_SAVED"
+    WORKOUT_DAY_ADDED = "WORKOUT_DAY_ADDED"
+    WORKOUT_DAY_UPDATED = "WORKOUT_DAY_UPDATED"
+    WORKOUT_DAY_REMOVED = "WORKOUT_DAY_REMOVED"
+    EXERCISE_ADDED = "EXERCISE_ADDED"
+    EXERCISE_UPDATED = "EXERCISE_UPDATED"
+    EXERCISE_REMOVED = "EXERCISE_REMOVED"
+    WEIGHT_ENTRY_LOGGED = "WEIGHT_ENTRY_LOGGED"
+    WEIGHT_ENTRY_REMOVED = "WEIGHT_ENTRY_REMOVED"
+  }
+
+  native_enum AuditEntity {
+    SESSION = "SESSION"
+    SECURITY = "SECURITY"
+    CONTENT = "CONTENT"
+    MEMBER = "MEMBER"
+    MEMBERSHIP = "MEMBERSHIP"
+    PAYMENT = "PAYMENT"
+    CLASS = "CLASS"
+    ENROLLMENT = "ENROLLMENT"
+    ATTENDANCE = "ATTENDANCE"
+    LOCKER = "LOCKER"
+    TESTIMONIAL = "TESTIMONIAL"
+    PROFILE = "PROFILE"
+    PLAN = "PLAN"
+    SCHEDULE = "SCHEDULE"
+    USER = "USER"
+    PROGRAM = "PROGRAM"
+    WEIGHT_ENTRY = "WEIGHT_ENTRY"
+  }
+
+  native_enum ClassSessionStatus {
+    DRAFT = "DRAFT"
+    OPEN = "OPEN"
+    CONFIRMED = "CONFIRMED"
+    CANCELLED = "CANCELLED"
+    COMPLETED = "COMPLETED"
+  }
+
+  native_enum ContentSectionKey {
+    HERO = "HERO"
+    ABOUT = "ABOUT"
+    LOCATION = "LOCATION"
+    FOOTER = "FOOTER"
+    SETTINGS = "SETTINGS"
+    SERVICES_HEADING = "SERVICES_HEADING"
+    PLANS_HEADING = "PLANS_HEADING"
+    TESTIMONIALS_HEADING = "TESTIMONIALS_HEADING"
+    FAQ_HEADING = "FAQ_HEADING"
+    VISIT_HEADING = "VISIT_HEADING"
+    CTA = "CTA"
+  }
+
+  native_enum ContentStatus {
+    DRAFT = "DRAFT"
+    PUBLISHED = "PUBLISHED"
+    HIDDEN = "HIDDEN"
+    ARCHIVED = "ARCHIVED"
+  }
+
+  native_enum EnrollmentSource {
+    MEMBER = "MEMBER"
+    ADMIN = "ADMIN"
+  }
+
+  native_enum EnrollmentStatus {
+    ACCEPTED = "ACCEPTED"
+    CANCELLED = "CANCELLED"
+    ATTENDED = "ATTENDED"
+    NO_SHOW = "NO_SHOW"
+  }
+
+  native_enum EntitlementMode {
+    INCLUDED = "INCLUDED"
+    PAY_PER_CLASS = "PAY_PER_CLASS"
+    NONE = "NONE"
+  }
+
+  native_enum LockerState {
+    AVAILABLE = "AVAILABLE"
+    OUT_OF_SERVICE = "OUT_OF_SERVICE"
+  }
+
+  native_enum MembershipPeriod {
+    DAILY = "DAILY"
+    MONTHLY = "MONTHLY"
+  }
+
+  native_enum MembershipStatus {
+    PENDING_PAYMENT = "PENDING_PAYMENT"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    ACTIVE = "ACTIVE"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+  }
+
+  native_enum NotificationType {
+    CLASS_CREATED = "CLASS_CREATED"
+    CLASS_CONFIRMED = "CLASS_CONFIRMED"
+    CLASS_CANCELLED = "CLASS_CANCELLED"
+    PAYMENT_REQUIRED = "PAYMENT_REQUIRED"
+    PAYMENT_CONFIRMED = "PAYMENT_CONFIRMED"
+    MEMBERSHIP_PENDING = "MEMBERSHIP_PENDING"
+    MEMBERSHIP_APPROVED = "MEMBERSHIP_APPROVED"
+    MEMBERSHIP_EXPIRING = "MEMBERSHIP_EXPIRING"
+    MEMBERSHIP_EXPIRED = "MEMBERSHIP_EXPIRED"
+  }
+
+  native_enum PaymentAttemptStatus {
+    STARTED = "STARTED"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    ABANDONED = "ABANDONED"
+  }
+
+  native_enum PaymentEventStatus {
+    RECEIVED = "RECEIVED"
+    PROCESSED = "PROCESSED"
+    IGNORED = "IGNORED"
+    REJECTED = "REJECTED"
+  }
+
+  native_enum PaymentMethod {
+    WHISH = "WHISH"
+    CASH = "CASH"
+  }
+
+  native_enum PaymentPurpose {
+    MEMBERSHIP = "MEMBERSHIP"
+    CLASS = "CLASS"
+  }
+
+  native_enum PaymentStatus {
+    NOT_REQUIRED = "NOT_REQUIRED"
+    REQUIRED = "REQUIRED"
+    PENDING = "PENDING"
+    PENDING_CASH = "PENDING_CASH"
+    PAID = "PAID"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    REFUND_PENDING = "REFUND_PENDING"
+    REFUNDED = "REFUNDED"
+  }
+
+  native_enum SectionStatus {
+    DRAFT = "DRAFT"
+    PUBLISHED = "PUBLISHED"
+    HIDDEN = "HIDDEN"
+  }
+
+  native_enum ServiceIcon {
+    strength = "strength"
+    movement = "movement"
+    guidance = "guidance"
+  }
+
+  native_enum SessionAudience {
+    MEMBER = "MEMBER"
+    ADMIN = "ADMIN"
+  }
+
+  native_enum TestimonialSource {
+    PUBLIC = "PUBLIC"
+    ADMIN = "ADMIN"
+  }
+
+  native_enum TestimonialStatus {
+    PENDING = "PENDING"
+    PUBLISHED = "PUBLISHED"
+    HIDDEN = "HIDDEN"
+    ARCHIVED = "ARCHIVED"
+  }
+
+  native_enum UserRole {
+    ADMIN = "ADMIN"
+    MEMBER = "MEMBER"
+  }
+
+  native_enum UserStatus {
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+    ARCHIVED = "ARCHIVED"
+  }
+
+  native_enum Weekday {
+    MON = "MON"
+    TUE = "TUE"
+    WED = "WED"
+    THU = "THU"
+    FRI = "FRI"
+    SAT = "SAT"
+    SUN = "SUN"
+  }
+}

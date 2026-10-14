@@ -1,8 +1,12 @@
 import { Injectable } from '@nestjs/common';
-import type { NotificationType, Prisma } from '@prisma/client';
+import { and } from '@prisma/orm-postgres/orm-client';
+import type { InputJsonValue, JsonValue, Notification, NotificationType } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 import { errors } from '../../core/errors/app-error';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 
 export interface NotificationView {
   id: string;
@@ -23,14 +27,6 @@ export interface NotificationFeed {
    */
   unreadCount: number;
 }
-
-const NOTIFICATION_SELECT = {
-  id: true,
-  type: true,
-  data: true,
-  createdAt: true,
-  readAt: true,
-} as const satisfies Prisma.NotificationSelect;
 
 /**
  * Member notifications.
@@ -63,28 +59,28 @@ export class NotificationsService {
    * read, so the two cannot disagree.
    */
   async push(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     input: {
       memberId: string;
       type: NotificationType;
       dedupeKey: string;
-      data?: Prisma.InputJsonValue;
+      data?: InputJsonValue;
     },
   ): Promise<boolean> {
-    const { count } = await tx.notification.createMany({
-      data: [
+    const count = await tx.orm.public.Notifications.createAndCount(
+      [
         {
           memberId: input.memberId,
-          type: input.type,
-          dedupeKey: input.dedupeKey,
+          _type: input.type,
+          dedupeKey: asVarchar<128>(input.dedupeKey),
           data: input.data ?? {},
         },
       ],
       // Compiles to ON CONFLICT DO NOTHING, so the unique index decides in one
       // statement. A read-then-create has a gap in which two writers both
       // decide they are first, which is the whole reason reminders double-sent.
-      skipDuplicates: true,
-    });
+      { onConflict: 'skip' },
+    );
 
     return count > 0;
   }
@@ -94,25 +90,27 @@ export class NotificationsService {
     memberId: string,
     query: { page: number; pageSize: number; skip: number; unreadOnly?: boolean },
   ): Promise<NotificationFeed> {
-    const where: Prisma.NotificationWhereInput = {
-      memberId,
-      ...(query.unreadOnly ? { readAt: null } : {}),
-    };
+    const filtered = this.prisma.orm.public.Notifications.where((notification) =>
+      query.unreadOnly
+        ? and(notification.memberId.eq(memberId), notification.readAt.isNull())
+        : notification.memberId.eq(memberId),
+    );
 
     const [rows, total, unreadCount] = await Promise.all([
-      this.prisma.notification.findMany({
-        where,
+      filtered
+        .select('id', '_type', 'data', 'createdAt', 'readAt')
         // `id` breaks a tie, so a page boundary cannot repeat or skip a row when
         // two notices share a timestamp.
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: NOTIFICATION_SELECT,
-      }),
-      this.prisma.notification.count({ where }),
-      // Deliberately not the same `where`: the badge means "unread", even when
+        .orderBy([(notification) => notification.createdAt.desc(), (notification) => notification.id.desc()])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      filtered.aggregate((aggregate) => ({ n: aggregate.count() })),
+      // Deliberately not the same filter: the badge means "unread", even when
       // the list is filtered to unread or paginated past the first page.
-      this.prisma.notification.count({ where: { memberId, readAt: null } }),
+      this.prisma.orm.public.Notifications
+        .where((notification) => and(notification.memberId.eq(memberId), notification.readAt.isNull()))
+        .aggregate((aggregate) => ({ n: aggregate.count() })),
     ]);
 
     return {
@@ -120,10 +118,10 @@ export class NotificationsService {
         items: rows.map(toView),
         page: query.page,
         pageSize: query.pageSize,
-        total,
-        hasMore: query.skip + rows.length < total,
+        total: total.n,
+        hasMore: query.skip + rows.length < total.n,
       },
-      unreadCount,
+      unreadCount: unreadCount.n,
     };
   }
 
@@ -140,41 +138,40 @@ export class NotificationsService {
    * not become a way to learn which ids exist.
    */
   async markRead(memberId: string, notificationId: string): Promise<void> {
-    const { count } = await this.prisma.notification.updateMany({
-      where: { id: notificationId, memberId, readAt: null },
-      data: { readAt: new Date() },
-    });
-    if (count > 0) return;
+    const affected = await this.prisma.orm.public.Notifications
+      .where({ id: notificationId, memberId })
+      .where((notification) => notification.readAt.isNull())
+      .updateAndCount({ readAt: asTimestamp<Notification['createdAt']>(new Date()) });
+    if (affected > 0) return;
 
-    const existing = await this.prisma.notification.findFirst({
-      where: { id: notificationId, memberId },
-      select: { id: true },
-    });
+    const existing = await this.prisma.orm.public.Notifications
+      .where({ id: notificationId, memberId })
+      .select('id')
+      .first();
     if (!existing) throw errors.notFound('notification');
   }
 
   /** Marks everything unread read. Idempotent: a second call matches nothing. */
   async markAllRead(memberId: string): Promise<number> {
-    const { count } = await this.prisma.notification.updateMany({
-      where: { memberId, readAt: null },
-      data: { readAt: new Date() },
-    });
-    return count;
+    return this.prisma.orm.public.Notifications
+      .where({ memberId })
+      .where((notification) => notification.readAt.isNull())
+      .updateAndCount({ readAt: asTimestamp<Notification['createdAt']>(new Date()) });
   }
 }
 
 function toView(notification: {
   id: string;
-  type: NotificationType;
-  data: Prisma.JsonValue;
-  createdAt: Date;
-  readAt: Date | null;
+  _type: NotificationType;
+  data: JsonValue;
+  createdAt: string;
+  readAt: string | null;
 }): NotificationView {
   return {
     id: notification.id,
-    type: notification.type,
+    type: notification._type,
     data: notification.data,
-    createdAt: notification.createdAt.toISOString(),
-    readAt: notification.readAt?.toISOString() ?? null,
+    createdAt: toIso(notification.createdAt),
+    readAt: toIso(notification.readAt),
   };
 }

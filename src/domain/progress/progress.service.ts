@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { asNumeric, asVarchar } from '../../core/prisma/types';
+import { toIso } from '../../core/util/dates';
 import type { LogWeightEntryDto } from './dto/progress.dto';
 
 export interface WeightEntryView {
@@ -23,14 +24,7 @@ export interface ProgressActor {
   userAgent?: string;
 }
 
-const ENTRY_SELECT = {
-  id: true,
-  memberId: true,
-  date: true,
-  weightKg: true,
-  note: true,
-  createdAt: true,
-} as const satisfies Prisma.WeightEntrySelect;
+const ENTRY_SELECT = ['id', 'memberId', 'date', 'weightKg', 'note', 'createdAt'] as const;
 
 /**
  * The member's weigh-in history.
@@ -64,27 +58,26 @@ export class ProgressService {
     memberId: string,
     query: { page: number; pageSize: number; skip: number },
   ): Promise<Page<WeightEntryView>> {
-    const where: Prisma.WeightEntryWhereInput = { memberId };
+    const filtered = this.prisma.orm.public.WeightEntries.where({ memberId });
 
     // Newest day first, with `id` as the tiebreaker so a page boundary cannot
     // repeat or skip a row when order is otherwise equal.
     const [rows, total] = await Promise.all([
-      this.prisma.weightEntry.findMany({
-        where,
-        orderBy: [{ date: 'desc' }, { id: 'desc' }],
-        skip: query.skip,
-        take: query.pageSize,
-        select: ENTRY_SELECT,
-      }),
-      this.prisma.weightEntry.count({ where }),
+      filtered
+        .select(...ENTRY_SELECT)
+        .orderBy([(entry) => entry.date.desc(), (entry) => entry.id.desc()])
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      filtered.aggregate((aggregate) => ({ n: aggregate.count() })),
     ]);
 
     return {
       items: rows.map(toView),
       page: query.page,
       pageSize: query.pageSize,
-      total,
-      hasMore: query.skip + rows.length < total,
+      total: total.n,
+      hasMore: query.skip + rows.length < total.n,
     };
   }
 
@@ -95,22 +88,20 @@ export class ProgressService {
    * saw the answer to gets the same row rather than a duplicate.
    */
   async log(memberId: string, input: LogWeightEntryDto, actor: ProgressActor): Promise<WeightEntryView> {
-    const date = new Date(input.date);
+    const weightKg = asNumeric<5, 2>(input.weightKg.toFixed(2));
+    const note = input.note == null ? null : asVarchar<500>(input.note);
 
-    const entry = await this.prisma.weightEntry.upsert({
-      where: { memberId_date: { memberId, date } },
-      create: {
-        memberId,
-        date,
-        weightKg: input.weightKg.toFixed(2),
-        note: input.note ?? null,
-      },
-      update: {
-        weightKg: input.weightKg.toFixed(2),
-        note: input.note ?? null,
-      },
-      select: ENTRY_SELECT,
-    });
+    const entry = await this.prisma.orm.public.WeightEntries
+      .select(...ENTRY_SELECT)
+      .upsert({
+        create: { memberId, date: input.date, weightKg, note },
+        update: { weightKg, note },
+        // `UNIQUE(member_id, date)` came through the infer pass as a unique
+        // index rather than a unique constraint, so `conflictOn` is typed with
+        // only the primary key. The runtime resolves the target from the field
+        // names given here, which is what makes this one atomic upsert.
+        conflictOn: { memberId, date: input.date } as unknown as { id: string },
+      });
 
     await this.audit.record({
       action: 'WEIGHT_ENTRY_LOGGED',
@@ -121,7 +112,7 @@ export class ProgressService {
       actorRole: 'MEMBER',
       ip: actor.ip ?? null,
       userAgent: actor.userAgent ?? null,
-      metadata: { memberId, date: input.date, weightKg: entry.weightKg.toFixed(2) },
+      metadata: { memberId, date: input.date, weightKg: entry.weightKg },
     });
 
     return toView(entry);
@@ -134,24 +125,24 @@ export class ProgressService {
    * this cannot be used to discover which ids exist.
    */
   async remove(memberId: string, entryId: string, actor: ProgressActor): Promise<void> {
-    const entry = await this.prisma.weightEntry.findFirst({
-      where: { id: entryId, memberId },
-      select: { id: true, date: true, weightKg: true },
-    });
+    const entry = await this.prisma.orm.public.WeightEntries
+      .where({ id: entryId, memberId })
+      .select('id', 'date', 'weightKg')
+      .first();
     if (!entry) throw errors.notFound('weight entry');
 
-    await this.prisma.weightEntry.delete({ where: { id: entry.id } });
+    await this.prisma.orm.public.WeightEntries.where({ id: entry.id }).delete();
 
     await this.audit.record({
       action: 'WEIGHT_ENTRY_REMOVED',
       entity: 'WEIGHT_ENTRY',
       entityId: entry.id,
-      subject: entry.date.toISOString().slice(0, 10),
+      subject: entry.date,
       actorId: actor.userId,
       actorRole: 'MEMBER',
       ip: actor.ip ?? null,
       userAgent: actor.userAgent ?? null,
-      metadata: { memberId, weightKg: entry.weightKg.toFixed(2) },
+      metadata: { memberId, weightKg: entry.weightKg },
     });
   }
 }
@@ -159,19 +150,18 @@ export class ProgressService {
 function toView(entry: {
   id: string;
   memberId: string;
-  date: Date;
-  weightKg: Prisma.Decimal;
+  date: string;
+  weightKg: string;
   note: string | null;
-  createdAt: Date;
+  createdAt: string;
 }): WeightEntryView {
   return {
     id: entry.id,
     memberId: entry.memberId,
-    // `DATE` has no time, so slicing the ISO string is the day and not a
-    // truncated instant.
-    date: entry.date.toISOString().slice(0, 10),
-    weightKg: entry.weightKg.toFixed(2),
+    // `DATE` crosses the boundary as "YYYY-MM-DD"; there is no instant to slice.
+    date: entry.date,
+    weightKg: entry.weightKg,
     note: entry.note,
-    createdAt: entry.createdAt.toISOString(),
+    createdAt: toIso(entry.createdAt),
   };
 }

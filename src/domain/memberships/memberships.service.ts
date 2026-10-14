@@ -1,11 +1,16 @@
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import { and } from '@prisma/orm-postgres/orm-client';
 import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import type { MembershipStatus, PaymentMethod } from '@prisma/client';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
+import { classifyDbError } from '../../core/errors/db-constraints';
 import type { Page } from '../../core/http/pagination';
+import type { TxContext } from '../../core/prisma/db';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import type { InputJsonValue, MembershipStatus, PaymentMethod } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
+import { toIso } from '../../core/util/dates';
 import { CatalogService } from '../catalog/catalog.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
@@ -176,32 +181,32 @@ export class MembershipsService implements OnModuleInit {
     const plan = await this.catalog.requireSellable(planId);
 
     return this.prisma.runInTransaction(async (tx) => {
-      const currentActive = await tx.subscription.findFirst({
-        where: { memberId, status: 'ACTIVE' },
-        select: { id: true },
-      });
+      const currentActive = await tx.orm.public.Subscriptions
+        .where((subscription) =>
+          and(subscription.memberId.eq(memberId), subscription.status.eq('ACTIVE')),
+        )
+        .select('id')
+        .first();
 
       const now = new Date();
-      const subscription = await tx.subscription.create({
-        data: {
-          memberId,
-          planId: plan.id,
-          // ---- the snapshot ----
-          planNameSnapshot: plan.name as Prisma.InputJsonValue,
-          priceAtPurchaseMinor: plan.priceMinor,
-          currencyAtPurchaseCode: plan.currencyCode,
-          durationDaysAtPurchase: plan.durationDays,
-          entitlementSnapshot: {
-            mode: plan.entitlementMode,
-            includedPerCycle: plan.includedPerCycle,
-            perClassPriceMinor: plan.perClassPriceMinor?.toString() ?? null,
-          } as Prisma.InputJsonValue,
-          // ---- state ----
-          status: method === 'CASH' ? 'PENDING_APPROVAL' : 'PENDING_PAYMENT',
-          requestedAt: now,
-          isRenewal: currentActive !== null,
-        },
-        select: { id: true },
+      const subscription = await tx.orm.public.Subscriptions.select('id').create({
+        memberId,
+        planId: plan.id,
+        // ---- the snapshot ----
+        planNameSnapshot: plan.name as InputJsonValue,
+        priceAtPurchaseMinor: plan.priceMinor,
+        currencyAtPurchaseCode: asVarchar<3>(plan.currencyCode),
+        durationDaysAtPurchase: plan.durationDays,
+        entitlementSnapshot: {
+          mode: plan.entitlementMode,
+          includedPerCycle: plan.includedPerCycle,
+          perClassPriceMinor: plan.perClassPriceMinor?.toString() ?? null,
+        } as InputJsonValue,
+        // ---- state ----
+        status: method === 'CASH' ? 'PENDING_APPROVAL' : 'PENDING_PAYMENT',
+        requestedAt: asTimestamp<TimestamptzString<6>>(now),
+        isRenewal: currentActive !== null,
+        updatedAt: asTimestamp<TimestamptzString<6>>(now),
       });
 
       const payment = await this.payments.createObligation(tx, {
@@ -236,13 +241,14 @@ export class MembershipsService implements OnModuleInit {
         tx,
       );
 
-      const created = await tx.subscription.findUniqueOrThrow({
-        where: { id: subscription.id },
-        include: {
-          currency: { select: { exponent: true } },
-          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-        },
-      });
+      const created = await tx.orm.public.Subscriptions
+        .where({ id: subscription.id })
+        .include('currencies', (currency) => currency.select('exponent'))
+        .include('payments', (payments) =>
+          payments.select('id').orderBy((payment) => payment.createdAt.desc()).limit(1),
+        )
+        .first();
+      if (!created) throw errors.notFound('subscription');
 
       return this.toView(created, created.payments[0]?.id ?? payment.id);
     });
@@ -259,17 +265,17 @@ export class MembershipsService implements OnModuleInit {
     error: unknown,
     idempotencyKey: string,
   ): Promise<SubscriptionView | null> {
-    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    if (classifyDbError(error) !== 'unique') {
       return null;
     }
 
     const existing = await this.payments.findByIdempotencyKey(idempotencyKey);
     if (!existing?.subscriptionId) return null;
 
-    const subscription = await this.prisma.subscription.findUnique({
-      where: { id: existing.subscriptionId },
-      include: { currency: { select: { exponent: true } } },
-    });
+    const subscription = await this.prisma.orm.public.Subscriptions
+      .where({ id: existing.subscriptionId })
+      .include('currencies', (currency) => currency.select('exponent'))
+      .first();
     if (!subscription) return null;
 
     this.logger.debug(`Idempotent replay of a membership request`);
@@ -281,14 +287,14 @@ export class MembershipsService implements OnModuleInit {
   /* ------------------------------------------------------------------ */
 
   async listForMember(memberId: string): Promise<SubscriptionView[]> {
-    const subscriptions = await this.prisma.subscription.findMany({
-      where: { memberId },
-      orderBy: { requestedAt: 'desc' },
-      include: {
-          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-          currency: { select: { exponent: true } }, 
-        },
-    });
+    const subscriptions = await this.prisma.orm.public.Subscriptions
+      .where({ memberId })
+      .include('currencies', (currency) => currency.select('exponent'))
+      .include('payments', (payments) =>
+        payments.select('id').orderBy((payment) => payment.createdAt.desc()).limit(1),
+      )
+      .orderBy((subscription) => subscription.requestedAt.desc())
+      .all();
     return subscriptions.map((s) => this.toView(s, s.payments[0]?.id ?? null));
   }
 
@@ -310,44 +316,52 @@ export class MembershipsService implements OnModuleInit {
     status?: MembershipStatus;
     memberId?: string;
   }): Promise<Page<AdminSubscriptionView>> {
-    const where = {
-      ...(query.status ? { status: query.status } : {}),
-      ...(query.memberId ? { memberId: query.memberId } : {}),
-    };
+    const status = query.status;
+    const memberId = query.memberId;
 
-    const [rows, total] = await Promise.all([
-      this.prisma.subscription.findMany({
-        where,
-        orderBy: { requestedAt: 'desc' },
-        skip: query.skip,
-        take: query.pageSize,
-        include: {
-          currency: { select: { exponent: true } },
-          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-          member: { select: { user: { select: { displayName: true, firstName: true, fatherName: true, familyName: true } } } },
-        },
-      }),
-      this.prisma.subscription.count({ where }),
+    let scoped = this.prisma.orm.public.Subscriptions;
+    if (status) {
+      scoped = scoped.where((subscription) => subscription.status.eq(status));
+    }
+    if (memberId) {
+      scoped = scoped.where((subscription) => subscription.memberId.eq(memberId));
+    }
+
+    const [rows, counted] = await Promise.all([
+      scoped
+        .include('currencies', (currency) => currency.select('exponent'))
+        .include('payments', (payments) =>
+          payments.select('id').orderBy((payment) => payment.createdAt.desc()).limit(1),
+        )
+        .include('member', (member) =>
+          member.include('user', (user) =>
+            user.select('displayName', 'firstName', 'fatherName', 'familyName'),
+          ),
+        )
+        .orderBy((subscription) => subscription.requestedAt.desc())
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
+      scoped.aggregate((aggregate) => ({ total: aggregate.count() })),
     ]);
 
     return {
-      items: rows.map((subscription) => ({
-        ...this.toView(subscription, subscription.payments[0]?.id ?? null),
-        memberId: subscription.memberId,
-        memberName:
-          subscription.member.user.displayName ??
-          [
-            subscription.member.user.firstName,
-            subscription.member.user.fatherName,
-            subscription.member.user.familyName,
-          ]
-            .filter(Boolean)
-            .join(' '),
-      })),
+      items: rows.map((subscription) => {
+        // `subscriptions.member_id` is not null, so the member and user rows are
+        // always present.
+        const user = subscription.member!.user!;
+        return {
+          ...this.toView(subscription, subscription.payments[0]?.id ?? null),
+          memberId: subscription.memberId,
+          memberName:
+            user.displayName ??
+            [user.firstName, user.fatherName, user.familyName].filter(Boolean).join(' '),
+        };
+      }),
       page: query.page,
       pageSize: query.pageSize,
-      total,
-      hasMore: query.skip + rows.length < total,
+      total: counted.total,
+      hasMore: query.skip + rows.length < counted.total,
     };
   }
 
@@ -373,16 +387,16 @@ export class MembershipsService implements OnModuleInit {
     const unique = [...new Set(memberIds)];
     if (unique.length === 0) return new Map();
 
-    const subscriptions = await this.prisma.subscription.findMany({
-      where: { memberId: { in: unique } },
+    const subscriptions = await this.prisma.orm.public.Subscriptions
+      .where((subscription) => subscription.memberId.in(unique))
       // Newest first, so the first row seen for a (member, status) pair is the
       // one to keep.
-      orderBy: { requestedAt: 'desc' },
-      include: {
-          payments: { select: { id: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-          currency: { select: { exponent: true } }, 
-        },
-    });
+      .include('currencies', (currency) => currency.select('exponent'))
+      .include('payments', (payments) =>
+        payments.select('id').orderBy((payment) => payment.createdAt.desc()).limit(1),
+      )
+      .orderBy((subscription) => subscription.requestedAt.desc())
+      .all();
 
     const current = new Map<string, SubscriptionView>();
     for (const status of CURRENT_PRIORITY) {
@@ -422,13 +436,11 @@ export class MembershipsService implements OnModuleInit {
    * duplicate settlement callback cannot apply the period twice.
    */
   async activate(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     subscriptionId: string,
     actorId: string | null,
   ): Promise<boolean> {
-    const subscription = await tx.subscription.findUnique({
-      where: { id: subscriptionId },
-    });
+    const subscription = await tx.orm.public.Subscriptions.where({ id: subscriptionId }).first();
     if (!subscription) throw errors.notFound('subscription');
     if (subscription.status === 'ACTIVE') return false;
     if (subscription.status === 'CANCELLED') {
@@ -438,38 +450,43 @@ export class MembershipsService implements OnModuleInit {
     // Serialise concurrent activations for this member. Without this, two
     // simultaneous settlements both read the same old end date and produce
     // overlapping periods.
-    await tx.$queryRaw`
-      SELECT id FROM subscriptions
-      WHERE member_id = CAST(${subscription.memberId} AS uuid)
-      FOR UPDATE
-    `;
+    await tx.orm.public.Subscriptions
+      .where((row) => row.memberId.eq(subscription.memberId))
+      .select('id')
+      .forUpdate()
+      .all();
 
     const now = new Date();
-    const current = await tx.subscription.findFirst({
-      where: { memberId: subscription.memberId, status: 'ACTIVE', id: { not: subscriptionId } },
-      orderBy: { endsAt: 'desc' },
-    });
+    const current = await tx.orm.public.Subscriptions
+      .where((row) =>
+        and(
+          row.memberId.eq(subscription.memberId),
+          row.status.eq('ACTIVE'),
+          row.id.neq(subscriptionId),
+        ),
+      )
+      .orderBy((row) => row.endsAt.desc())
+      .first();
 
     if (current) {
-      await tx.subscription.update({
-        where: { id: current.id },
-        data: { status: 'EXPIRED' },
+      await tx.orm.public.Subscriptions.where({ id: current.id }).update({
+        status: 'EXPIRED',
+        updatedAt: asTimestamp<TimestamptzString<6>>(now),
       });
     }
 
     const chainedEnd = current?.endsAt ?? null;
-    const start = chainedEnd && chainedEnd.getTime() > now.getTime() ? chainedEnd : now;
+    const start =
+      chainedEnd && new Date(chainedEnd).getTime() > now.getTime() ? new Date(chainedEnd) : now;
     const endsAt = new Date(start.getTime() + subscription.durationDaysAtPurchase * MS_PER_DAY);
 
-    await tx.subscription.update({
-      where: { id: subscriptionId },
-      data: {
-        status: 'ACTIVE',
-        startsAt: start,
-        endsAt,
-        approvedAt: now,
-        approvedById: actorId,
-      },
+    await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
+      status: 'ACTIVE',
+      startsAt: asTimestamp<TimestamptzString<6>>(start),
+      endsAt: asTimestamp<TimestamptzString<6>>(endsAt),
+      approvedAt: asTimestamp<TimestamptzString<6>>(now),
+      approvedById: actorId,
+      updatedAt: asTimestamp<TimestamptzString<6>>(now),
     });
 
     await this.audit.record(
@@ -493,7 +510,7 @@ export class MembershipsService implements OnModuleInit {
       memberId: subscription.memberId,
       type: 'MEMBERSHIP_APPROVED',
       dedupeKey: subscriptionId,
-      data: { subscriptionId, subject: subscription.planNameSnapshot as Prisma.InputJsonValue },
+      data: { subscriptionId, subject: subscription.planNameSnapshot as InputJsonValue },
     });
 
     return true;
@@ -501,10 +518,12 @@ export class MembershipsService implements OnModuleInit {
 
   /** Activates a subscription whose payment has already settled. */
   async approve(subscriptionId: string, actor: Actor): Promise<void> {
-    const subscription = await this.prisma.subscription.findUnique({
-      where: { id: subscriptionId },
-      include: { payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
-    });
+    const subscription = await this.prisma.orm.public.Subscriptions
+      .where({ id: subscriptionId })
+      .include('payments', (payments) =>
+        payments.orderBy((payment) => payment.createdAt.desc()).limit(1),
+      )
+      .first();
     if (!subscription) throw errors.notFound('subscription');
     if (subscription.status !== 'PENDING_APPROVAL') {
       throw new AppError(ErrorCode.INVALID_STATE, { context: { status: subscription.status } });
@@ -587,28 +606,30 @@ export class MembershipsService implements OnModuleInit {
   /* ------------------------------------------------------------------ */
 
   async cancel(subscriptionId: string, actor: Actor): Promise<void> {
+    const now = new Date();
     await this.prisma.runInTransaction(async (tx) => {
-      const subscription = await tx.subscription.findUnique({
-        where: { id: subscriptionId },
-        include: { payments: true },
-      });
+      const subscription = await tx.orm.public.Subscriptions
+        .where({ id: subscriptionId })
+        .include('payments')
+        .first();
       if (!subscription) throw errors.notFound('subscription');
       if (subscription.status === 'CANCELLED') return;
 
-      await tx.subscription.update({
-        where: { id: subscriptionId },
-        data: { status: 'CANCELLED' },
+      await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
+        status: 'CANCELLED',
+        updatedAt: asTimestamp<TimestamptzString<6>>(now),
       });
 
       // An unpaid obligation dies with the membership; a settled one is left
       // alone so the money stays on the books until a refund is recorded.
-      await tx.payment.updateMany({
-        where: {
-          subscriptionId,
-          status: { in: ['REQUIRED', 'PENDING', 'PENDING_CASH'] },
-        },
-        data: { status: 'CANCELLED' },
-      });
+      await tx.orm.public.Payments
+        .where((payment) =>
+          and(
+            payment.subscriptionId.eq(subscriptionId),
+            payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']),
+          ),
+        )
+        .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<TimestamptzString<6>>(now) });
 
       await this.audit.record(
         {
@@ -637,17 +658,24 @@ export class MembershipsService implements OnModuleInit {
    * advisory lock lives in the job wrapper.
    */
   async expireDue(now: Date = new Date()): Promise<number> {
-    const due = await this.prisma.subscription.findMany({
-      where: { status: 'ACTIVE', endsAt: { lte: now } },
-      select: { id: true, memberId: true, planNameSnapshot: true },
-    });
+    const due = await this.prisma.orm.public.Subscriptions
+      .where((subscription) =>
+        and(
+          subscription.status.eq('ACTIVE'),
+          subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
+        ),
+      )
+      .select('id', 'memberId', 'planNameSnapshot')
+      .all();
     if (due.length === 0) return 0;
 
     await this.prisma.runInTransaction(async (tx) => {
-      await tx.subscription.updateMany({
-        where: { id: { in: due.map((d) => d.id) } },
-        data: { status: 'EXPIRED' },
-      });
+      await tx.orm.public.Subscriptions
+        .where((subscription) => subscription.id.in(due.map((d) => d.id)))
+        .updateAll({
+          status: 'EXPIRED',
+          updatedAt: asTimestamp<TimestamptzString<6>>(now),
+        });
 
       for (const subscription of due) {
         await this.notifications.push(tx, {
@@ -656,7 +684,7 @@ export class MembershipsService implements OnModuleInit {
           dedupeKey: subscription.id,
           data: {
             subscriptionId: subscription.id,
-            subject: subscription.planNameSnapshot as Prisma.InputJsonValue,
+            subject: subscription.planNameSnapshot as InputJsonValue,
           },
         });
       }
@@ -670,10 +698,16 @@ export class MembershipsService implements OnModuleInit {
   async remindExpiring(now: Date = new Date()): Promise<number> {
     const horizon = new Date(now.getTime() + EXPIRY_WARNING_DAYS * MS_PER_DAY);
 
-    const expiring = await this.prisma.subscription.findMany({
-      where: { status: 'ACTIVE', endsAt: { gt: now, lte: horizon } },
-      select: { id: true, memberId: true, planNameSnapshot: true, endsAt: true },
-    });
+    const expiring = await this.prisma.orm.public.Subscriptions
+      .where((subscription) =>
+        and(
+          subscription.status.eq('ACTIVE'),
+          subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now)),
+          subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(horizon)),
+        ),
+      )
+      .select('id', 'memberId', 'planNameSnapshot', 'endsAt')
+      .all();
     if (expiring.length === 0) return 0;
 
     await this.prisma.runInTransaction(async (tx) => {
@@ -684,7 +718,7 @@ export class MembershipsService implements OnModuleInit {
           dedupeKey: subscription.id,
           data: {
             subscriptionId: subscription.id,
-            subject: subscription.planNameSnapshot as Prisma.InputJsonValue,
+            subject: subscription.planNameSnapshot as InputJsonValue,
           },
         });
       }
@@ -703,13 +737,14 @@ export class MembershipsService implements OnModuleInit {
       status: MembershipStatus;
       priceAtPurchaseMinor: bigint;
       currencyAtPurchaseCode: string;
-      currency: { exponent: number };
+      /** The FK to `currencies` is not null, so the row is always present. */
+      currencies: { exponent: number } | null;
       durationDaysAtPurchase: number;
       entitlementSnapshot: unknown;
-      requestedAt: Date;
-      startsAt: Date | null;
-      endsAt: Date | null;
-      approvedAt: Date | null;
+      requestedAt: string;
+      startsAt: string | null;
+      endsAt: string | null;
+      approvedAt: string | null;
       approvedById: string | null;
       isRenewal: boolean;
     },
@@ -720,7 +755,7 @@ export class MembershipsService implements OnModuleInit {
     const isActive = subscription.status === 'ACTIVE';
 
     const daysRemaining =
-      endsAt === null ? null : Math.ceil((endsAt.getTime() - now) / MS_PER_DAY);
+      endsAt === null ? null : Math.ceil((new Date(endsAt).getTime() - now) / MS_PER_DAY);
 
     return {
       id: subscription.id,
@@ -729,17 +764,17 @@ export class MembershipsService implements OnModuleInit {
       status: subscription.status,
       priceAtPurchaseMinor: subscription.priceAtPurchaseMinor.toString(),
       currencyAtPurchase: subscription.currencyAtPurchaseCode,
-      currencyExponent: subscription.currency.exponent,
+      currencyExponent: subscription.currencies!.exponent,
       durationDaysAtPurchase: subscription.durationDaysAtPurchase,
       entitlementSnapshot: subscription.entitlementSnapshot,
-      requestedAt: subscription.requestedAt.toISOString(),
-      startsAt: subscription.startsAt?.toISOString() ?? null,
-      endsAt: endsAt?.toISOString() ?? null,
-      approvedAt: subscription.approvedAt?.toISOString() ?? null,
+      requestedAt: toIso(subscription.requestedAt),
+      startsAt: toIso(subscription.startsAt),
+      endsAt: toIso(endsAt),
+      approvedAt: toIso(subscription.approvedAt),
       approvedBy: subscription.approvedById,
       isRenewal: subscription.isRenewal,
       paymentId,
-      isLapsed: isActive && endsAt !== null && endsAt.getTime() <= now,
+      isLapsed: isActive && endsAt !== null && new Date(endsAt).getTime() <= now,
       isExpiringSoon:
         isActive &&
         daysRemaining !== null &&

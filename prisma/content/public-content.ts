@@ -55,11 +55,11 @@
 import type {
   ContentSectionKey,
   EntitlementMode,
+  InputJsonValue,
   MembershipPeriod,
-  Prisma,
   ServiceIcon,
   Weekday,
-} from '@prisma/client';
+} from '../../src/core/prisma/types';
 
 /* -------------------------------------------------------------------------- */
 /* Shared shapes                                                               */
@@ -601,7 +601,7 @@ export const CANONICAL_SCHEDULE_NAME: LocalizedText = t('Regular', 'الأوقا
 
 export interface CanonicalSection {
   key: ContentSectionKey;
-  payload: Prisma.InputJsonObject;
+  payload: Record<string, InputJsonValue>;
 }
 
 const HERO_IMAGE: MediaRef = {

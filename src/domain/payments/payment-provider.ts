@@ -1,4 +1,4 @@
-import type { PaymentMethod } from '@prisma/client';
+import type { PaymentMethod } from '../../core/prisma/types';
 
 /**
  * The contract every payment provider implements.

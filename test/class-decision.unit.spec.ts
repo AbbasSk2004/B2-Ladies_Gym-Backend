@@ -1,4 +1,4 @@
-import type { ClassSessionStatus } from '@prisma/client';
+import type { ClassSessionStatus } from '../src/core/prisma/types';
 import { recommendClassDecision } from '../src/domain/classes/classes.service';
 
 /**

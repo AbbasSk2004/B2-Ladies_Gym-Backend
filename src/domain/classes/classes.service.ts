@@ -1,10 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { ClassSessionStatus, Prisma } from '@prisma/client';
+import type { ClassSession, ClassSessionStatus, InputJsonValue, JsonValue } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { toIso } from '../../core/util/dates';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ClassPricingService } from './class-pricing.service';
 import type { CreateClassDto, UpdateClassDto } from './dto/class.dto';
@@ -12,9 +15,24 @@ import { EnrollmentsService } from './enrollments.service';
 import type { ClassRecommendation, ClassSessionView } from './views';
 
 /** Payment states that mean money is still owed for a place. */
-const OUTSTANDING: Prisma.PaymentWhereInput['status'] = {
-  in: ['REQUIRED', 'PENDING', 'PENDING_CASH'],
-};
+const OUTSTANDING_STATUSES = ['REQUIRED', 'PENDING', 'PENDING_CASH'] as const;
+
+/**
+ * The `orm` surface shared by the process-wide client and an open transaction.
+ *
+ * `countsFor` runs both inside the status transaction and on a plain read, so
+ * the client it is handed is whichever the caller has — and only `orm` is read.
+ */
+type OrmClient = Pick<TxContext, 'orm'>;
+
+/**
+ * A JS instant as the PostgreSQL timestamp text the contract's columns carry.
+ *
+ * Prisma 8 reads and writes `timestamptz` through the `*String` codecs, so a
+ * write takes the database's own text form. `asTimestamp` is the shared cast;
+ * `Timestamptz` is the brand a session's timestamp columns carry.
+ */
+type Timestamptz = ClassSession['updatedAt'];
 
 export interface ClassActor {
   userId: string;
@@ -47,26 +65,53 @@ const AUDIT_FOR_STATUS = {
   COMPLETED: 'CLASS_COMPLETED',
 } as const;
 
-const SESSION_SELECT = {
-  id: true,
-  title: true,
-  description: true,
-  coachLabel: true,
-  location: true,
-  startsAt: true,
-  durationMinutes: true,
-  enrollmentDeadline: true,
-  minParticipants: true,
-  maxParticipants: true,
-  status: true,
-  priceMinor: true,
-  currencyCode: true,
-  currency: { select: { exponent: true } },
-  notes: true,
-  createdAt: true,
-  cancelledAt: true,
-  completedAt: true,
-} as const satisfies Prisma.ClassSessionSelect;
+/**
+ * The columns every session view is built from.
+ *
+ * The currency travels with the row so the view can format the price without a
+ * second read; only its exponent is consumed, but the whole row comes back.
+ */
+const SESSION_FIELDS = [
+  'id',
+  'title',
+  'description',
+  'coachLabel',
+  'location',
+  'startsAt',
+  'durationMinutes',
+  'enrollmentDeadline',
+  'minParticipants',
+  'maxParticipants',
+  'status',
+  'priceMinor',
+  'currencyCode',
+  'notes',
+  'createdAt',
+  'cancelledAt',
+  'completedAt',
+] as const;
+
+/** A session as `SESSION_FIELDS` projects it, with its currency's exponent. */
+type SessionRow = {
+  id: string;
+  title: JsonValue;
+  description: JsonValue;
+  coachLabel: JsonValue;
+  location: JsonValue | null;
+  startsAt: string;
+  durationMinutes: number;
+  enrollmentDeadline: string;
+  minParticipants: number;
+  maxParticipants: number;
+  status: ClassSessionStatus;
+  priceMinor: bigint;
+  currencyCode: string;
+  notes: string | null;
+  createdAt: string;
+  cancelledAt: string | null;
+  completedAt: string | null;
+  currencies: { exponent: number };
+};
 
 /**
  * Sessions that are visible outside the admin application.
@@ -77,8 +122,6 @@ const SESSION_SELECT = {
  * layer instead of the query.
  */
 const PUBLIC_STATUSES: ClassSessionStatus[] = ['OPEN', 'CONFIRMED', 'COMPLETED'];
-
-type SessionRow = Prisma.ClassSessionGetPayload<{ select: typeof SESSION_SELECT }>;
 
 @Injectable()
 export class ClassesService {
@@ -105,25 +148,29 @@ export class ClassesService {
       maxParticipants: input.maxParticipants,
     });
 
-    const session = await this.prisma.classSession.create({
-      data: {
-        title: input.title as unknown as Prisma.InputJsonValue,
-        description: input.description as unknown as Prisma.InputJsonValue,
-        coachLabel: input.coachLabel as unknown as Prisma.InputJsonValue,
-        location: (input.location ?? null) as unknown as Prisma.InputJsonValue,
-        startsAt: new Date(input.startsAt),
+    const now = new Date();
+    const session = await this.prisma.orm.public.ClassSessions
+      .select(...SESSION_FIELDS)
+      .include('currencies')
+      .create({
+        title: input.title as unknown as InputJsonValue,
+        description: input.description as unknown as InputJsonValue,
+        coachLabel: input.coachLabel as unknown as InputJsonValue,
+        location: (input.location ?? null) as unknown as InputJsonValue,
+        startsAt: asTimestamp<Timestamptz>(new Date(input.startsAt)),
         durationMinutes: input.durationMinutes,
-        enrollmentDeadline: new Date(input.enrollmentDeadline),
+        enrollmentDeadline: asTimestamp<Timestamptz>(new Date(input.enrollmentDeadline)),
         minParticipants: input.minParticipants,
         maxParticipants: input.maxParticipants,
         priceMinor: BigInt(input.priceMinor),
-        currencyCode: input.currencyCode,
+        currencyCode: asVarchar<3>(input.currencyCode),
         notes: input.notes ?? null,
         // Every session starts as a draft. Publishing is a separate, audited act.
         status: 'DRAFT',
-      },
-      select: SESSION_SELECT,
-    });
+        // Prisma 6's `@updatedAt` set this on insert; the contract has no
+        // default, so it is stamped here.
+        updatedAt: asTimestamp<Timestamptz>(now),
+      });
 
     await this.audit.record({
       action: 'CLASS_CREATED',
@@ -135,7 +182,7 @@ export class ClassesService {
       ip: actor.ip ?? null,
       userAgent: actor.userAgent ?? null,
       metadata: {
-        startsAt: session.startsAt.toISOString(),
+        startsAt: toIso(session.startsAt),
         priceMinor: session.priceMinor.toString(),
         currency: session.currencyCode,
       },
@@ -162,10 +209,10 @@ export class ClassesService {
 
     if (patch.currencyCode) await this.assertCurrencyExists(patch.currencyCode);
 
-    const startsAt = patch.startsAt ? new Date(patch.startsAt) : current.startsAt;
+    const startsAt = patch.startsAt ? new Date(patch.startsAt) : new Date(current.startsAt);
     const enrollmentDeadline = patch.enrollmentDeadline
       ? new Date(patch.enrollmentDeadline)
-      : current.enrollmentDeadline;
+      : new Date(current.enrollmentDeadline);
     const minParticipants = patch.minParticipants ?? current.minParticipants;
     const maxParticipants = patch.maxParticipants ?? current.maxParticipants;
 
@@ -179,41 +226,47 @@ export class ClassesService {
      * overbooked. Growing capacity is always fine.
      */
     if (patch.maxParticipants !== undefined && patch.maxParticipants < current.maxParticipants) {
-      const taken = await this.prisma.classEnrollment.count({
-        where: { sessionId: id, status: { not: 'CANCELLED' } },
-      });
-      if (patch.maxParticipants < taken) {
+      const taken = await this.prisma.orm.public.ClassEnrollments
+        .where((enrollment) => enrollment.sessionId.eq(id))
+        .where((enrollment) => enrollment.status.neq('CANCELLED'))
+        .aggregate((aggregate) => ({ n: aggregate.count() }));
+      if (patch.maxParticipants < taken.n) {
         throw new AppError(ErrorCode.CONFLICT, {
           message: 'Capacity cannot be lowered below the places already taken',
-          context: { taken, requested: patch.maxParticipants },
+          context: { taken: taken.n, requested: patch.maxParticipants },
         });
       }
     }
 
-    const session = await this.prisma.classSession.update({
-      where: { id },
-      data: {
-        ...(patch.title ? { title: patch.title as unknown as Prisma.InputJsonValue } : {}),
+    const session = await this.prisma.orm.public.ClassSessions
+      .select(...SESSION_FIELDS)
+      .include('currencies')
+      .where({ id })
+      .update({
+        ...(patch.title ? { title: patch.title as unknown as InputJsonValue } : {}),
         ...(patch.description
-          ? { description: patch.description as unknown as Prisma.InputJsonValue }
+          ? { description: patch.description as unknown as InputJsonValue }
           : {}),
         ...(patch.coachLabel
-          ? { coachLabel: patch.coachLabel as unknown as Prisma.InputJsonValue }
+          ? { coachLabel: patch.coachLabel as unknown as InputJsonValue }
           : {}),
         ...(patch.location !== undefined
-          ? { location: patch.location as unknown as Prisma.InputJsonValue }
+          ? { location: patch.location as unknown as InputJsonValue }
           : {}),
-        ...(patch.startsAt ? { startsAt } : {}),
+        ...(patch.startsAt ? { startsAt: asTimestamp<Timestamptz>(startsAt) } : {}),
         ...(patch.durationMinutes ? { durationMinutes: patch.durationMinutes } : {}),
-        ...(patch.enrollmentDeadline ? { enrollmentDeadline } : {}),
+        ...(patch.enrollmentDeadline ? { enrollmentDeadline: asTimestamp<Timestamptz>(enrollmentDeadline) } : {}),
         ...(patch.minParticipants !== undefined ? { minParticipants } : {}),
         ...(patch.maxParticipants !== undefined ? { maxParticipants } : {}),
         ...(patch.priceMinor ? { priceMinor: BigInt(patch.priceMinor) } : {}),
-        ...(patch.currencyCode ? { currencyCode: patch.currencyCode } : {}),
+        ...(patch.currencyCode ? { currencyCode: asVarchar<3>(patch.currencyCode) } : {}),
         ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
-      },
-      select: SESSION_SELECT,
-    });
+        // Prisma 6's `@updatedAt` bumped this on every edit; stamped here.
+        updatedAt: asTimestamp<Timestamptz>(new Date()),
+      });
+    // The row was read at the top of this method, so this only ever fires on a
+    // concurrent delete between the read and the write.
+    if (!session) throw errors.notFound('class');
 
     await this.audit.record({
       action: 'CLASS_UPDATED',
@@ -253,16 +306,15 @@ export class ClassesService {
       // Serialise with concurrent enrollment and other transitions on this
       // session. Without it, a member can take the last place at the same
       // moment the session is cancelled.
-      await tx.$queryRaw`
-        SELECT id FROM class_sessions
-        WHERE id = CAST(${id} AS uuid)
-        FOR UPDATE
-      `;
+      const locked = await tx.orm.public.ClassSessions.where({ id }).forUpdate().first();
+      if (!locked) throw errors.notFound('class');
 
-      const session = await tx.classSession.findUniqueOrThrow({
-        where: { id },
-        select: SESSION_SELECT,
-      });
+      const session = await tx.orm.public.ClassSessions
+        .select(...SESSION_FIELDS)
+        .include('currencies')
+        .where({ id })
+        .first();
+      if (!session) throw errors.notFound('class');
 
       if (!ALLOWED_TRANSITIONS[session.status].includes(status)) {
         throw new AppError(ErrorCode.INVALID_STATE, {
@@ -280,15 +332,16 @@ export class ClassesService {
        * counted, so a cancellation can drop a class back below the line.
        */
       if (status === 'CONFIRMED') {
-        const acceptedCount = await tx.classEnrollment.count({
-          where: { sessionId: id, status: { not: 'CANCELLED' } },
-        });
+        const accepted = await tx.orm.public.ClassEnrollments
+          .where((enrollment) => enrollment.sessionId.eq(id))
+          .where((enrollment) => enrollment.status.neq('CANCELLED'))
+          .aggregate((aggregate) => ({ n: aggregate.count() }));
 
-        if (acceptedCount < session.minParticipants) {
+        if (accepted.n < session.minParticipants) {
           throw new AppError(ErrorCode.CONFLICT, {
             message: `This class needs ${session.minParticipants} places taken to be confirmed`,
             context: {
-              acceptedCount,
+              acceptedCount: accepted.n,
               minParticipants: session.minParticipants,
             },
           });
@@ -296,15 +349,18 @@ export class ClassesService {
       }
 
       const now = new Date();
-      const updated = await tx.classSession.update({
-        where: { id },
-        data: {
+      const updated = await tx.orm.public.ClassSessions
+        .select(...SESSION_FIELDS)
+        .include('currencies')
+        .where({ id })
+        .update({
           status,
-          ...(status === 'CANCELLED' ? { cancelledAt: now } : {}),
-          ...(status === 'COMPLETED' ? { completedAt: now } : {}),
-        },
-        select: SESSION_SELECT,
-      });
+          ...(status === 'CANCELLED' ? { cancelledAt: asTimestamp<Timestamptz>(now) } : {}),
+          ...(status === 'COMPLETED' ? { completedAt: asTimestamp<Timestamptz>(now) } : {}),
+          updatedAt: asTimestamp<Timestamptz>(now),
+        });
+      // The row is held under the lock taken above, so this cannot be null.
+      if (!updated) throw errors.notFound('class');
 
       if (status === 'CONFIRMED') {
         await this.grantPlaces(tx, updated);
@@ -369,13 +425,14 @@ export class ClassesService {
    *    database rather than in a flag here.
    */
   private async grantPlaces(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     session: SessionRow,
   ): Promise<void> {
-    const accepted = await tx.classEnrollment.findMany({
-      where: { sessionId: session.id, status: 'ACCEPTED' },
-      select: { id: true, memberId: true, coveredByPlan: true },
-    });
+    const accepted = await tx.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(session.id))
+      .where((enrollment) => enrollment.status.eq('ACCEPTED'))
+      .select('id', 'memberId', 'coveredByPlan')
+      .all();
 
     if (accepted.length === 0) return;
 
@@ -387,10 +444,11 @@ export class ClassesService {
      * late is stamped at reservation for the same reason. Conditional on the
      * column being empty, so a re-run cannot move the timestamp forward.
      */
-    await tx.classEnrollment.updateMany({
-      where: { sessionId: session.id, status: 'ACCEPTED', confirmedAt: null },
-      data: { confirmedAt: new Date() },
-    });
+    await tx.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(session.id))
+      .where((enrollment) => enrollment.status.eq('ACCEPTED'))
+      .where((enrollment) => enrollment.confirmedAt.isNull())
+      .updateAll({ confirmedAt: asTimestamp<Timestamptz>(new Date()) });
 
     for (const enrollment of accepted) {
       // Already covered when she reserved it. The allowance was consumed then
@@ -414,10 +472,10 @@ export class ClassesService {
       });
 
       if (price.coveredByPlan) {
-        await tx.classEnrollment.updateMany({
-          where: { id: enrollment.id, coveredByPlan: false },
-          data: { coveredByPlan: true },
-        });
+        await tx.orm.public.ClassEnrollments
+          .where((place) => place.id.eq(enrollment.id))
+          .where((place) => place.coveredByPlan.eq(false))
+          .updateAll({ coveredByPlan: true });
         continue;
       }
 
@@ -430,7 +488,7 @@ export class ClassesService {
           id: enrollment.id,
           memberId: enrollment.memberId,
           sessionId: session.id,
-          sessionTitle: session.title as Prisma.InputJsonValue,
+          sessionTitle: session.title as InputJsonValue,
         },
         { amountMinor: price.amountMinor, currencyCode: price.currencyCode },
         null,
@@ -451,37 +509,35 @@ export class ClassesService {
    * would be the same kind of history-editing that this whole correction removes.
    */
   private async releasePlaces(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     sessionId: string,
     now: Date,
   ): Promise<void> {
-    await tx.classEnrollment.updateMany({
-      where: { sessionId, status: 'ACCEPTED' },
-      data: { status: 'CANCELLED', cancelledAt: now },
-    });
+    await tx.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(sessionId))
+      .where((enrollment) => enrollment.status.eq('ACCEPTED'))
+      .updateAll({ status: 'CANCELLED', cancelledAt: asTimestamp<Timestamptz>(now) });
 
-    await tx.payment.updateMany({
-      where: {
-        enrollmentId: { in: await this.enrollmentIds(tx, sessionId) },
-        status: { in: ['REQUIRED', 'PENDING', 'PENDING_CASH'] },
-      },
-      data: { status: 'CANCELLED' },
-    });
+    const enrollmentIds = await this.enrollmentIds(tx, sessionId);
+    await tx.orm.public.Payments
+      .where((payment) => payment.enrollmentId.in(enrollmentIds))
+      .where((payment) => payment.status.in(OUTSTANDING_STATUSES))
+      .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<Timestamptz>(now) });
   }
 
   private async enrollmentIds(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     sessionId: string,
   ): Promise<string[]> {
-    const rows = await tx.classEnrollment.findMany({
-      where: { sessionId },
-      select: { id: true },
-    });
+    const rows = await tx.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(sessionId))
+      .select('id')
+      .all();
     return rows.map((row) => row.id);
   }
 
   private async notifyEnrolled(
-    tx: Prisma.TransactionClient,
+    tx: TxContext,
     sessionId: string,
     status: Exclude<ClassSessionStatus, 'DRAFT'>,
     session: SessionRow,
@@ -490,10 +546,11 @@ export class ClassesService {
       status === 'CONFIRMED' ? 'CLASS_CONFIRMED' : status === 'CANCELLED' ? 'CLASS_CANCELLED' : null;
     if (!type) return;
 
-    const enrolled = await tx.classEnrollment.findMany({
-      where: { sessionId, status: { not: 'CANCELLED' } },
-      select: { memberId: true },
-    });
+    const enrolled = await tx.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(sessionId))
+      .where((enrollment) => enrollment.status.neq('CANCELLED'))
+      .select('memberId')
+      .all();
 
     for (const { memberId } of enrolled) {
       await this.notifications.push(tx, {
@@ -502,7 +559,7 @@ export class ClassesService {
         // Keyed on the session, so a re-run cannot produce a second notice for
         // the same decision.
         dedupeKey: sessionId,
-        data: { classSessionId: sessionId, subject: session.title as Prisma.InputJsonValue },
+        data: { classSessionId: sessionId, subject: session.title as InputJsonValue },
       });
     }
   }
@@ -528,24 +585,25 @@ export class ClassesService {
    * Idempotent: the conditional update matches nothing on a second run.
    */
   async completeDue(now: Date = new Date()): Promise<number> {
-    const candidates = await this.prisma.classSession.findMany({
-      where: { status: { in: ['OPEN', 'CONFIRMED'] } },
-      select: { id: true, startsAt: true, durationMinutes: true },
-    });
+    const candidates = await this.prisma.orm.public.ClassSessions
+      .where((session) => session.status.in(['OPEN', 'CONFIRMED']))
+      .select('id', 'startsAt', 'durationMinutes')
+      .all();
 
     const finished = candidates.filter(
       (session) =>
-        session.startsAt.getTime() + session.durationMinutes * 60_000 <= now.getTime(),
+        new Date(session.startsAt).getTime() + session.durationMinutes * 60_000 <= now.getTime(),
     );
     if (finished.length === 0) return 0;
 
-    const { count } = await this.prisma.classSession.updateMany({
-      where: {
-        id: { in: finished.map((session) => session.id) },
-        status: { in: ['OPEN', 'CONFIRMED'] },
-      },
-      data: { status: 'COMPLETED', completedAt: now },
-    });
+    const count = await this.prisma.orm.public.ClassSessions
+      .where((session) => session.id.in(finished.map((session) => session.id)))
+      .where((session) => session.status.in(['OPEN', 'CONFIRMED']))
+      .updateAndCount({
+        status: 'COMPLETED',
+        completedAt: asTimestamp<Timestamptz>(now),
+        updatedAt: asTimestamp<Timestamptz>(now),
+      });
 
     if (count > 0) {
       this.logger.log(`class-completion: ${count} session(s) closed`);
@@ -583,26 +641,23 @@ export class ClassesService {
     skip: number;
     statuses?: ClassSessionStatus[];
   }): Promise<Page<ClassSessionView>> {
-    const where: Prisma.ClassSessionWhereInput = query.statuses
-      ? { status: { in: query.statuses } }
-      : {};
+    const statuses = query.statuses;
+    const filtered = statuses
+      ? this.prisma.orm.public.ClassSessions.where((session) => session.status.in(statuses))
+      : this.prisma.orm.public.ClassSessions;
 
     const [total, rows] = await Promise.all([
-      this.prisma.classSession.count({ where }),
-      this.prisma.classSession.findMany({
-        where,
-        orderBy: { startsAt: 'desc' },
-        skip: query.skip,
-        take: query.pageSize,
-        select: {
-          ...SESSION_SELECT,
-          _count: {
-            select: {
-              enrollments: { where: { status: { not: 'CANCELLED' } } },
-            },
-          },
-        },
-      }),
+      filtered.aggregate((aggregate) => ({ n: aggregate.count() })),
+      filtered
+        .select(...SESSION_FIELDS)
+        .include('currencies')
+        .include('classEnrollments', (enrollment) =>
+          enrollment.where((place) => place.status.neq('CANCELLED')).count(),
+        )
+        .orderBy((session) => session.startsAt.desc())
+        .offset(query.skip)
+        .limit(query.pageSize)
+        .all(),
     ]);
 
     const outstanding = await this.outstandingCounts(rows.map((row) => row.id));
@@ -610,23 +665,25 @@ export class ClassesService {
     return {
       items: rows.map((row) =>
         this.toView(row, {
-          enrolledCount: row._count.enrollments,
+          enrolledCount: row.classEnrollments,
           outstandingCount: outstanding.get(row.id) ?? 0,
         }),
       ),
       page: query.page,
       pageSize: query.pageSize,
-      total,
-      hasMore: query.skip + rows.length < total,
+      total: total.n,
+      hasMore: query.skip + rows.length < total.n,
     };
   }
 
   /** Public or member-facing detail. A draft session is a 404, not a hidden row. */
   async getPublic(id: string): Promise<ClassSessionView> {
-    const session = await this.prisma.classSession.findFirst({
-      where: { id, status: { in: PUBLIC_STATUSES } },
-      select: SESSION_SELECT,
-    });
+    const session = await this.prisma.orm.public.ClassSessions
+      .select(...SESSION_FIELDS)
+      .include('currencies')
+      .where((row) => row.id.eq(id))
+      .where((row) => row.status.in(PUBLIC_STATUSES))
+      .first();
     if (!session) throw errors.notFound('class');
     return this.withCounts(session);
   }
@@ -636,10 +693,11 @@ export class ClassesService {
   }
 
   private async requireSession(id: string): Promise<SessionRow> {
-    const session = await this.prisma.classSession.findUnique({
-      where: { id },
-      select: SESSION_SELECT,
-    });
+    const session = await this.prisma.orm.public.ClassSessions
+      .select(...SESSION_FIELDS)
+      .include('currencies')
+      .where((row) => row.id.eq(id))
+      .first();
     if (!session) throw errors.notFound('class');
     return session;
   }
@@ -656,40 +714,45 @@ export class ClassesService {
   }
 
   private async countsFor(
-    client: Prisma.TransactionClient,
+    client: OrmClient,
     sessionId: string,
   ): Promise<{ enrolledCount: number; outstandingCount: number }> {
-    const enrolledCount = await client.classEnrollment.count({
-      where: { sessionId, status: { not: 'CANCELLED' } },
-    });
-    const outstandingCount = await client.classEnrollment.count({
-      where: { sessionId, status: { not: 'CANCELLED' }, payments: { some: { status: OUTSTANDING } } },
-    });
-    return { enrolledCount, outstandingCount };
+    const enrolled = await client.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(sessionId))
+      .where((enrollment) => enrollment.status.neq('CANCELLED'))
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
+    const outstanding = await client.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.eq(sessionId))
+      .where((enrollment) => enrollment.status.neq('CANCELLED'))
+      .where((enrollment) =>
+        enrollment.payments.some((payment) => payment.status.in(OUTSTANDING_STATUSES)),
+      )
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
+    return { enrolledCount: enrolled.n, outstandingCount: outstanding.n };
   }
 
   /** One grouped query for a page of sessions, rather than one per row. */
   private async outstandingCounts(sessionIds: string[]): Promise<Map<string, number>> {
     if (sessionIds.length === 0) return new Map();
 
-    const rows = await this.prisma.classEnrollment.groupBy({
-      by: ['sessionId'],
-      where: {
-        sessionId: { in: sessionIds },
-        status: { not: 'CANCELLED' },
-        payments: { some: { status: OUTSTANDING } },
-      },
-      _count: { _all: true },
-    });
+    const rows = await this.prisma.orm.public.ClassEnrollments
+      .where((enrollment) => enrollment.sessionId.in(sessionIds))
+      .where((enrollment) => enrollment.status.neq('CANCELLED'))
+      .where((enrollment) =>
+        enrollment.payments.some((payment) => payment.status.in(OUTSTANDING_STATUSES)),
+      )
+      .groupBy('sessionId')
+      .aggregate((aggregate) => ({ n: aggregate.count() }));
 
-    return new Map(rows.map((row) => [row.sessionId, row._count._all]));
+    return new Map(rows.map((row) => [row.sessionId, row.n]));
   }
 
   private toView(
     session: SessionRow,
     counts: { enrolledCount: number; outstandingCount: number },
   ): ClassSessionView {
-    const endsAt = new Date(session.startsAt.getTime() + session.durationMinutes * 60_000);
+    const startsAt = new Date(session.startsAt);
+    const endsAt = new Date(startsAt.getTime() + session.durationMinutes * 60_000);
     const now = Date.now();
 
     return {
@@ -698,20 +761,20 @@ export class ClassesService {
       description: session.description,
       coachLabel: session.coachLabel,
       location: session.location,
-      startsAt: session.startsAt.toISOString(),
+      startsAt: toIso(session.startsAt),
       endsAt: endsAt.toISOString(),
       durationMinutes: session.durationMinutes,
-      enrollmentDeadline: session.enrollmentDeadline.toISOString(),
+      enrollmentDeadline: toIso(session.enrollmentDeadline),
       minParticipants: session.minParticipants,
       maxParticipants: session.maxParticipants,
       status: session.status,
       priceMinor: session.priceMinor.toString(),
       currencyCode: session.currencyCode,
-      currencyExponent: session.currency.exponent,
+      currencyExponent: session.currencies.exponent,
       notes: session.notes,
-      createdAt: session.createdAt.toISOString(),
-      cancelledAt: session.cancelledAt?.toISOString() ?? null,
-      completedAt: session.completedAt?.toISOString() ?? null,
+      createdAt: toIso(session.createdAt),
+      cancelledAt: toIso(session.cancelledAt),
+      completedAt: toIso(session.completedAt),
       enrolledCount: counts.enrolledCount,
       outstandingCount: counts.outstandingCount,
       recommendation: recommendClassDecision(session, counts.enrolledCount),
@@ -733,8 +796,8 @@ export class ClassesService {
         session.status === 'OPEN' && counts.enrolledCount >= session.minParticipants,
       isOpenForEnrollment:
         (session.status === 'OPEN' || session.status === 'CONFIRMED') &&
-        session.startsAt.getTime() > now &&
-        session.enrollmentDeadline.getTime() > now &&
+        startsAt.getTime() > now &&
+        new Date(session.enrollmentDeadline).getTime() > now &&
         counts.enrolledCount < session.maxParticipants,
     };
   }
@@ -771,10 +834,10 @@ export class ClassesService {
   }
 
   private async assertCurrencyExists(code: string): Promise<void> {
-    const currency = await this.prisma.currency.findUnique({
-      where: { code },
-      select: { code: true },
-    });
+    const currency = await this.prisma.orm.public.Currencies
+      .where((row) => row.code.eq(asVarchar<3>(code)))
+      .select('code')
+      .first();
     if (!currency) throw errors.validation({ currencyCode: ['isIn'] });
   }
 }

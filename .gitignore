@@ -15,6 +15,15 @@ coverage/
 prisma/*.db
 prisma/*.db-journal
 
+# Generated Prisma Client output. ORM 8 has no `prisma generate`; the build and
+# typecheck paths emit the contract (`npm run contract:emit`) instead, and this
+# application imports the contract rather than a generated client. The entry is
+# kept so a stale directory from an earlier Prisma can never be committed.
+src/generated/
+
+# Composer build output (the self-contained deployment bundle)
+dist-compute/
+
 # Logs
 *.log
 npm-debug.log*
@@ -24,3 +33,7 @@ npm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+.agents/
+.cursor/
+.devin/
+.claude/

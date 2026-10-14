@@ -1,3 +1,7 @@
+// Must be first: it populates `process.env` before any module that reads it at
+// load time — notably the connection pool in `core/prisma/db.ts` — is evaluated.
+import './core/config/load-env';
+
 import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -84,12 +88,42 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
 
   app.enableShutdownHooks();
 
-  if (config.isProduction) {
-    app.getHttpAdapter().getInstance().set('trust proxy', 1);
-  }
+  /**
+   * How far to believe `X-Forwarded-For`.
+   *
+   * Prisma Compute routes external HTTP to this process through a platform
+   * router, so without this every request would appear to come from that router
+   * and one client could exhaust a rate-limit bucket for everybody.
+   *
+   * The value is a HOP COUNT, never `true`. `trust proxy: true` believes the
+   * whole header, and the header is client-supplied: one request with
+   * `X-Forwarded-For: 1.2.3.4` would then be counted against a bucket of its own
+   * choosing, which is a rate-limit bypass rather than a rate limit. Express
+   * counts hops from the socket inwards — with a count of 1 it discards the
+   * rightmost entry (the address the router appended) and takes the next one,
+   * which is the address that router actually saw. A forged entry is therefore
+   * ignored rather than believed, and `req.ip` and `req.ips[0]` — the value
+   * `ThrottlerGuard` keys on — agree.
+   *
+   * The one number that is wrong is the one that does not match the deployment:
+   * too low and every client shares the router's bucket, too high and a forged
+   * entry becomes the client address. `TRUST_PROXY_HOPS` exists so the operator
+   * can correct it from the Console, and docs/deployment.md §10 describes how to
+   * confirm it against a real deployment.
+   */
+  app.getHttpAdapter().getInstance().set('trust proxy', config.trustProxyHops);
 }
 
-async function bootstrap(): Promise<void> {
+/**
+ * Boots the application.
+ *
+ * Exported because there are two entry points: this one when the process owns
+ * its own configuration (`node dist/src/main`, and the integration tests), and
+ * `compute/server.ts` when Prisma Compute supplies the port and the database as
+ * dependencies. Both must produce the identical application, so the pipeline is
+ * assembled here once.
+ */
+export async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
 
   // `rawBody` is required to verify the payment provider's webhook signature:
@@ -111,8 +145,12 @@ async function bootstrap(): Promise<void> {
   // to 127.0.0.1 or to ::1. `0.0.0.0` is IPv4 only, and on a machine whose hosts
   // file points `localhost` at ::1 the connection is refused with no hint as to
   // why — a browser hides nothing here, unlike curl, which quietly retries IPv4.
-  await app.listen(config.port, '::');
-  logger.log(`Listening on ${config.apiUrl} (port ${config.port})`);
+  //
+  // A host may be supplied instead. Prisma Compute routes external HTTP to the
+  // VM and a loopback-only listener would be unreachable there, so
+  // `compute/server.ts` passes '0.0.0.0' explicitly.
+  await app.listen(config.port, config.host);
+  logger.log(`Listening on ${config.apiUrl} (host ${config.host}, port ${config.port})`);
 }
 
 // Only run when executed directly, so importing this file from a test does not

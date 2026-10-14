@@ -51,7 +51,11 @@ export interface MailConfig {
 }
 
 export interface PaymentConfig {
-  provider: 'mock' | 'whish';
+  /**
+   * `disabled` is the only value production accepts today. See the loader for
+   * why, and for why the default differs by environment.
+   */
+  provider: 'disabled' | 'mock' | 'whish';
   whish: {
     baseUrl: string;
     merchantId: string;
@@ -64,6 +68,8 @@ export interface AppConfig {
   env: 'development' | 'test' | 'production';
   isProduction: boolean;
   port: number;
+  /** Address to bind. `::` is dual-stack; use `0.0.0.0` behind a port-forwarding host. */
+  host: string;
   apiUrl: string;
   topology: DeploymentTopology;
 
@@ -108,6 +114,21 @@ export interface AppConfig {
 
   throttle: { enabled: boolean };
   jobs: { enabled: boolean };
+
+  /**
+   * How many proxies in front of this process are believed when deriving the
+   * client address from `X-Forwarded-For`. 0 means "believe none". Never a
+   * boolean: `trust proxy: true` believes a header any client can set.
+   */
+  trustProxyHops: number;
+
+  admin: {
+    /**
+     * TOTP second factor for the administrator account. Required in
+     * production; empty elsewhere means the second factor is off.
+     */
+    totpSecret: string;
+  };
 
   frontend: {
     revalidateUrl: string;
@@ -237,12 +258,133 @@ export function loadConfiguration(): AppConfig {
     );
   }
 
+  /* ---- Mail ------------------------------------------------------------- */
+
+  /**
+   * The transport is an explicit choice in production, and `log` is refused
+   * there.
+   *
+   * `log` prints what would have been emailed — and the only mail this
+   * application sends is a password-reset code, which is a live credential for
+   * the account it belongs to. Shipping application logs to a third party is
+   * ordinary practice, so a code in the log stream is a code in somebody else's
+   * system. Refusing rather than warning is deliberate: a deployment that
+   * silently sends nothing has a password-reset flow that cannot work, and the
+   * operator hears about it from a member who cannot get back in.
+   */
+  if (isProduction && (process.env['MAIL_TRANSPORT']?.trim() ?? '') === '') {
+    throw new ConfigError(
+      'MAIL_TRANSPORT must be set in production. There is no default here: ' +
+        '"log" would write password-reset codes to the log stream.',
+    );
+  }
+
   const mailTransport = oneOf('MAIL_TRANSPORT', ['log', 'smtp'] as const, 'log');
+
+  if (isProduction && mailTransport === 'log') {
+    throw new ConfigError(
+      'MAIL_TRANSPORT=log is refused in production: it writes password-reset ' +
+        'codes to the log stream and delivers nothing. Set MAIL_TRANSPORT=smtp.',
+    );
+  }
+
+  const smtpHost = optional('SMTP_HOST', '');
+
+  if (mailTransport === 'smtp') {
+    // Checked at boot rather than at the first send. A transport that cannot
+    // deliver is a broken password-reset flow, and nothing discovers that until
+    // a member cannot get back into her account.
+    if (smtpHost === '') {
+      throw new ConfigError('SMTP_HOST must be set when MAIL_TRANSPORT=smtp.');
+    }
+    if ((process.env['MAIL_FROM']?.trim() ?? '') === '') {
+      throw new ConfigError(
+        'MAIL_FROM must be set when MAIL_TRANSPORT=smtp. The built-in default ' +
+          'uses a .example domain, which no receiving server will accept.',
+      );
+    }
+  }
+
+  /* ---- Payments --------------------------------------------------------- */
+
+  /**
+   * The default differs by environment on purpose, because no single value is
+   * right for both.
+   *
+   * Development gets the mock provider: it is what makes the whole payment core
+   * — obligations, attempts, idempotency, webhook dedupe, reconciliation —
+   * testable with no credentials. Production gets `disabled`, which is a
+   * visible, explicit "this deployment takes no online payments" and is the
+   * truth until the Whish adapter is implemented and verified against a
+   * sandbox. `mock` is refused outright there: it keeps its ledger in memory
+   * and redirects the member to a URL that takes no money, so a member would be
+   * shown a payment flow that cannot complete.
+   */
+  const configuredProvider = process.env['PAYMENT_PROVIDER']?.trim() ?? '';
+
+  const paymentProvider =
+    configuredProvider === ''
+      ? isProduction
+        ? ('disabled' as const)
+        : ('mock' as const)
+      : oneOf('PAYMENT_PROVIDER', ['disabled', 'mock', 'whish'] as const, 'mock');
+
+  if (isProduction && paymentProvider === 'mock') {
+    throw new ConfigError(
+      'PAYMENT_PROVIDER=mock is refused in production. The mock provider is a ' +
+        'development double: its ledger is in memory and its redirect takes no ' +
+        'money. Use PAYMENT_PROVIDER=disabled until Whish is implemented and ' +
+        'verified against a sandbox.',
+    );
+  }
+
+  const whishBaseUrl = optional('WHISH_BASE_URL', '');
+  const whishMerchantId = optional('WHISH_MERCHANT_ID', '');
+
+  if (paymentProvider === 'whish' && (whishBaseUrl === '' || whishMerchantId === '')) {
+    throw new ConfigError(
+      'PAYMENT_PROVIDER=whish requires WHISH_BASE_URL and WHISH_MERCHANT_ID. ' +
+        'Without them the deployment starts healthy and fails on the member’s ' +
+        'first payment attempt instead of at boot.',
+    );
+  }
+
+  /**
+   * Required only when Whish is the selected provider. Demanding it from a
+   * deployment that takes no online payments is a boot failure with no purpose,
+   * and it teaches an operator to set a credential she does not need.
+   */
+  const whishWebhookSecret =
+    paymentProvider === 'whish'
+      ? requiredInProduction('WHISH_WEBHOOK_SECRET')
+      : optional('WHISH_WEBHOOK_SECRET', '');
+
+  /* ---- The administrator's second factor -------------------------------- */
+
+  /**
+   * Required in production, optional — and off — everywhere else.
+   *
+   * Deliberately NOT `requiredInProduction`: that invents a random value
+   * outside production, and a random hex string is not a base32 TOTP secret. It
+   * would switch the second factor ON in development with a secret nobody can
+   * produce a code for, locking the developer out of the admin portal. Empty
+   * means "no second factor", which is a choice only development may make.
+   */
+  const adminTotpSecret = process.env['ADMIN_TOTP_SECRET']?.trim() ?? '';
+
+  if (isProduction && adminTotpSecret === '') {
+    throw new ConfigError(
+      'ADMIN_TOTP_SECRET must be set in production. The administrator account is ' +
+        'the only one with authority over payments and member data, there is no ' +
+        'account lockout, and without this the second factor is silently off.',
+    );
+  }
 
   return Object.freeze({
     env,
     isProduction,
     port: int('PORT', 3001, 1, 65_535),
+    host: optional('HOST', '::'),
     apiUrl: optional('API_URL', 'http://localhost:3001').replace(/\/+$/, ''),
     topology,
 
@@ -294,7 +436,7 @@ export function loadConfiguration(): AppConfig {
       transport: mailTransport,
       from: optional('MAIL_FROM', 'Ladies Gym <no-reply@ladiesgym.example>'),
       smtp: {
-        host: optional('SMTP_HOST', ''),
+        host: smtpHost,
         port: int('SMTP_PORT', 587, 1, 65_535),
         secure: bool('SMTP_SECURE', false),
         user: optional('SMTP_USER', ''),
@@ -303,17 +445,27 @@ export function loadConfiguration(): AppConfig {
     },
 
     payments: {
-      provider: oneOf('PAYMENT_PROVIDER', ['mock', 'whish'] as const, 'mock'),
+      provider: paymentProvider,
       whish: {
-        baseUrl: optional('WHISH_BASE_URL', ''),
-        merchantId: optional('WHISH_MERCHANT_ID', ''),
-        webhookSecret: requiredInProduction('WHISH_WEBHOOK_SECRET'),
+        baseUrl: whishBaseUrl,
+        merchantId: whishMerchantId,
+        webhookSecret: whishWebhookSecret,
         currency: oneOf('WHISH_CURRENCY', ['USD', 'LBP'] as const, 'LBP'),
       },
     },
 
     throttle: { enabled: bool('THROTTLE_ENABLED', true) },
     jobs: { enabled: bool('JOBS_ENABLED', true) },
+
+    /**
+     * One hop by default, which is the shape of a single platform router in
+     * front of the process. See `configureApp` for why this is a count and not
+     * a boolean, and §10 of docs/deployment.md for how to confirm the real
+     * number for a deployment.
+     */
+    trustProxyHops: int('TRUST_PROXY_HOPS', 1, 0, 5),
+
+    admin: { totpSecret: adminTotpSecret },
 
     frontend: {
       revalidateUrl: optional('FRONTEND_REVALIDATE_URL', ''),

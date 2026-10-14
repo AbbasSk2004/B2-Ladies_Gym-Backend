@@ -20,9 +20,11 @@
  * brief fixes the per-visit price at 400,000 LBP.
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { and } from '@prisma/orm-postgres/orm-client';
 import { generateStrongPassword, hashPassword } from '../src/core/auth/password';
+import { asTimestamp, asVarchar, type InputJsonValue, type User } from '../src/core/prisma/types';
 import { importCanonicalContent } from './content/import-content';
 
 // Node 20.12+/24 can load .env without a dependency.
@@ -30,13 +32,34 @@ if (existsSync('.env')) {
   process.loadEnvFile('.env');
 }
 
-const prisma = new PrismaClient();
+/**
+ * The process-wide client, required rather than imported.
+ *
+ * `db.ts` builds its `pg.Pool` when it is first evaluated and reads
+ * `DATABASE_URL` at that moment. A top-level `import` would be hoisted ahead of
+ * the `loadEnvFile` above, so the client would be sized against an environment
+ * that does not have the file's variables yet. Requiring it here puts the load
+ * first.
+ */
+const { db, pool } = require('../src/core/prisma/db') as typeof import('../src/core/prisma/db');
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
 
 const t = (en: string, ar: string): { en: string; ar: string } => ({ en, ar });
+
+/** A `timestamptz` write value; every timestamp column shares this shape. */
+type Timestamp = User['updatedAt'];
+
+/** A timestamp column's value, built from a `Date` as PostgreSQL's text form. */
+const timestamp = (value: Date): Timestamp => asTimestamp<Timestamp>(value);
+
+/**
+ * The current instant, for the rows Prisma 6's `@updatedAt` used to stamp for
+ * us. Prisma 8 dropped the directive, so every write states `updatedAt` itself.
+ */
+const now = (): Timestamp => timestamp(new Date());
 
 /** Minor units. USD has exponent 2, LBP has exponent 0. */
 const USD = (major: number): bigint => BigInt(Math.round(major * 100));
@@ -134,17 +157,33 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
   const email = requireEnv('ADMIN_EMAIL').toLowerCase();
   const phone = requireEnv('ADMIN_PHONE');
 
-  const alreadySeeded = await prisma.user.findUnique({
-    where: { emailNormalized: email },
-    select: { credential: { select: { userId: true } } },
-  });
+  const alreadySeeded = await db.orm.public.Users
+    .where((user) => user.emailNormalized.eq(asVarchar<254>(email)))
+    .select('id', 'role')
+    .include('credentials', (credential) => credential.select('userId'))
+    .first();
 
-  const resetting = options.resetPassword && alreadySeeded?.credential !== undefined;
+  // The upsert below writes `role = 'ADMIN'`. Against a row that already exists
+  // that is a promotion, and holding an address is not evidence of being the
+  // administrator: refuse rather than silently widen somebody's authority.
+  // Creating an administrator is this script's job; promoting a member is a
+  // decision for a human to make deliberately.
+  if (alreadySeeded && alreadySeeded.role !== 'ADMIN') {
+    throw new Error(
+      `A ${alreadySeeded.role} account already uses ${email}. Refusing to promote it to ` +
+        'ADMIN. Choose another ADMIN_EMAIL, or change that account deliberately first.',
+    );
+  }
+
+  // The account exists whenever the lookup found a row — `credentials` is null
+  // for a user who has never had a password set, which is why this tests the
+  // row's existence rather than the relation.
+  const resetting = options.resetPassword && alreadySeeded !== null;
 
   // A re-seed must never reset a live password. If the account already has a
   // credential, generate nothing — printing a fresh password here would show
   // one that is not the one on the row.
-  if (alreadySeeded?.credential && !options.resetPassword) {
+  if (alreadySeeded?.credentials && !options.resetPassword) {
     console.log(`  admin: ${email} (already exists — password unchanged)`);
     return;
   }
@@ -182,55 +221,69 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
   });
 
   const phoneNormalized = phone.replace(/[\s()\-.]/g, '');
+  const firstName = process.env.ADMIN_FIRST_NAME?.trim() || 'Studio';
+  const fatherName = process.env.ADMIN_FATHER_NAME?.trim() || '';
+  const familyName = process.env.ADMIN_FAMILY_NAME?.trim() || 'Owner';
+  const updatedAt = now();
 
-  const user = await prisma.user.upsert({
-    where: { emailNormalized: email },
-    update: {
-      role: 'ADMIN',
-      firstName: process.env.ADMIN_FIRST_NAME?.trim() || 'Studio',
-      fatherName: process.env.ADMIN_FATHER_NAME?.trim() || '',
-      familyName: process.env.ADMIN_FAMILY_NAME?.trim() || 'Owner',
-      phone,
-      phoneNormalized,
-      status: 'ACTIVE',
-    },
+  // The upsert conflicts on `email_normalized`, which is a unique index rather
+  // than a declared `@@unique` — so the ORM's typed `upsert` cannot name it as a
+  // conflict target. The raw lane keeps the original statement, and with it the
+  // exact conflict key and the exact create/update payloads. `id` is generated
+  // here because `@default(uuid(7))` is a client-side default with no DDL, so
+  // the column has none of its own.
+  const [user] = await db.runtime().query(
+    db.raw.sql`
+      INSERT INTO users
+        (id, role, first_name, father_name, family_name, email, email_normalized, phone, phone_normalized, status, updated_at)
+      VALUES
+        (${randomUUID()}, ${'ADMIN'}, ${firstName}, ${fatherName}, ${familyName}, ${email}, ${email}, ${phone}, ${phoneNormalized}, ${'ACTIVE'}, ${updatedAt})
+      ON CONFLICT (email_normalized) DO UPDATE SET
+        role = EXCLUDED.role,
+        first_name = EXCLUDED.first_name,
+        father_name = EXCLUDED.father_name,
+        family_name = EXCLUDED.family_name,
+        phone = EXCLUDED.phone,
+        phone_normalized = EXCLUDED.phone_normalized,
+        status = EXCLUDED.status,
+        updated_at = EXCLUDED.updated_at
+      RETURNING id
+    `
+      .returnsRow({ id: 'pg/uuid@1' })
+      .build(),
+  );
+
+  if (!user) throw new Error('Seeding the administrator did not return a row.');
+
+  await db.orm.public.Credentials.upsert({
     create: {
-      role: 'ADMIN',
-      firstName: process.env.ADMIN_FIRST_NAME?.trim() || 'Studio',
-      fatherName: process.env.ADMIN_FATHER_NAME?.trim() || '',
-      familyName: process.env.ADMIN_FAMILY_NAME?.trim() || 'Owner',
-      email,
-      emailNormalized: email,
-      phone,
-      phoneNormalized,
-      status: 'ACTIVE',
+      userId: user.id,
+      passwordHash: asVarchar<255>(hash),
+      algo: asVarchar<32>('argon2id'),
+      params: params as unknown as InputJsonValue,
+      updatedAt,
     },
-  });
-
-  await prisma.credential.upsert({
-    where: { userId: user.id },
     // Never overwrite an existing password on re-seed — that would silently
     // reset a live admin's credential. `--reset-admin-password` is the one
     // exception, and it is an explicit instruction rather than a side effect.
     update: resetting
-      ? { passwordHash: hash, algo: 'argon2id', params: params as unknown as Prisma.InputJsonValue }
-      : {},
-    create: {
-      userId: user.id,
-      passwordHash: hash,
-      algo: 'argon2id',
-      params: params as unknown as Prisma.InputJsonValue,
-    },
+      ? {
+          passwordHash: asVarchar<255>(hash),
+          algo: asVarchar<32>('argon2id'),
+          params: params as unknown as InputJsonValue,
+          updatedAt,
+        }
+      : { updatedAt },
+    conflictOn: { userId: user.id },
   });
 
   // A reset must not leave a live session behind: whoever knew the old password
   // may still be holding a cookie, and the point of rotating a credential is
   // that the old one stops working.
   if (resetting) {
-    await prisma.session.updateMany({
-      where: { userId: user.id, revokedAt: null },
-      data: { revokedAt: new Date(), revokedReason: 'PASSWORD_RESET' },
-    });
+    await db.orm.public.Sessions
+      .where((session) => and(session.userId.eq(user.id), session.revokedAt.isNull()))
+      .updateAll({ revokedAt: updatedAt, revokedReason: asVarchar<64>('PASSWORD_RESET') });
     console.log(`  admin: ${email} — PASSWORD RESET, existing sessions revoked`);
   } else {
     console.log(`  admin: ${email}`);
@@ -275,7 +328,7 @@ async function seedAdmin(options: { resetPassword: boolean }): Promise<void> {
  * seed no longer upserts them itself.
  */
 async function seedContent(): Promise<void> {
-  const report = await importCanonicalContent(prisma, { overwrite: true });
+  const report = await importCanonicalContent(db, { overwrite: true });
   console.log(
     `  content: ${report.created.length} created, ${report.filled.length} filled, ` +
       `${report.unchanged.length} unchanged`,
@@ -295,9 +348,15 @@ async function seedLockers(): Promise<void> {
 
   for (let index = 1; index <= count; index += 1) {
     const label = String(index);
-    const existing = await prisma.lockerKey.findUnique({ where: { label } });
+    const existing = await db.orm.public.LockerKeys
+      .where((key) => key.label.eq(asVarchar<32>(label)))
+      .first();
     if (existing) continue;
-    await prisma.lockerKey.create({ data: { label, state: 'AVAILABLE' } });
+    await db.orm.public.LockerKeys.create({
+      label: asVarchar<32>(label),
+      state: 'AVAILABLE',
+      updatedAt: now(),
+    });
     created += 1;
   }
 
@@ -320,56 +379,71 @@ async function seedDevelopmentData(): Promise<void> {
 
   const phone = '+96170000001';
   const phoneNormalized = phone.replace(/[\s()\-.]/g, '');
+  const updatedAt = now();
 
-  const user = await prisma.user.upsert({
-    where: { phoneNormalized },
-    update: {},
-    create: {
-      role: 'MEMBER',
-      firstName: 'Sample',
-      fatherName: '',
-      familyName: 'Member',
-      displayName: 'Sample Member',
-      phone,
-      phoneNormalized,
-      status: 'ACTIVE',
-    },
-  });
+  // Conflicting on `phone_normalized` — again a unique index, not a declared
+  // `@@unique` — so the raw lane carries the upsert and its conflict key.
+  const [memberUser] = await db.runtime().query(
+    db.raw.sql`
+      INSERT INTO users
+        (id, role, first_name, father_name, family_name, display_name, phone, phone_normalized, status, updated_at)
+      VALUES
+        (${randomUUID()}, ${'MEMBER'}, ${'Sample'}, ${''}, ${'Member'}, ${'Sample Member'}, ${phone}, ${phoneNormalized}, ${'ACTIVE'}, ${updatedAt})
+      ON CONFLICT (phone_normalized) DO UPDATE SET updated_at = EXCLUDED.updated_at
+      RETURNING id
+    `
+      .returnsRow({ id: 'pg/uuid@1' })
+      .build(),
+  );
 
-  await prisma.member.upsert({
-    where: { userId: user.id },
-    update: {},
-    create: { userId: user.id, note: 'Development seed record.' },
-  });
+  if (!memberUser) throw new Error('Seeding the sample member did not return a row.');
+
+  await db.runtime().execute(
+    db.raw.sql`
+      INSERT INTO members (id, user_id, note, updated_at)
+      VALUES (${randomUUID()}, ${memberUser.id}, ${'Development seed record.'}, ${updatedAt})
+      ON CONFLICT (user_id) DO UPDATE SET updated_at = EXCLUDED.updated_at
+    `
+      .affectedCount()
+      .build(),
+  );
 
   const startsAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
   startsAt.setHours(18, 0, 0, 0);
 
-  const existingClass = await prisma.classSession.findFirst({
-    where: { title: { equals: t('Reformer Pilates', 'بيلاتس ريفورمير') } },
-  });
+  // `title` is a JSONB column, and Prisma 8's ORM exposes no JSON predicate, so
+  // the existence check drops to raw equality. JSONB comparison ignores key
+  // order, which is exactly the `equals` filter it replaces.
+  const existingClass = await db.runtime().query(
+    db.raw.sql`
+      SELECT id FROM class_sessions
+      WHERE title = ${JSON.stringify(t('Reformer Pilates', 'بيلاتس ريفورمير'))}::jsonb
+      LIMIT 1
+    `
+      .returnsRow({ id: 'pg/uuid@1' })
+      .build(),
+  );
 
-  if (!existingClass) {
-    await prisma.classSession.create({
-      data: {
-        title: t('Reformer Pilates', 'بيلاتس ريفورمير'),
-        description: t(
-          'A controlled, low-impact session for posture and core strength.',
-          'حصة هادئة ومنضبطة لتحسين وضعية الجسم وقوة منطقة الوسط.',
-        ),
-        coachLabel: t('Pilates coach', 'مدرّبة البيلاتس'),
-        location: t('Studio 1', 'الاستديو 1'),
-        startsAt,
-        durationMinutes: 55,
-        enrollmentDeadline: new Date(startsAt.getTime() - 2 * 60 * 60 * 1000),
-        minParticipants: 3,
-        maxParticipants: 12,
-        status: 'OPEN',
-        // 400,000 LBP: the per-visit price. A plan with no per-class price of
-        // its own falls through to this.
-        priceMinor: LBP(400_000),
-        currencyCode: 'LBP',
-      },
+  if (existingClass.length === 0) {
+    await db.orm.public.ClassSessions.create({
+      title: t('Reformer Pilates', 'بيلاتس ريفورمير'),
+      description: t(
+        'A controlled, low-impact session for posture and core strength.',
+        'حصة هادئة ومنضبطة لتحسين وضعية الجسم وقوة منطقة الوسط.',
+      ),
+      coachLabel: t('Pilates coach', 'مدرّبة البيلاتس'),
+      location: t('Studio 1', 'الاستديو 1'),
+      startsAt: timestamp(startsAt),
+      durationMinutes: 55,
+      enrollmentDeadline: timestamp(new Date(startsAt.getTime() - 2 * 60 * 60 * 1000)),
+      minParticipants: 3,
+      maxParticipants: 12,
+      status: 'OPEN',
+      // 400,000 LBP: the per-visit price. A plan with no per-class price of
+      // its own falls through to this.
+      priceMinor: LBP(400_000),
+      currencyCode: asVarchar<3>('LBP'),
+      updatedAt,
     });
   }
 
@@ -382,8 +456,21 @@ async function seedDevelopmentData(): Promise<void> {
 
 async function main(): Promise<void> {
   const resetPassword = process.argv.includes('--reset-admin-password');
+  const adminOnly = process.argv.includes('--admin-only');
   console.log('Seeding…');
   await seedAdmin({ resetPassword });
+
+  // A deployed database wants its administrator and nothing else. The sample
+  // member and class below exist so a developer's API has something to return,
+  // and neither belongs on a preview or production database — the member is an
+  // account nobody asked for, and the class is a session that will never run.
+  // Content is not lost by stopping here: it is the one canonical set that
+  // `npm run content:bootstrap` imports anyway. See `seedContent` above.
+  if (adminOnly) {
+    console.log('Done (administrator only).');
+    return;
+  }
+
   // Currencies, plans, sections, services, reviews, FAQs and opening hours all
   // come from the one canonical content import — see `seedContent` above.
   await seedContent();
@@ -400,7 +487,9 @@ if (require.main === module) {
       console.error('Seed failed:', error instanceof Error ? error.message : error);
       process.exitCode = 1;
     })
-    .finally(() => {
-      void prisma.$disconnect();
+    .finally(async () => {
+      // Close the client, then the pool it was handed, so the process exits.
+      await db.close();
+      if (!pool.ended) await pool.end();
     });
 }

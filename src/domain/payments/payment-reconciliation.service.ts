@@ -1,6 +1,9 @@
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import { and } from '@prisma/orm-postgres/orm-client';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { AuditService } from '../../core/audit/audit.service';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { PaymentEvents } from './payment-events';
 import {
   PAYMENT_PROVIDER,
@@ -86,38 +89,41 @@ export class PaymentReconciliationService {
   private async pollProviderForPending(
     now: Date,
   ): Promise<{ settled: number; unchanged: number }> {
-    const candidates = await this.prisma.payment.findMany({
-      where: {
-        status: 'PENDING',
-        provider: { not: null },
-        createdAt: { lt: new Date(now.getTime() - POLL_AFTER_MS) },
-        attempts: { some: { providerReference: { not: null } } },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: MAX_PER_RUN,
-      select: {
-        id: true,
-        memberId: true,
-        purpose: true,
-        amountMinor: true,
-        currencyCode: true,
-        subscriptionId: true,
-        enrollmentId: true,
-        provider: true,
-        attempts: {
-          where: { providerReference: { not: null } },
-          orderBy: { startedAt: 'desc' },
-          take: 1,
-          select: { providerReference: true },
-        },
-      },
-    });
+    const candidates = await this.prisma.orm.public.Payments
+      .where((payment) =>
+        and(
+          payment.status.eq('PENDING'),
+          payment.provider.isNotNull(),
+          payment.createdAt.lt(asTimestamp<TimestamptzString<6>>(new Date(now.getTime() - POLL_AFTER_MS))),
+          payment.paymentAttempts.some((attempt) => attempt.providerReference.isNotNull()),
+        ),
+      )
+      .orderBy((payment) => payment.createdAt.asc())
+      .limit(MAX_PER_RUN)
+      .select(
+        'id',
+        'memberId',
+        'purpose',
+        'amountMinor',
+        'currencyCode',
+        'subscriptionId',
+        'enrollmentId',
+        'provider',
+      )
+      .include('paymentAttempts', (attempts) =>
+        attempts
+          .where((attempt) => attempt.providerReference.isNotNull())
+          .orderBy((attempt) => attempt.startedAt.desc())
+          .limit(1)
+          .select('providerReference'),
+      )
+      .all();
 
     let settled = 0;
     let unchanged = 0;
 
     for (const payment of candidates) {
-      const providerReference = payment.attempts[0]?.providerReference;
+      const providerReference = payment.paymentAttempts[0]?.providerReference;
       if (!providerReference || !payment.provider) {
         unchanged++;
         continue;
@@ -247,25 +253,29 @@ export class PaymentReconciliationService {
    * wearing a different hat.
    */
   private async replayUnactivated(): Promise<number> {
-    const stuckSubscriptions = await this.prisma.payment.findMany({
-      where: {
-        status: 'PAID',
-        purpose: 'MEMBERSHIP',
-        subscription: { status: { in: ['PENDING_PAYMENT', 'PENDING_APPROVAL'] } },
-      },
-      orderBy: { paidAt: 'asc' },
-      take: MAX_PER_RUN,
-      select: {
-        id: true,
-        memberId: true,
-        purpose: true,
-        amountMinor: true,
-        currencyCode: true,
-        provider: true,
-        subscriptionId: true,
-        enrollmentId: true,
-      },
-    });
+    const stuckSubscriptions = await this.prisma.orm.public.Payments
+      .where((payment) =>
+        and(
+          payment.status.eq('PAID'),
+          payment.purpose.eq('MEMBERSHIP'),
+          payment.subscription.some((subscription) =>
+            subscription.status.in(['PENDING_PAYMENT', 'PENDING_APPROVAL']),
+          ),
+        ),
+      )
+      .orderBy((payment) => payment.paidAt.asc())
+      .limit(MAX_PER_RUN)
+      .select(
+        'id',
+        'memberId',
+        'purpose',
+        'amountMinor',
+        'currencyCode',
+        'provider',
+        'subscriptionId',
+        'enrollmentId',
+      )
+      .all();
 
     /**
      * Raw SQL because the probe spans two tables on a key Prisma cannot express:
@@ -274,22 +284,11 @@ export class PaymentReconciliationService {
      * A cancelled place is excluded deliberately. The listener says nothing about
      * one, so including it would re-announce for ever and never repair.
      */
-    const stuckPlaces = await this.prisma.$queryRaw<
-      {
-        id: string;
-        memberId: string;
-        purpose: 'CLASS';
-        amountMinor: bigint;
-        currencyCode: string;
-        provider: string | null;
-        subscriptionId: string | null;
-        enrollmentId: string | null;
-      }[]
-    >`
+    const stuckPlacesPlan = this.prisma.raw.sql`
       SELECT
         p.id,
         p.member_id       AS "memberId",
-        p.purpose,
+        p.purpose::text   AS "purpose",
         p.amount_minor    AS "amountMinor",
         p.currency_code   AS "currencyCode",
         p.provider,
@@ -308,7 +307,29 @@ export class PaymentReconciliationService {
         )
       ORDER BY p.paid_at ASC
       LIMIT ${MAX_PER_RUN}
-    `;
+    `
+      .returnsRow({
+        id: 'pg/uuid@1',
+        memberId: 'pg/uuid@1',
+        purpose: 'pg/text@1',
+        amountMinor: 'pg/int8@1',
+        currencyCode: 'pg/text@1',
+        provider: { codecId: 'pg/text@1', nullable: true },
+        subscriptionId: { codecId: 'pg/uuid@1', nullable: true },
+        enrollmentId: { codecId: 'pg/uuid@1', nullable: true },
+      })
+      .build();
+
+    const stuckPlaces = (await this.prisma.runtime().query(stuckPlacesPlan)) as {
+      id: string;
+      memberId: string;
+      purpose: 'CLASS';
+      amountMinor: bigint;
+      currencyCode: string;
+      provider: string | null;
+      subscriptionId: string | null;
+      enrollmentId: string | null;
+    }[];
 
     let repaired = 0;
 
@@ -331,10 +352,10 @@ export class PaymentReconciliationService {
       // Confirmed rather than assumed: the listener swallows its own errors, so
       // re-announcing is not evidence that anything changed.
       const settled = payment.subscriptionId
-        ? (await this.prisma.subscription.findUnique({
-            where: { id: payment.subscriptionId },
-            select: { status: true },
-          }))?.status === 'ACTIVE'
+        ? (await this.prisma.orm.public.Subscriptions
+            .where({ id: payment.subscriptionId })
+            .select('status')
+            .first())?.status === 'ACTIVE'
         : await this.notificationDelivered(payment.memberId, payment.id);
 
       if (settled) {
@@ -365,28 +386,29 @@ export class PaymentReconciliationService {
    * the listener swallows its own errors by design.
    */
   private async notificationDelivered(memberId: string, paymentId: string): Promise<boolean> {
-    const notice = await this.prisma.notification.findUnique({
-      where: {
-        memberId_type_dedupeKey: {
-          memberId,
-          type: 'PAYMENT_CONFIRMED',
-          dedupeKey: paymentId,
-        },
-      },
-      select: { id: true },
-    });
+    const notice = await this.prisma.orm.public.Notifications
+      .where((notification) =>
+        and(
+          notification.memberId.eq(memberId),
+          notification._type.eq('PAYMENT_CONFIRMED'),
+          notification.dedupeKey.eq(asVarchar<128>(paymentId)),
+        ),
+      )
+      .select('id')
+      .first();
     return notice !== null;
   }
 
   /** Closes attempts nobody ever completed. */
   private async abandonStaleAttempts(now: Date): Promise<number> {
-    const { count } = await this.prisma.paymentAttempt.updateMany({
-      where: {
-        status: 'STARTED',
-        startedAt: { lt: new Date(now.getTime() - ABANDON_AFTER_MS) },
-      },
-      data: { status: 'ABANDONED', completedAt: now },
-    });
+    const count = await this.prisma.orm.public.PaymentAttempts
+      .where((attempt) =>
+        and(
+          attempt.status.eq('STARTED'),
+          attempt.startedAt.lt(asTimestamp<TimestamptzString<6>>(new Date(now.getTime() - ABANDON_AFTER_MS))),
+        ),
+      )
+      .updateAndCount({ status: 'ABANDONED', completedAt: asTimestamp<TimestamptzString<6>>(now) });
     return count;
   }
 }
