@@ -145,8 +145,8 @@ to `ACCEPTED` — the single fact all three shared. `CANCELLED`, `ATTENDED` and
 ```bash
 npm install
 cp .env.example .env          # then fill in ADMIN_PASSWORD and the secrets
-npm run prisma:generate
-npm run migrate:dev           # creates the schema and applies the invariants
+npm run contract:emit         # emits prisma/contract.json etc. (ORM 8: `prisma generate` is gone)
+npm run db:update             # creates the schema from the contract and applies the invariants
 npm run db:seed
 npm run start:dev
 ```
@@ -444,6 +444,23 @@ start a payment at all — that is intended, not a gap.
 
 Only one provider route is reachable per deployment (`PAYMENT_PROVIDER`), so a
 Whish deployment does not also expose the mock's endpoint.
+
+### Production takes no online payments, and says so
+
+`PAYMENT_PROVIDER` has three values, and production accepts exactly one of them:
+
+| Value | Where it is allowed | What it does |
+|---|---|---|
+| `disabled` | everywhere — **the production default** | Refuses every online attempt by name and rejects every webhook. Desk (cash) payments are unaffected. |
+| `mock` | development and test only | An in-memory ledger whose redirect takes no money. **Refused at boot in production**, because it would show a member a payment flow that cannot complete. |
+| `whish` | anywhere, but only with `WHISH_BASE_URL` and `WHISH_MERCHANT_ID` set | Fails closed on the unimplemented seams below. Requires `WHISH_WEBHOOK_SECRET` in production. |
+
+`disabled` is a provider rather than an absent one so that "this deployment takes
+no online payments" is a value an operator chooses and can read back from the
+startup banner (`payments.provider: disabled`) — not an accident, and not a mock
+quietly standing in for a real gateway. Enable `whish` only once the adapter is
+implemented and verified against a sandbox; the setup guards make that a
+deliberate act rather than an environment variable somebody flipped.
 
 ### Refunds are not implemented
 

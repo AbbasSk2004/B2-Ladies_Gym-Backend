@@ -275,7 +275,11 @@ export class IdentityService {
 
     if (user.status !== 'ACTIVE') throw errors.suspended();
 
-    const secret = process.env.ADMIN_TOTP_SECRET?.trim();
+    // Read from the validated configuration, not `process.env`: this file is
+    // not a second place that knows about the environment, and the value is
+    // guaranteed present in production by the startup guard in app-config.ts.
+    // Empty means "no second factor", which production never permits.
+    const secret = this.config.admin.totpSecret;
     if (secret) {
       if (!totp) {
         throw new AppError(ErrorCode.FORBIDDEN, {

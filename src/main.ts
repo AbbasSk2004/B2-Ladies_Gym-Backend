@@ -88,9 +88,30 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
 
   app.enableShutdownHooks();
 
-  if (config.isProduction) {
-    app.getHttpAdapter().getInstance().set('trust proxy', 1);
-  }
+  /**
+   * How far to believe `X-Forwarded-For`.
+   *
+   * Prisma Compute routes external HTTP to this process through a platform
+   * router, so without this every request would appear to come from that router
+   * and one client could exhaust a rate-limit bucket for everybody.
+   *
+   * The value is a HOP COUNT, never `true`. `trust proxy: true` believes the
+   * whole header, and the header is client-supplied: one request with
+   * `X-Forwarded-For: 1.2.3.4` would then be counted against a bucket of its own
+   * choosing, which is a rate-limit bypass rather than a rate limit. Express
+   * counts hops from the socket inwards — with a count of 1 it discards the
+   * rightmost entry (the address the router appended) and takes the next one,
+   * which is the address that router actually saw. A forged entry is therefore
+   * ignored rather than believed, and `req.ip` and `req.ips[0]` — the value
+   * `ThrottlerGuard` keys on — agree.
+   *
+   * The one number that is wrong is the one that does not match the deployment:
+   * too low and every client shares the router's bucket, too high and a forged
+   * entry becomes the client address. `TRUST_PROXY_HOPS` exists so the operator
+   * can correct it from the Console, and docs/deployment.md §10 describes how to
+   * confirm it against a real deployment.
+   */
+  app.getHttpAdapter().getInstance().set('trust proxy', config.trustProxyHops);
 }
 
 /**

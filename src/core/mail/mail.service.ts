@@ -36,7 +36,12 @@ export class MailService {
       `If you did not request this, you can ignore this message.`;
 
     if (this.config.mail.transport === 'log') {
-      // Never logged in production: the transport defaults to smtp there.
+      // Unreachable in production, and not because of anything in this file:
+      // `loadConfiguration()` refuses `MAIL_TRANSPORT=log` when NODE_ENV is
+      // production, so a deployment that reaches this line cannot have come up
+      // with a log transport. The code below is a live credential for the
+      // account it belongs to, which is why that guard is a startup failure
+      // rather than a warning.
       this.logger.warn(`[DEV MAIL] to=${to} subject="${subject}" code=${code}`);
       return;
     }

@@ -9,6 +9,7 @@ import { PaymentJobs } from './payment.jobs';
 import { AdminPaymentsController, MyPaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { PaymentWebhookController } from './payments.webhook.controller';
+import { DisabledPaymentProvider } from './providers/disabled-payment.provider';
 import { MockPaymentProvider } from './providers/mock-payment.provider';
 import { WhishPaymentProvider } from './providers/whish-payment.provider';
 
@@ -32,23 +33,36 @@ import { WhishPaymentProvider } from './providers/whish-payment.provider';
     PaymentJobs,
 
     /**
-     * Both providers are constructed; the factory picks one.
+     * Every provider is constructed; the factory picks one.
      *
-     * Constructing the unused one is deliberate — it makes `PAYMENT_PROVIDER`
+     * Constructing the unused ones is deliberate — it makes `PAYMENT_PROVIDER`
      * a single well-typed token rather than a conditional graph, and it means a
      * misconfigured Whish deployment fails when it is used rather than failing
-     * to boot an otherwise healthy mock deployment.
+     * to boot an otherwise healthy mock deployment. The misconfiguration that
+     * could not be caught here — `whish` selected with no credentials — is a
+     * startup failure in `app-config.ts` instead.
      */
     MockPaymentProvider,
     WhishPaymentProvider,
+    DisabledPaymentProvider,
     {
       provide: PAYMENT_PROVIDER,
-      inject: [APP_CONFIG, MockPaymentProvider, WhishPaymentProvider],
+      inject: [APP_CONFIG, MockPaymentProvider, WhishPaymentProvider, DisabledPaymentProvider],
       useFactory: (
         config: AppConfig,
         mock: MockPaymentProvider,
         whish: WhishPaymentProvider,
-      ): PaymentProvider => (config.payments.provider === 'whish' ? whish : mock),
+        disabled: DisabledPaymentProvider,
+      ): PaymentProvider => {
+        switch (config.payments.provider) {
+          case 'whish':
+            return whish;
+          case 'disabled':
+            return disabled;
+          default:
+            return mock;
+        }
+      },
     },
   ],
   /**

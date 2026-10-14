@@ -4,34 +4,63 @@ name: Deploy to Prisma Compute
 # Prisma Compute deployment workflow for the B2 Ladies Gym Backend
 # =============================================================================
 #
-# This workflow deploys the Prisma ORM 8 backend to Prisma Compute preview
-# environments. It is designed to:
+# Deploys the Prisma ORM 8 backend to Prisma Compute from two branches:
 #
-# 1. Deploy ONLY the preview/prisma8 branch as a preview (not production)
-# 2. Run comprehensive verification before deploying
-# 3. Use OIDC authentication without long-lived credentials
-# 4. Provision isolated preview databases through Composer's rawPostgres()
-# 5. Report deployment status and URL in GitHub Actions summary
+#   preview/prisma8 → the preview stage for that branch
+#   main            → production
 #
-# PRODUCTION PROTECTION:
-# - The workflow is restricted to pushes on preview/prisma8 only
-# - The main branch is NOT configured as a trigger
-# - No production credentials or databases are referenced
+# ─── WHY THE STAGE IS NOT WRITTEN DOWN HERE ──────────────────────────────────
+#
+# `prisma/cloud-deploy-action` derives the target stage from the branch:
+#
+#   * a push to the repository's DEFAULT branch deploys PRODUCTION
+#   * a push to any other branch deploys a PREVIEW stage named after it
+#
+# `main` is the default branch of this repository (confirmed against the remote
+# HEAD), so the branch that triggered the run is the entire stage decision. The
+# `stage` input is therefore deliberately NOT passed: hardcoding
+# `stage: preview/prisma8` — which an earlier revision of this file did in its
+# documentation — would silently pin every deploy, including a production one,
+# to the preview stage the moment the trigger list grew.
+#
+# ─── THE PRODUCTION APPROVAL GATE ────────────────────────────────────────────
+#
+# The two branches deploy through SEPARATE jobs so that exactly one of them can
+# carry a GitHub Environment:
+#
+#   deploy-preview     no `environment:` → never waits for approval
+#   deploy-production  `environment: production` → waits for a reviewer
+#
+# GitHub Environments pause a job before its first step only when the
+# environment has been configured with Required reviewers. An environment that
+# merely exists — including one GitHub auto-creates on first use — has no
+# protection rules and will NOT gate anything. See docs/deployment.md §10 for
+# the Console settings that arm this gate.
+#
+# ─── MIGRATIONS ARE NOT RUN HERE ─────────────────────────────────────────────
+#
+# This workflow never applies migrations to a hosted database, production or
+# preview. The Compute resource is declared with `rawPostgres()`, so the
+# platform does not migrate it either — see compute/service.ts. Applying a
+# schema change to a live database is a deliberate operator action with a
+# backup taken first, and it is documented in docs/deployment.md §10 and §11.
 #
 # REQUIRED SETUP:
-# - Repository must be connected to Prisma Console via `prisma git connect`
-# - GitHub Actions needs `id-token: write` permission for OIDC
-# - Preview-scoped environment variables must be configured in Prisma Console
+# - Repository connected to Prisma Console via `prisma git connect`
+# - `id-token: write` for OIDC (declared below)
+# - Environment variables set per stage with `prisma project env add --role`
 #
-# See docs/deployment.md for full deployment documentation.
+# See docs/deployment.md for the full deployment documentation.
 
 on:
   push:
     branches:
       - preview/prisma8
+      - main
 
-# Prevent concurrent deployments to the same preview, but don't cancel
-# in-progress deployments halfway through.
+# Prevent concurrent deployments to the same stage, but don't cancel an
+# in-flight deployment halfway through. `github.ref` is the branch, so the two
+# stages get separate groups and cannot block each other.
 concurrency:
   group: prisma-deploy-${{ github.ref }}
   cancel-in-progress: false
@@ -149,38 +178,46 @@ jobs:
             echo "::error::Compute build failed - dist-compute/server.mjs not found"
             exit 1
           fi
-          
+
           # Check bundle size (should be approximately 6.26 MB)
           bundle_size=$(stat -f%z dist-compute/server.mjs 2>/dev/null || stat -c%s dist-compute/server.mjs)
           echo "Compute bundle size: $(numfmt --to=iec $bundle_size 2>/dev/null || echo $bundle_size bytes)"
-          
+
           # Ensure it's a reasonable size (between 5MB and 10MB)
           if [ "$bundle_size" -lt 5000000 ] || [ "$bundle_size" -gt 10000000 ]; then
             echo "::warning::Bundle size outside expected range (5-10MB)"
           fi
-          
+
           echo "Compute bundle verified"
 
       - name: Verification summary
         if: success()
         run: |
-          echo "✅ All verification checks passed:"
-          echo "  - Lockfile integrity"
-          echo "  - Contract emission"
-          echo "  - TypeScript compilation"
-          echo "  - Migration replay from an empty database"
-          echo "  - Contract and schema verification"
-          echo "  - Unit tests"
-          echo "  - Integration tests"
-          echo "  - Standard NestJS build"
-          echo "  - Compute bundle build"
-          echo ""
-          echo "Ready to deploy to Prisma Compute preview environment"
+          {
+            echo "### Verification passed"
+            echo ""
+            echo "- Lockfile integrity"
+            echo "- Contract emission"
+            echo "- TypeScript compilation (app and Compute)"
+            echo "- Migration replay from an empty database"
+            echo "- Contract and schema verification"
+            echo "- Unit tests"
+            echo "- Integration tests"
+            echo "- Standard NestJS build"
+            echo "- Compute bundle build"
+            echo ""
+            echo "Stage is decided by the branch: \`${GITHUB_REF_NAME}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  deploy:
-    name: Deploy to preview
+  # ---------------------------------------------------------------------------
+  # Preview — ungated. Any branch other than the default deploys to a preview
+  # stage, and that must stay frictionless.
+  # ---------------------------------------------------------------------------
+  deploy-preview:
+    name: Deploy preview
     runs-on: ubuntu-latest
     needs: verify
+    if: github.ref == 'refs/heads/preview/prisma8'
     timeout-minutes: 20
 
     steps:
@@ -198,6 +235,7 @@ jobs:
         with:
           bun-version: '1.4.2'
 
+      # No `stage:` input — the action derives the preview stage from the branch.
       - name: Deploy to Prisma Compute
         id: deploy
         uses: prisma/cloud-deploy-action@v1
@@ -206,58 +244,40 @@ jobs:
           build-command: npm run build:compute
           install-command: npm ci
 
-      - name: Deployment report
+      - name: Deployment summary
         if: success()
         run: |
-          echo "🚀 Deployment successful!"
-          echo ""
-          echo "Preview branch: preview/prisma8"
-          echo "Commit: ${{ github.sha }}"
-          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
-          
-          if [ -n "${{ steps.deploy.outputs.url }}" ]; then
+          {
+            echo "### Preview deployment"
             echo ""
-            echo "📍 Preview URL: ${{ steps.deploy.outputs.url }}"
-          fi
-          
-          if [ -n "${{ steps.deploy.outputs.build-id }}" ]; then
-            echo "Build ID: ${{ steps.deploy.outputs.build-id }}"
-          fi
-
-      - name: Post-deployment instructions
-        if: success()
-        run: |
-          echo "⚠️  IMPORTANT: Preview database migration required"
-          echo ""
-          echo "The preview environment has been deployed, but the database schema"
-          echo "must be built from the checked-in Prisma ORM 8 migration graph."
-          echo ""
-          echo "Run these steps before using the application:"
-          echo "1. Get preview database URL from Prisma Console or CLI"
-          echo "2. Set: export DATABASE_URL='postgresql://[preview-db-url]'"
-          echo "3. Apply: npx prisma db migrate --db \"\$DATABASE_URL\""
-          echo "4. Verify: npx prisma db verify --db \"\$DATABASE_URL\""
-          echo "5. Check: curl https://[preview-url]/health"
-          echo "6. Check: curl https://[preview-url]/ready"
-          echo ""
-          echo "db migrate replays the committed baseline from an empty database and"
-          echo "records the contract marker. Do not replace migration replay with db init or db sign."
-          echo ""
-          echo "See PRISMA_COMPUTE_DEPLOYMENT.md for detailed instructions."
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Branch | \`${GITHUB_REF_NAME}\` |"
+            echo "| Stage | preview (derived from branch) |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Outcome | \`${{ steps.deploy.outputs.outcome }}\` |"
+            echo "| Build ID | \`${{ steps.deploy.outputs.build-id }}\` |"
+            echo "| URL | ${{ steps.deploy.outputs.url }} |"
+            echo ""
+            echo "The preview database was **not** migrated by this workflow. If this"
+            echo "deploy carried a schema change, replay the migration graph manually —"
+            echo "see docs/deployment.md §11."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deployment failed
         if: failure()
         run: |
-          echo "❌ Deployment failed"
+          echo "❌ Preview deployment failed"
           echo ""
           echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
           echo ""
-          echo "Check the action logs above for details."
           echo "Common issues:"
           echo "  - Repository not connected to Prisma Console"
           echo "  - OIDC authentication failed"
           echo "  - Build command failed"
           echo "  - Invalid Compute module configuration"
+          echo "  - Missing preview-scoped environment variables (the app refuses to"
+          echo "    start without its required configuration — check the service logs)"
 
       - name: Deployment skipped
         if: steps.deploy.outputs.outcome == 'skipped-no-credential'
@@ -273,3 +293,115 @@ jobs:
           echo "  1. Run: bunx prisma git connect https://github.com/AbbasSk2004/B2-Ladies_Gym-Backend"
           echo "  2. Ensure you have admin access to the repository"
           echo "  3. Verify the Prisma GitHub App is installed"
+
+  # ---------------------------------------------------------------------------
+  # Production — gated. `main` is the repository's default branch, which is what
+  # makes the action treat this as the production stage.
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy production
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 20
+
+    # THE APPROVAL GATE. This pauses the job until a required reviewer approves
+    # it — but only once the `production` environment has Required reviewers
+    # configured. An unprotected environment waits for nothing.
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.2'
+
+      - name: Confirm the approval gate is the only thing letting this run
+        run: |
+          echo "Deploying PRODUCTION from the default branch ${GITHUB_REF_NAME}."
+          echo "Commit: ${GITHUB_SHA}"
+          echo ""
+          echo "This job runs only after the 'production' environment approved it."
+          echo "If this ran without an approval prompt, the environment has no"
+          echo "Required reviewers configured — see docs/deployment.md §10."
+
+      # No `stage:` input — `main` is the default branch, so the action derives
+      # the production stage. Passing a stage here is what would break that.
+      - name: Deploy to Prisma Compute
+        id: deploy
+        uses: prisma/cloud-deploy-action@v1
+        with:
+          module: compute/module.ts
+          build-command: npm run build:compute
+          install-command: npm ci
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          {
+            echo "### Production deployment"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Branch | \`${GITHUB_REF_NAME}\` (default branch) |"
+            echo "| Stage | production |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Outcome | \`${{ steps.deploy.outputs.outcome }}\` |"
+            echo "| Build ID | \`${{ steps.deploy.outputs.build-id }}\` |"
+            echo "| URL | ${{ steps.deploy.outputs.url }} |"
+            echo ""
+            echo "**The production database was not migrated by this workflow.**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post-deployment verification
+        if: success()
+        run: |
+          echo "Verify the deployment before announcing it:"
+          echo ""
+          echo "  curl -sS ${{ steps.deploy.outputs.url }}/health"
+          echo "  curl -sS -o /dev/null -w '%{http_code}\\n' ${{ steps.deploy.outputs.url }}/ready"
+          echo "  curl -sS ${{ steps.deploy.outputs.url }}/api/v1/plans | head -c 200"
+          echo ""
+          echo "/ready returning 200 is the meaningful check: it proves the database is"
+          echo "reachable through the pooler. /health only proves the process is up."
+          echo ""
+          echo "Roll back by redeploying the previous build from the Console."
+          echo "See docs/deployment.md §10."
+
+      - name: Deployment failed
+        if: failure()
+        run: |
+          echo "❌ Production deployment failed"
+          echo ""
+          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
+          echo ""
+          echo "Production is still serving the previous build — Composer converges, so"
+          echo "a failed deploy does not take the running version down."
+          echo ""
+          echo "Common issues:"
+          echo "  - Repository not connected to Prisma Console"
+          echo "  - OIDC authentication failed"
+          echo "  - Build command failed"
+          echo "  - Missing production-scoped environment variables (the app refuses to"
+          echo "    start without its required configuration — check the service logs)"
+
+      - name: Deployment skipped
+        if: steps.deploy.outputs.outcome == 'skipped-no-credential'
+        run: |
+          echo "⚠️  Production deployment skipped - no credential available"
+          echo ""
+          echo "Nothing was deployed; production is unchanged."
+          echo ""
+          echo "This usually means the repository is not connected via Prisma Console,"
+          echo "the OIDC exchange failed, or the run came from a fork."
