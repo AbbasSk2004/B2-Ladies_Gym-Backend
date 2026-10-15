@@ -313,6 +313,8 @@ export interface CanonicalPackage {
   id: string;
   position: number;
   sessions: number;
+  /** Minutes in one session. Every bundle here is a one-hour session. */
+  sessionMinutes: number;
   priceMinor: bigint;
   currencyCode: string;
   name: LocalizedText;
@@ -334,6 +336,7 @@ export const CANONICAL_PACKAGES: readonly CanonicalPackage[] = [
     id: '00000000-0000-4000-8000-000000000401',
     position: 0,
     sessions: 1,
+    sessionMinutes: 60,
     priceMinor: usdMinor(15),
     currencyCode: USD_CODE,
     name: t('1 Session', 'جلسة واحدة'),
@@ -348,6 +351,7 @@ export const CANONICAL_PACKAGES: readonly CanonicalPackage[] = [
     id: '00000000-0000-4000-8000-000000000402',
     position: 1,
     sessions: 10,
+    sessionMinutes: 60,
     priceMinor: usdMinor(130),
     currencyCode: USD_CODE,
     name: t('10 Sessions', '١٠ جلسات'),
@@ -363,6 +367,7 @@ export const CANONICAL_PACKAGES: readonly CanonicalPackage[] = [
     id: '00000000-0000-4000-8000-000000000403',
     position: 2,
     sessions: 15,
+    sessionMinutes: 60,
     priceMinor: usdMinor(160),
     currencyCode: USD_CODE,
     name: t('15 Sessions', '١٥ جلسة'),

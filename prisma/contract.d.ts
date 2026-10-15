@@ -24,7 +24,7 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'d95088171fc21cc8196dae70d2057c12e67bd24554d0de5b1bb5e9a12eebfbdc'>;
+  StorageHashBase<'8e723b7bd88a82b5f2bdc86a4d53cc86615342120a30c162818e2f860ac4254f'>;
 export type ExecutionHash =
   ExecutionHashBase<'40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd'>;
 export type ProfileHash =
@@ -667,6 +667,7 @@ export type FieldOutputTypes = {
       readonly position: CodecTypes['pg/int4@1']['output'];
       readonly priceMinor: CodecTypes['pg/int8@1']['output'];
       readonly publishedAt: TimestamptzString<6> | null;
+      readonly sessionMinutes: CodecTypes['pg/int4@1']['output'] | null;
       readonly sessions: CodecTypes['pg/int4@1']['output'];
       readonly status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
       readonly updatedAt: TimestamptzString<6>;
@@ -1139,6 +1140,7 @@ export type FieldInputTypes = {
       readonly position: CodecTypes['pg/int4@1']['input'];
       readonly priceMinor: CodecTypes['pg/int8@1']['input'];
       readonly publishedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly sessionMinutes: CodecTypes['pg/int4@1']['input'] | null;
       readonly sessions: CodecTypes['pg/int4@1']['input'];
       readonly status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
       readonly updatedAt: CodecTypes['pg/timestamptz-string@1']['input'];
@@ -1611,6 +1613,7 @@ export type StorageColumnTypes = {
       readonly position: CodecTypes['pg/int4@1']['output'];
       readonly price_minor: CodecTypes['pg/int8@1']['output'];
       readonly published_at: TimestamptzString<6> | null;
+      readonly session_minutes: CodecTypes['pg/int4@1']['output'] | null;
       readonly sessions: CodecTypes['pg/int4@1']['output'];
       readonly status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
       readonly updated_at: TimestamptzString<6>;
@@ -2083,6 +2086,7 @@ export type StorageColumnInputTypes = {
       readonly position: CodecTypes['pg/int4@1']['input'];
       readonly price_minor: CodecTypes['pg/int8@1']['input'];
       readonly published_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly session_minutes: CodecTypes['pg/int4@1']['input'] | null;
       readonly sessions: CodecTypes['pg/int4@1']['input'];
       readonly status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
       readonly updated_at: CodecTypes['pg/timestamptz-string@1']['input'];
@@ -2656,6 +2660,7 @@ export namespace Models {
     position: CodecTypes['pg/int4@1']['output'];
     priceMinor: CodecTypes['pg/int8@1']['output'];
     publishedAt: TimestamptzString<6> | null;
+    sessionMinutes: CodecTypes['pg/int4@1']['output'] | null;
     sessions: CodecTypes['pg/int4@1']['output'];
     status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
     updatedAt: TimestamptzString<6>;
@@ -5766,6 +5771,12 @@ type ContractBase = Omit<
                   readonly codecId: 'pg/timestamptz-string@1';
                   readonly nullable: true;
                   readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly session_minutes: {
+                  readonly dataType: 'pg/int4';
+                  readonly codecId: 'pg/int4@1';
+                  readonly nullable: true;
                   readonly many: false;
                 };
                 readonly sessions: {
@@ -9419,6 +9430,10 @@ type ContractBase = Omit<
                   readonly typeParams: { readonly precision: 6 };
                 };
               };
+              readonly sessionMinutes: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int4@1' };
+              };
               readonly sessions: {
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int4@1' };
@@ -9468,6 +9483,7 @@ type ContractBase = Omit<
                 readonly position: { readonly column: 'position' };
                 readonly priceMinor: { readonly column: 'price_minor' };
                 readonly publishedAt: { readonly column: 'published_at' };
+                readonly sessionMinutes: { readonly column: 'session_minutes' };
                 readonly sessions: { readonly column: 'sessions' };
                 readonly status: { readonly column: 'status' };
                 readonly updatedAt: { readonly column: 'updated_at' };

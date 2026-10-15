@@ -20,6 +20,7 @@ import { ContentService, type ContentActor } from './content.service';
 import {
   AboutContentDto,
   CreateFaqDto,
+  CreatePackageDto,
   CreatePlanDto,
   CreateScheduleDto,
   CreateServiceDto,
@@ -36,6 +37,7 @@ import {
   SiteMetaDto,
   SectionHeadingDto,
   UpdateFaqDto,
+  UpdatePackageDto,
   UpdatePlanDto,
   UpdateScheduleDto,
   UpdateServiceDto,
@@ -268,6 +270,50 @@ export class AdminContentController {
     @Req() req: Request,
   ): Promise<AdminContentView> {
     return this.content.setPlanStatus(id, body.status, actorFrom(user, req));
+  }
+
+  /* ---- Personal-training packages ---- */
+
+  @Post('packages')
+  @HttpCode(HttpStatus.CREATED)
+  async createPackage(
+    @Body() body: CreatePackageDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.createPackage(body, actorFrom(user, req));
+  }
+
+  @Post('packages/reorder')
+  @HttpCode(HttpStatus.OK)
+  async reorderPackages(
+    @Body() body: ReorderDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.reorderPackages(body.orderedIds, actorFrom(user, req));
+  }
+
+  @Patch('packages/:id')
+  @HttpCode(HttpStatus.OK)
+  async updatePackage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdatePackageDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.updatePackage(id, body, actorFrom(user, req));
+  }
+
+  @Post('packages/:id/status')
+  @HttpCode(HttpStatus.OK)
+  async setPackageStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: SetStatusDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.setPackageStatus(id, body.status, actorFrom(user, req));
   }
 
   /* ---- FAQs ---- */

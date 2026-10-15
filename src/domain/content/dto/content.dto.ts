@@ -563,6 +563,107 @@ export class UpdatePlanDto {
   includedPerCycle?: number | null;
 }
 
+/**
+ * A personal-training bundle: the session packs the website advertises beside
+ * the plans.
+ *
+ * Deliberately not a plan. There is no `durationDays` and no entitlement mode,
+ * because a bundle is not a membership period and grants nothing on its own —
+ * the two numbers that describe it are how many sessions it holds and how long
+ * one session runs.
+ */
+export class CreatePackageDto {
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name!: ContentTextDto;
+
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description!: ContentLongTextDto;
+
+  /** How many one-to-one sessions the bundle contains. */
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  sessions!: number;
+
+  /** Minutes in one session. Every bundle the site sells is one hour. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(600)
+  sessionMinutes?: number | null;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1_000_000_000)
+  price!: number;
+
+  @Transform(trim)
+  @IsString()
+  @Length(3, 3)
+  currency!: string;
+
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  billingPeriod!: ContentTextDto;
+
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  benefits!: ContentTextDto[];
+}
+
+/** A partial edit of a bundle. Omitted fields are left exactly as they are. */
+export class UpdatePackageDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name?: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  description?: ContentLongTextDto;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  sessions?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(600)
+  sessionMinutes?: number | null;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1_000_000_000)
+  price?: number;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Length(3, 3)
+  currency?: string;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  billingPeriod?: ContentTextDto;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ContentTextDto)
+  benefits?: ContentTextDto[];
+}
+
 export class CreateFaqDto {
   @ValidateNested()
   @Type(() => ContentTextDto)
