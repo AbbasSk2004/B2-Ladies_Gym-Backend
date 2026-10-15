@@ -11,6 +11,7 @@ import { toIso } from '../../core/util/dates';
 import type {
   AboutContentDto,
   CreateFaqDto,
+  CreatePackageDto,
   CreatePlanDto,
   CreateScheduleDto,
   CreateServiceDto,
@@ -24,6 +25,7 @@ import type {
   SingletonSection,
   SiteMetaDto,
   UpdateFaqDto,
+  UpdatePackageDto,
   UpdatePlanDto,
   UpdateScheduleDto,
   UpdateServiceDto,
@@ -44,6 +46,7 @@ import type {
   SectionBlockView,
   ServiceItemView,
   TestimonialItemView,
+  TrainingPackageItemView,
 } from './views';
 
 /** Who is making the change. Recorded in the audit log, never trusted for permissions. */
@@ -218,6 +221,7 @@ export class ContentService {
       name: bundle.name,
       description: bundle.description,
       sessions: bundle.sessions,
+      sessionMinutes: bundle.sessionMinutes,
       priceMinor: bundle.priceMinor.toString(),
       currencyCode: bundle.currencyCode,
       currencyExponent: bundle.currencies.exponent,
@@ -315,13 +319,17 @@ export class ContentService {
   /* ======================================================================== */
 
   async getAdminContent(): Promise<AdminContentView> {
-    const [sections, services, plans, reviews, faqs, schedules] = await Promise.all([
+    const [sections, services, plans, packages, reviews, faqs, schedules] = await Promise.all([
       this.prisma.orm.public.ContentSections.all(),
       this.prisma.orm.public.Services
         .orderBy([(service) => service.position.asc(), (service) => service.createdAt.asc()])
         .all(),
       this.prisma.orm.public.MembershipPlans
         .orderBy([(plan) => plan.position.asc(), (plan) => plan.createdAt.asc()])
+        .include('currencies')
+        .all(),
+      this.prisma.orm.public.TrainingPackages
+        .orderBy([(bundle) => bundle.position.asc(), (bundle) => bundle.createdAt.asc()])
         .include('currencies')
         .all(),
       this.prisma.orm.public.Testimonials
@@ -392,6 +400,21 @@ export class ContentService {
       updatedAt: toIso(plan.updatedAt),
     }));
 
+    const packageViews: TrainingPackageItemView[] = packages.map((bundle) => ({
+      id: bundle.id,
+      name: bundle.name,
+      description: bundle.description,
+      sessions: bundle.sessions,
+      sessionMinutes: bundle.sessionMinutes,
+      price: toMajorUnits(bundle.priceMinor, bundle.currencies.exponent),
+      currency: bundle.currencyCode,
+      billingPeriod: bundle.billingPeriod,
+      benefits: bundle.benefits,
+      status: bundle.status,
+      position: bundle.position,
+      updatedAt: toIso(bundle.updatedAt),
+    }));
+
     const reviewViews: TestimonialItemView[] = reviews.map((review) => ({
       id: review.id,
       name: review.name,
@@ -444,6 +467,7 @@ export class ContentService {
       settings: block('SETTINGS'),
       services: serviceViews,
       plans: planViews,
+      packages: packageViews,
       testimonials: reviewViews,
       faqs: faqViews,
       schedules: scheduleViews,
@@ -873,6 +897,154 @@ export class ContentService {
   }
 
   /* ======================================================================== */
+  /* Personal-training packages                                               */
+  /* ======================================================================== */
+
+  /**
+   * The session bundles the website advertises beside the plans.
+   *
+   * Same lifecycle and the same revalidation as a plan — publishing one has to
+   * reach the site the same way — but deliberately NOT the same table: there is
+   * no checkout for these, so they must not become purchasable by being made
+   * editable. See the model docstring in the contract.
+   */
+  async createPackage(
+    input: CreatePackageDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    const currency = await this.prisma.orm.public.Currencies.first({
+      code: asVarchar<3>(input.currency),
+    });
+    if (!currency) {
+      throw errors.validation({ currency: ['unknownCurrency'] });
+    }
+
+    await this.prisma.runInTransaction(async (tx) => {
+      const last = await tx.orm.public.TrainingPackages
+        .orderBy((bundle) => bundle.position.desc())
+        .first();
+      const created = await tx.orm.public.TrainingPackages.create({
+        name: json(input.name),
+        description: json(input.description),
+        sessions: input.sessions,
+        sessionMinutes: input.sessionMinutes ?? null,
+        priceMinor: toMinorUnits(input.price, currency.exponent),
+        currencyCode: currency.code,
+        billingPeriod: json(input.billingPeriod),
+        benefits: json(input.benefits),
+        status: 'DRAFT',
+        position: (last?.position ?? -1) + 1,
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: created.id,
+        subject: input.name.en,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async updatePackage(
+    id: string,
+    patch: UpdatePackageDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.TrainingPackages
+        .where({ id })
+        .include('currencies')
+        .first();
+      if (!existing) throw errors.notFound('package');
+
+      // Same currency trap as a plan: re-pricing in another currency has to be
+      // recomputed against the new exponent, or 130 would become 130 cents.
+      let priceMinor: bigint | undefined;
+      let currencyCode: Varchar<3> | undefined;
+      if (patch.currency !== undefined && patch.currency !== existing.currencyCode) {
+        const currency = await tx.orm.public.Currencies.first({
+          code: asVarchar<3>(patch.currency),
+        });
+        if (!currency) throw errors.validation({ currency: ['unknownCurrency'] });
+        currencyCode = currency.code;
+        priceMinor = toMinorUnits(
+          patch.price ?? toMajorUnits(existing.priceMinor, existing.currencies.exponent),
+          currency.exponent,
+        );
+      } else if (patch.price !== undefined) {
+        priceMinor = toMinorUnits(patch.price, existing.currencies.exponent);
+      }
+
+      await tx.orm.public.TrainingPackages.where({ id }).update({
+        ...(patch.name ? { name: json(patch.name) } : {}),
+        ...(patch.description ? { description: json(patch.description) } : {}),
+        ...(patch.sessions !== undefined ? { sessions: patch.sessions } : {}),
+        ...(patch.sessionMinutes !== undefined
+          ? { sessionMinutes: patch.sessionMinutes }
+          : {}),
+        ...(priceMinor !== undefined ? { priceMinor } : {}),
+        ...(currencyCode !== undefined ? { currencyCode } : {}),
+        ...(patch.benefits ? { benefits: json(patch.benefits) } : {}),
+        ...(patch.billingPeriod ? { billingPeriod: json(patch.billingPeriod) } : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_SAVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: patch.name?.en ?? null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    return this.getAdminContent();
+  }
+
+  async setPackageStatus(
+    id: string,
+    status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED',
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.TrainingPackages.first({ id });
+      if (!existing) throw errors.notFound('package');
+
+      if (status === 'PUBLISHED' && isEmptyJson(existing.billingPeriod)) {
+        // The card prints this label where a plan prints "per month".
+        throw errors.validation({ billingPeriod: ['isNotEmpty'] });
+      }
+
+      await tx.orm.public.TrainingPackages.where({ id }).update({
+        status,
+        ...(status === 'PUBLISHED' && existing.publishedAt === null
+          ? { publishedAt: asTimestamp<TimestamptzString<6>>(new Date()) }
+          : {}),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
+
+      await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
+    });
+
+    if (status !== 'DRAFT') {
+      await this.revalidation.request(REVALIDATE.PLANS_HEADING);
+    }
+    return this.getAdminContent();
+  }
+
+  async reorderPackages(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
+    await this.reorder('trainingPackage', orderedIds, actor);
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /* ======================================================================== */
   /* FAQs                                                                     */
   /* ======================================================================== */
 
@@ -1225,7 +1397,7 @@ export class ContentService {
    * database rather than by the person dragging the card.
    */
   private async reorder(
-    collection: 'service' | 'membershipPlan' | 'faq',
+    collection: 'service' | 'membershipPlan' | 'trainingPackage' | 'faq',
     orderedIds: string[],
     actor: ContentActor,
   ): Promise<void> {
@@ -1235,7 +1407,9 @@ export class ContentService {
           ? await tx.orm.public.Services.select('id').all()
           : collection === 'membershipPlan'
             ? await tx.orm.public.MembershipPlans.select('id').all()
-            : await tx.orm.public.Faqs.select('id').all();
+            : collection === 'trainingPackage'
+              ? await tx.orm.public.TrainingPackages.select('id').all()
+              : await tx.orm.public.Faqs.select('id').all();
 
       const known = new Set(existing.map((row) => row.id));
       const unique = new Set(orderedIds);
@@ -1255,6 +1429,11 @@ export class ContentService {
           });
         } else if (collection === 'membershipPlan') {
           await tx.orm.public.MembershipPlans.where({ id }).update({
+            position,
+            updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+          });
+        } else if (collection === 'trainingPackage') {
+          await tx.orm.public.TrainingPackages.where({ id }).update({
             position,
             updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
           });

@@ -389,6 +389,7 @@ export async function importCanonicalContent(
       name: bundle.name,
       description: bundle.description,
       sessions: bundle.sessions,
+      sessionMinutes: bundle.sessionMinutes,
       priceMinor: bundle.priceMinor,
       currencyCode: asVarchar<3>(bundle.currencyCode),
       billingPeriod: bundle.billingPeriod,

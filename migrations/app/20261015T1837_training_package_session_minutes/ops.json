@@ -1,0 +1,86 @@
+[
+  {
+    "id": "column.public.training_packages.session_minutes",
+    "label": "Add column \"session_minutes\" to \"training_packages\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "session_minutes",
+        "table": "training_packages"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"session_minutes\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "training_packages",
+          "session_minutes"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"session_minutes\"",
+        "sql": "ALTER TABLE \"public\".\"training_packages\" ADD COLUMN \"session_minutes\" int4"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"session_minutes\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "training_packages",
+          "session_minutes"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "checkConstraint.training_packages.training_packages_session_minutes_positive",
+    "label": "Add check constraint \"training_packages_session_minutes_positive\" on \"training_packages\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "checkConstraint",
+        "name": "training_packages_session_minutes_positive",
+        "table": "training_packages"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"training_packages_session_minutes_positive\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "training_packages_session_minutes_positive",
+          "public",
+          "\"public\".\"training_packages\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add check constraint \"training_packages_session_minutes_positive\"",
+        "sql": "ALTER TABLE \"public\".\"training_packages\" ADD CONSTRAINT \"training_packages_session_minutes_positive\" CHECK (((session_minutes IS NULL) OR (session_minutes > 0)))"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"training_packages_session_minutes_positive\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "training_packages_session_minutes_positive",
+          "public",
+          "\"public\".\"training_packages\""
+        ]
+      }
+    ]
+  }
+]

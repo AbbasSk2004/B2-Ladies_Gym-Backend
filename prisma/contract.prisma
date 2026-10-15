@@ -1,13 +1,12 @@
 // use prisma-8
 // Contract inferred from the live database schema. Edit as needed, then run `prisma contract emit`.
-
 namespace public {
   model Currencies {
     code             VarChar(3)            @id(map: "currencies_pkey")
     exponent         Int
     unitsPerUsd      Numeric(18, 6)?       @map("units_per_usd")
     rateAsOf         TimestamptzString(6)? @map("rate_as_of")
-    updatedAt        TimestamptzString(6) @map("updated_at")
+    updatedAt        TimestamptzString(6)  @map("updated_at")
     classSessions    ClassSessions[]
     membershipPlans  MembershipPlans[]
     payments         Payments[]
@@ -613,20 +612,21 @@ namespace public {
   }
 
   model TrainingPackages {
-    id            Uuid                   @id(map: "training_packages_pkey") @default(uuid(7))
-    name          Jsonb
-    description   Jsonb
-    sessions      Int
-    priceMinor    BigInt                 @map("price_minor")
-    currencyCode  VarChar(3)             @map("currency_code")
-    billingPeriod Jsonb                  @default(json`{}`) @map("billing_period")
-    benefits      Jsonb
-    status        pg.enum(ContentStatus) @default("DRAFT")
-    position      Int                    @default(0)
-    createdAt     TimestamptzString(6)   @default(now()) @map("created_at")
-    updatedAt     TimestamptzString(6)   @map("updated_at")
-    publishedAt   TimestamptzString(6)?  @map("published_at")
-    currencies    Currencies             @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "training_packages_currency_code_fkey", index: false)
+    id             Uuid                   @id(map: "training_packages_pkey") @default(uuid(7))
+    name           Jsonb
+    description    Jsonb
+    sessions       Int
+    sessionMinutes Int?                   @map("session_minutes")
+    priceMinor     BigInt                 @map("price_minor")
+    currencyCode   VarChar(3)             @map("currency_code")
+    billingPeriod  Jsonb                  @default(json`{}`) @map("billing_period")
+    benefits       Jsonb
+    status         pg.enum(ContentStatus) @default("DRAFT")
+    position       Int                    @default(0)
+    createdAt      TimestamptzString(6)   @default(now()) @map("created_at")
+    updatedAt      TimestamptzString(6)   @map("updated_at")
+    publishedAt    TimestamptzString(6)?  @map("published_at")
+    currencies     Currencies             @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "training_packages_currency_code_fkey", index: false)
 
     @@index([status, position], map: "training_packages_status_position_idx")
     @@check(expression: "(jsonb_typeof(billing_period) = 'object'::text)", map: "training_packages_billing_period_shape")
@@ -634,6 +634,7 @@ namespace public {
     @@check(expression: "((jsonb_typeof(name) = 'object'::text) AND (name ? 'en'::text) AND (name ? 'ar'::text) AND (length(btrim((name ->> 'en'::text))) > 0) AND (length(btrim((name ->> 'ar'::text))) > 0))", map: "training_packages_name_localized")
     @@check(expression: "(\"position\" >= 0)", map: "training_packages_position_non_negative")
     @@check(expression: "(price_minor >= 0)", map: "training_packages_price_non_negative")
+    @@check(expression: "((session_minutes IS NULL) OR (session_minutes > 0))", map: "training_packages_session_minutes_positive")
     @@check(expression: "(sessions > 0)", map: "training_packages_sessions_positive")
     @@map("training_packages")
   }

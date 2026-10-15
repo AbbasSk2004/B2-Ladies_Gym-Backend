@@ -58,6 +58,8 @@ export interface PublicTrainingPackageView {
   name: unknown;
   description: unknown;
   sessions: number;
+  /** Minutes in one session, or null when the bundle does not state one. */
+  sessionMinutes: number | null;
   priceMinor: string;
   currencyCode: string;
   currencyExponent: number;
@@ -177,6 +179,26 @@ export interface MembershipPlanItemView {
   updatedAt: string;
 }
 
+/**
+ * A personal-training bundle as the console manages it. Same row the website
+ * advertises; `price` is in major units for the form, exactly as the plan view
+ * does it, and the minor-unit column stays authoritative.
+ */
+export interface TrainingPackageItemView {
+  id: string;
+  name: unknown;
+  description: unknown;
+  sessions: number;
+  sessionMinutes: number | null;
+  price: number | null;
+  currency: string;
+  billingPeriod: unknown;
+  benefits: unknown;
+  status: ContentStatus;
+  position: number;
+  updatedAt: string;
+}
+
 export interface TestimonialItemView {
   id: string;
   name: unknown;
@@ -223,6 +245,7 @@ export interface AdminContentView {
   settings: SectionBlockView;
   services: ServiceItemView[];
   plans: MembershipPlanItemView[];
+  packages: TrainingPackageItemView[];
   testimonials: TestimonialItemView[];
   faqs: FaqItemView[];
   schedules: OpeningScheduleView[];
