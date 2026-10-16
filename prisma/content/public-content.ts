@@ -27,11 +27,11 @@
  *
  *   • The interface labels (the ~40 UI strings like "Skip to content"). They are
  *     chrome, not content, and the backend does not ship UI strings.
- *   • The public `business` block. The live site has no address, phone, map URL,
- *     opening times or geo coordinates — `mock-content.ts` holds `location: {}`
- *     and its own comment says the details are "being finalised". Inventing them
- *     would put a false address on a real gym's website, so the field is absent
- *     and the site keeps showing "to be confirmed".
+ *   • The location's phone number and social accounts. The live site publishes
+ *     none — `mock-content.ts` holds `location: {}` — and a made-up phone number
+ *     would put a false one on a real gym's website, so those keys are absent.
+ *     The address, map URL and coordinates ARE imported: they are read off the
+ *     Google listing the live page already embeds, not supplied by the owner.
  *
  * ─── STABLE IDENTIFIERS ──────────────────────────────────────────────────────
  *
@@ -714,12 +714,25 @@ export const CANONICAL_SECTIONS: readonly CanonicalSection[] = [
     },
   },
   {
-    // The live site publishes no address, map URL, phone or social accounts —
-    // `mock-content.ts` holds `location: {}`. This stays empty rather than
-    // inventing a business address; the CMS location screen fills it in when the
-    // owner supplies the real details.
+    // Read off the public site rather than supplied by the owner: the `cid` is
+    // the Google place the live page already embeds, and the coordinates are the
+    // plus code that same listing prints — `RGH8+9CV`, which decodes to the
+    // point below. Nothing here is invented, so the CMS now shows the location a
+    // visitor already sees instead of an empty form.
+    //
+    // The plus code is NOT part of the address. It is how the coordinates were
+    // derived, and it stays out of the copy: Google prints it on the map for
+    // anyone who needs to navigate to the door.
+    //
+    // The phone and the social accounts stay absent: the live site publishes
+    // none, and a made-up number is worse than a blank field.
     key: 'LOCATION',
-    payload: {},
+    payload: {
+      address: t('B2 Ladies Gym, Hadath, Lebanon', 'B2 Ladies Gym، حدث، لبنان'),
+      googleMapsUrl: 'https://maps.google.com/?cid=403276593820360037',
+      latitude: 33.82848,
+      longitude: 35.51606,
+    },
   },
   {
     key: 'FOOTER',
