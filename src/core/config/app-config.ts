@@ -112,6 +112,23 @@ export interface AppConfig {
   mail: MailConfig;
   payments: PaymentConfig;
 
+  /**
+   * Cloudinary, where the CMS's images live.
+   *
+   * Every field is optional, and an unconfigured deployment is a working one:
+   * the website still renders, and the CMS still accepts an image URL typed by
+   * hand. Only the upload button refuses, by name. See `CloudinaryService`.
+   *
+   * `apiSecret` is required in production only when the other two are set — a
+   * half-configured Cloudinary is the one combination worth refusing at boot,
+   * because it fails on the administrator's first upload instead.
+   */
+  cloudinary: {
+    cloudName: string;
+    apiKey: string;
+    apiSecret: string;
+  };
+
   throttle: { enabled: boolean };
   jobs: { enabled: boolean };
 
@@ -351,6 +368,35 @@ export function loadConfiguration(): AppConfig {
       ? requiredInProduction('WHISH_WEBHOOK_SECRET')
       : optional('WHISH_WEBHOOK_SECRET', '');
 
+  /* ---- Cloudinary ------------------------------------------------------- */
+
+  /**
+   * Optional as a set, required as a group.
+   *
+   * All three empty is a normal state — a deployment that has not bought
+   * Cloudinary yet still serves the website. One or two of them set is not: the
+   * upload endpoint would be reachable, would fail, and would do so on the
+   * administrator's first attempt rather than at boot where somebody can see it.
+   * The secret is the one that is never echoed anywhere, so a missing secret is
+   * the likeliest half-configuration and the one worth naming precisely.
+   */
+  const cloudinaryCloudName = optional('CLOUDINARY_CLOUD_NAME', '');
+  const cloudinaryApiKey = optional('CLOUDINARY_API_KEY', '');
+  const cloudinaryApiSecret = optional('CLOUDINARY_API_SECRET', '');
+  const cloudinaryParts = [
+    cloudinaryCloudName,
+    cloudinaryApiKey,
+    cloudinaryApiSecret,
+  ].filter((part) => part !== '').length;
+
+  if (cloudinaryParts !== 0 && cloudinaryParts !== 3) {
+    throw new ConfigError(
+      'CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET must ' +
+        `either all be set or all be empty; ${cloudinaryParts} of 3 are set. ` +
+        'A half-configured Cloudinary fails on the first upload rather than at boot.',
+    );
+  }
+
   return Object.freeze({
     env,
     isProduction,
@@ -427,6 +473,12 @@ export function loadConfiguration(): AppConfig {
 
     throttle: { enabled: bool('THROTTLE_ENABLED', true) },
     jobs: { enabled: bool('JOBS_ENABLED', true) },
+
+    cloudinary: {
+      cloudName: cloudinaryCloudName,
+      apiKey: cloudinaryApiKey,
+      apiSecret: cloudinaryApiSecret,
+    },
 
     /**
      * One hop by default, which is the shape of a single platform router in

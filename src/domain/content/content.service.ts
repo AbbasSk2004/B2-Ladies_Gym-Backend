@@ -4,6 +4,7 @@ import type { TimeString, TimestamptzString, Varchar } from '@prisma/orm-postgre
 import { instanceToPlain } from 'class-transformer';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
+import { CloudinaryService, stringsIn } from '../../core/media/cloudinary.service';
 import type { TxContext } from '../../core/prisma/db';
 import type { ContentSectionKey, InputJsonValue, MembershipPeriod, Weekday } from '../../core/prisma/types';
 import { asTimestamp, asVarchar } from '../../core/prisma/types';
@@ -33,6 +34,7 @@ import type {
   UpdateTestimonialDto,
 } from './dto/content.dto';
 import { RevalidationService, type RevalidationTag } from './revalidation.service';
+import { toWhatsAppUrl } from './social';
 import type {
   AdminContentView,
   FaqItemView,
@@ -130,6 +132,7 @@ export class ContentService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly revalidation: RevalidationService,
+    private readonly cloudinary: CloudinaryService,
   ) {}
 
   /* ======================================================================== */
@@ -496,15 +499,23 @@ export class ContentService {
     actor: ContentActor,
   ): Promise<AdminContentView> {
     const key = SINGLETON_KEY[section];
+    const stored = this.storedSectionPayload(section, payload);
+
+    // The images this save may have displaced: everything the row pointed at
+    // before the write. Captured inside the transaction so it is the state the
+    // write actually replaced, not a read that raced with somebody else's save.
+    let displaced: unknown[] = [];
 
     await this.prisma.runInTransaction(async (tx) => {
       const existing = await tx.orm.public.ContentSections.first({ key });
       if (!existing) throw errors.notFound(`content section ${key}`);
 
+      displaced = [existing.draft, existing.published];
+
       await tx.orm.public.ContentSections.where({ key }).update({
         // The draft is replaced whole: this is the section's payload, and a
         // merge would leave a field the editor removed still published.
-        draft: json(payload),
+        draft: stored,
         updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
         updatedById: actor.userId,
       });
@@ -520,6 +531,11 @@ export class ContentService {
       }, tx);
     });
 
+    // After the commit, never inside it: an image that outlives its row is
+    // harmless, and a Cloudinary that is slow or down must not roll back work
+    // the administrator has already been told was saved.
+    await this.pruneOrphanedImages(displaced);
+
     // Deliberately NOT revalidated: saving a draft does not change what the
     // public site serves, and invalidating on every keystroke-save would throw
     // away a warm cache for nothing.
@@ -532,10 +548,17 @@ export class ContentService {
   ): Promise<AdminContentView> {
     const key = SINGLETON_KEY[section];
     const now = new Date();
+    let displaced: unknown[] = [];
 
     await this.prisma.runInTransaction(async (tx) => {
       const existing = await tx.orm.public.ContentSections.first({ key });
       if (!existing) throw errors.notFound(`content section ${key}`);
+
+      // Publishing replaces the snapshot the site was serving. An image only the
+      // PREVIOUS snapshot held is orphaned by this write and by nothing else —
+      // which is exactly the case the cleanup must catch, and the case it must
+      // not get wrong: the replacement is already live by the time it runs.
+      displaced = [existing.published];
 
       await tx.orm.public.ContentSections.where({ key }).update({
         published: json(existing.draft),
@@ -555,6 +578,8 @@ export class ContentService {
         userAgent: actor.userAgent ?? null,
       }, tx);
     });
+
+    await this.pruneOrphanedImages(displaced);
 
     // After the commit, never inside it.
     await this.revalidation.request(REVALIDATE[key]);
@@ -678,9 +703,14 @@ export class ContentService {
     patch: UpdateServiceDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
+    let displaced: unknown[] = [];
+
     await this.prisma.runInTransaction(async (tx) => {
       const existing = await tx.orm.public.Services.first({ id });
       if (!existing) throw errors.notFound('service');
+
+      // Only a write that actually names a new picture can orphan the old one.
+      if (patch.image !== undefined) displaced = [existing.image];
 
       await tx.orm.public.Services.where({ id }).update({
         ...(patch.title ? { title: json(patch.title) } : {}),
@@ -699,6 +729,8 @@ export class ContentService {
         userAgent: actor.userAgent ?? null,
       }, tx);
     });
+
+    await this.pruneOrphanedImages(displaced);
 
     return this.getAdminContent();
   }
@@ -737,9 +769,14 @@ export class ContentService {
    * the delete leaves is never visible to the next reorder.
    */
   async deleteService(id: string, actor: ContentActor): Promise<AdminContentView> {
+    let displaced: unknown[] = [];
+
     await this.prisma.runInTransaction(async (tx) => {
       const existing = await tx.orm.public.Services.first({ id });
       if (!existing) throw errors.notFound('service');
+
+      // Deleting the card removes the only reference to its picture.
+      displaced = [existing.image];
 
       await tx.orm.public.Services.where({ id }).delete();
       await this.compactPositions('service', tx);
@@ -754,6 +791,7 @@ export class ContentService {
       }, tx);
     });
 
+    await this.pruneOrphanedImages(displaced);
     await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
     return this.getAdminContent();
   }
@@ -1541,6 +1579,107 @@ export class ContentService {
   /* ======================================================================== */
 
   /**
+   * A section payload as it will be stored, with the fields the server owns.
+   *
+   * Only LOCATION has one today: its WhatsApp link is DERIVED from the phone
+   * number rather than typed. Letting the client supply both would allow a site
+   * that prints one number and opens a chat with another, and no screen would
+   * ever show the discrepancy — so whatever arrives is discarded and the link is
+   * recomputed here, which is the single place the two can be kept in step.
+   *
+   * A cleared phone removes the key rather than storing an empty string: every
+   * reader (the footer, the metadata builder) treats a missing link as no link,
+   * and a blank string would be a second spelling of the same fact.
+   */
+  private storedSectionPayload(
+    section: SingletonSection,
+    payload: unknown,
+  ): InputJsonValue {
+    const plain = instanceToPlain(payload) as Record<string, unknown>;
+    if (section !== 'location') return plain as InputJsonValue;
+
+    const phone = typeof plain['phone'] === 'string' ? plain['phone'] : '';
+    const whatsappUrl = toWhatsAppUrl(phone);
+
+    if (whatsappUrl === null) {
+      delete plain['whatsappUrl'];
+      return plain as InputJsonValue;
+    }
+    return { ...plain, whatsappUrl } as InputJsonValue;
+  }
+
+  /**
+   * Deletes the Cloudinary images a write has just orphaned.
+   *
+   * ─── WHY A WRITE ORPHANS ANYTHING ────────────────────────────────────────────
+   *
+   * An upload always creates a NEW asset, never overwrites one, because the
+   * previous picture is still live on the public site until the replacement is
+   * published. That leaves the replaced picture stored under `b2-gym/` with
+   * nothing pointing at it — and a media library that only ever grows is how a
+   * plan's quota is reached by photographs nobody can see.
+   *
+   * ─── WHAT IT WILL NOT DELETE ─────────────────────────────────────────────────
+   *
+   * Only ids that appear in `displaced` AND nowhere in the current draft or
+   * published payload are removed. A picture the draft replaced but the live
+   * site is still serving is referenced by `published`, so it survives until the
+   * draft is published over it — which is the ordering the whole two-copy design
+   * exists to guarantee.
+   *
+   * The check is made against the database AFTER the write, so it is the state
+   * that would be served, not an assumption about it. Two saves racing each
+   * other therefore cannot delete an image the loser just referenced.
+   *
+   * ─── WHEN IT FAILS ───────────────────────────────────────────────────────────
+   *
+   * It does not throw. `destroy` reports its own failures, and every one of them
+   * leaves an unused image in the cloud — which is the harmless direction.
+   */
+  private async pruneOrphanedImages(displaced: readonly unknown[]): Promise<void> {
+    if (!this.cloudinary.configured || displaced.length === 0) return;
+
+    const referenced = await this.referencedImageIds();
+    const orphans = this.cloudinary.orphansIn(displaced, referenced);
+
+    for (const publicId of orphans) {
+      this.logger.log(`Removing the unreferenced image ${publicId} from Cloudinary.`);
+      await this.cloudinary.destroy(publicId);
+    }
+  }
+
+  /**
+   * Every Cloudinary image the content currently points at.
+   *
+   * Read across the WHOLE content set, not just the section being written. A
+   * picture may legitimately be referenced from somewhere other than the row
+   * that was edited — the same URL pasted into two sections — and a delete that
+   * only looked at one row would take it away from the other.
+   */
+  private async referencedImageIds(): Promise<Set<string>> {
+    const [sections, services] = await Promise.all([
+      this.prisma.orm.public.ContentSections.select('draft', 'published').all(),
+      this.prisma.orm.public.Services.select('image').all(),
+    ]);
+
+    const referenced = new Set<string>();
+    const collect = (value: unknown): void => {
+      for (const url of stringsIn(value)) {
+        const publicId = this.cloudinary.publicIdOf(url);
+        if (publicId !== null) referenced.add(publicId);
+      }
+    };
+
+    for (const section of sections) {
+      collect(section.draft);
+      collect(section.published);
+    }
+    for (const service of services) collect(service.image);
+
+    return referenced;
+  }
+
+  /**
    * Closes the gap that removing a row leaves in a collection's positions.
    *
    * A delete takes a row out of the middle of the order, so everything after it
@@ -1804,18 +1943,35 @@ function textOf(value: unknown): string | null {
  * The row stores `seoTitle` / `seoDescription` / `seoImage` because that is what
  * the settings screen edits; the page reads a nested `seo` object. The rename
  * happens here, once.
+ *
+ * `logoUrl` is additionally given to `seo.image` as its fallback: a sharing card
+ * with no picture of its own shows the gym's mark, which is what the site's own
+ * metadata builder would otherwise have to reach for a second field to find.
  */
 function toSiteView(settings: unknown): Record<string, unknown> {
   const source = (settings ?? {}) as Record<string, unknown>;
+  const logoUrl = nonEmpty(source['logoUrl']);
   return {
     name: source['name'] ?? null,
     descriptor: source['descriptor'] ?? null,
     navigation: source['navigation'] ?? [],
     navigationAction: source['navigationAction'] ?? null,
+    logoUrl,
     seo: {
       title: source['seoTitle'] ?? '',
       description: source['seoDescription'] ?? '',
-      image: source['seoImage'] ?? undefined,
+      image: nonEmpty(source['seoImage']) ?? logoUrl,
     },
   };
+}
+
+/**
+ * A stored string, or undefined when it holds nothing.
+ *
+ * An empty string and an absent key mean the same thing to every reader — "the
+ * gym has not set this" — and collapsing them here means the site's fallbacks
+ * are written once rather than at each use.
+ */
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
