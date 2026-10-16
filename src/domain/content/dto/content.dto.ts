@@ -12,12 +12,38 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateBy,
   ValidateNested,
+  type ValidationOptions,
 } from 'class-validator';
 import type { ServiceIcon } from '../../../core/prisma/types';
+import { isOptionalSocialUrl, type SocialPlatform } from '../social';
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
+
+/**
+ * A social link, checked against the platform's own domains.
+ *
+ * The rule itself is in `../social`, shared with the service — this is only the
+ * decorator that makes class-validator ask it. The message is a constraint KEY,
+ * not a sentence, because the frontend owns the wording in both languages.
+ */
+function IsSocialLink(
+  platform: SocialPlatform,
+  options?: ValidationOptions,
+): PropertyDecorator {
+  return ValidateBy(
+    {
+      name: `isSocialLink:${platform}`,
+      validator: {
+        validate: (value: unknown) => isOptionalSocialUrl(platform, value),
+        defaultMessage: () => `mustBeA${platform[0]!.toUpperCase()}${platform.slice(1)}Link`,
+      },
+    },
+    options,
+  );
+}
 
 /**
  * Bilingual copy. Both languages are required wherever the public section
@@ -231,17 +257,42 @@ export class LocationContentDto {
   @MaxLength(40)
   phone?: string;
 
+  /**
+   * Derived from `phone`, never typed.
+   *
+   * It is declared here — rather than dropped from the payload — because the
+   * pipe rejects an unknown property outright, and the CMS round-trips a stored
+   * draft back on every save. The service recomputes it from `phone` regardless
+   * of what arrives, so this field is read-only in practice and the two can
+   * never disagree.
+   */
   @IsOptional()
   @Transform(trim)
   @IsString()
   @MaxLength(500)
   whatsappUrl?: string;
 
+  /** Each optional, and each checked against its own platform's domains. */
   @IsOptional()
   @Transform(trim)
   @IsString()
   @MaxLength(500)
+  @IsSocialLink('instagram')
   instagramUrl?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  @IsSocialLink('facebook')
+  facebookUrl?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  @IsSocialLink('tiktok')
+  tiktokUrl?: string;
 }
 
 export class FooterContentDto {
@@ -263,6 +314,10 @@ export class FooterContentDto {
  *
  * `seoImage` is a path or URL, checked as a URL only when it is absolute, so the
  * site's own `/images/...` assets remain valid.
+ *
+ * `logoUrl` and `seoImage` are both uploaded images now, and both are stored as
+ * the Cloudinary `secure_url` the upload returned — but both still accept a path
+ * or a hand-pasted URL, so a picture the gym already hosts keeps working.
  */
 export class SiteMetaDto {
   @ValidateNested()
@@ -298,6 +353,13 @@ export class SiteMetaDto {
   @IsString()
   @MaxLength(500)
   seoImage?: string;
+
+  /** The site's own mark, rendered in the header and the footer. */
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(500)
+  logoUrl?: string;
 }
 
 /** The four section headings the CMS edits. */

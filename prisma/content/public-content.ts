@@ -661,9 +661,13 @@ export const CANONICAL_SECTIONS: readonly CanonicalSection[] = [
         label: t('Find your membership', 'اختاري اشتراكك'),
         href: '#memberships',
       },
-      seoTitle: 'Ladies Gym — Public Website Preview',
+      // Production copy, not a placeholder. The previous pair described the
+      // site as a preview of a design — which is what search engines were
+      // showing for the gym's own name. This is what the gym actually is, where
+      // it is, and who it is for.
+      seoTitle: 'B2 Ladies Gym — Women-Only Fitness in Hadath, Lebanon',
       seoDescription:
-        'A preview of a welcoming women-only fitness space. Explore the website design, membership structure, and upcoming gym information.',
+        'A women-only gym in Hadath, Lebanon. Strength, movement and personal training in a space designed around you. See our memberships and opening hours.',
       seoImage: '/images/hero-demo.jpg',
     },
   },

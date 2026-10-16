@@ -144,6 +144,23 @@ export interface SectionBlockView {
   publishedAt: string | null;
 }
 
+/**
+ * One uploaded image, as the admin API answers with it.
+ *
+ * `url` is the Cloudinary `secure_url` the payload stores. `publicId` is
+ * returned alongside it for the console's own diagnostics, and is what the
+ * cleanup pass derives again from the URL — the field is a convenience, not a
+ * second source of truth. The dimensions are Cloudinary's reading of the file,
+ * which is what the site's `Media` type needs to reserve the right space before
+ * the picture arrives.
+ */
+export interface ImageUploadView {
+  url: string;
+  publicId: string;
+  width: number;
+  height: number;
+}
+
 export interface ServiceItemView {
   id: string;
   title: unknown;

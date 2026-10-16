@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { CloudinaryService } from '../../core/media/cloudinary.service';
 import { AdminContentController } from './admin-content.controller';
 import { ContentService } from './content.service';
 import { PublicContentController } from './content.controller';
@@ -21,7 +22,7 @@ import { RevalidationService } from './revalidation.service';
  */
 @Module({
   controllers: [PublicContentController, AdminContentController],
-  providers: [ContentService, RevalidationService],
+  providers: [ContentService, RevalidationService, CloudinaryService],
   exports: [ContentService, RevalidationService],
 })
 export class ContentModule {}

@@ -11,11 +11,15 @@ import {
   Post,
   Put,
   Req,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
 import { errors } from '../../core/errors/app-error';
+import { CloudinaryService, isMediaSection } from '../../core/media/cloudinary.service';
 import { ContentService, type ContentActor } from './content.service';
 import {
   AboutContentDto,
@@ -45,7 +49,42 @@ import {
   type HeadingKey,
   type SingletonSection,
 } from './dto/content.dto';
-import type { AdminContentView } from './views';
+import type { AdminContentView, ImageUploadView } from './views';
+
+/**
+ * The largest picture the CMS will accept, in bytes.
+ *
+ * A phone camera produces 3–6 MB and the coach will upload straight from one, so
+ * the ceiling has to clear that. It is a ceiling nonetheless: without it a
+ * single request can be made to buffer until the process is out of memory, and
+ * the file arrives in memory rather than on disk precisely so nothing has to be
+ * cleaned up afterwards.
+ */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * The image types an upload may carry.
+ *
+ * SVG is deliberately absent. It is a document format that can carry script, and
+ * a file served back from a CDN under the gym's own name is not somewhere to
+ * find out whether every consumer of that URL sanitises it. The four raster
+ * formats below cover every photograph and every logo the gym has.
+ */
+const ALLOWED_IMAGE_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+  'image/gif',
+];
+
+/** What multer hands a `FileInterceptor` handler. Only what this file reads. */
+interface UploadedImage {
+  buffer: Buffer;
+  mimetype: string;
+  size: number;
+  originalname: string;
+}
 
 function actorFrom(user: SessionUser, req: Request): ContentActor {
   return {
@@ -76,11 +115,86 @@ function actorFrom(user: SessionUser, req: Request): ContentActor {
 @Roles('ADMIN')
 @Controller('admin/content')
 export class AdminContentController {
-  constructor(private readonly content: ContentService) {}
+  constructor(
+    private readonly content: ContentService,
+    private readonly cloudinary: CloudinaryService,
+  ) {}
 
   @Get()
   async get(): Promise<AdminContentView> {
     return this.content.getAdminContent();
+  }
+
+  /* ---- Images ---- */
+
+  /**
+   * Uploads one picture into the folder its section owns.
+   *
+   * ─── THE TWO-PHASE SAVE THIS BELONGS TO ──────────────────────────────────────
+   *
+   * The console stages a chosen file locally and shows it immediately, and calls
+   * this only when Save draft or Publish is pressed. So a picture the coach tried
+   * and then discarded never leaves her machine, and one she keeps is uploaded
+   * exactly when the content that points at it is written.
+   *
+   * ─── WHY THE FOLDER IS THE ONLY THING THE CALLER CHOOSES ─────────────────────
+   *
+   * `section` is checked against `MEDIA_SECTIONS`, a server-side list, so a
+   * request cannot name a path of its own. That keeps every asset under
+   * `b2-gym/<section>/`, which is what makes the automatic cleanup safe: the
+   * prefix is not a convention the client is trusted to follow, it is the only
+   * shape that can be produced.
+   *
+   * The company of `publicId` is returned rather than derived from the URL by the
+   * caller, because the URL is what the payload stores and the two must describe
+   * the same object.
+   */
+  @Post('images')
+  @HttpCode(HttpStatus.CREATED)
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_IMAGE_BYTES, files: 1, fields: 4 },
+      fileFilter: (_request, file, accept) => {
+        if (!ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
+          // A validation failure rather than a 500: the file is the input, and
+          // the key is what the console turns into a sentence.
+          accept(errors.validation({ file: ['unsupportedImageType'] }), false);
+          return;
+        }
+        accept(null, true);
+      },
+    }),
+  )
+  async uploadImage(
+    @UploadedFile() file: UploadedImage | undefined,
+    @Body('section') section: unknown,
+  ): Promise<ImageUploadView> {
+    if (!isMediaSection(section)) {
+      throw errors.validation({ section: ['isIn'] });
+    }
+    if (!file) {
+      throw errors.validation({ file: ['isNotEmpty'] });
+    }
+    if (!this.cloudinary.configured) {
+      // Named rather than generic: the fix is two environment variables, and
+      // saying so is the difference between a support ticket and a five-minute
+      // change. See CLOUDINARY_* in .env.example.
+      throw errors.invalidState({ reason: 'uploadsNotConfigured' });
+    }
+
+    const uploaded = await this.cloudinary.upload({
+      section,
+      buffer: file.buffer,
+      filename: file.originalname,
+      mimeType: file.mimetype,
+    });
+
+    return {
+      url: uploaded.url,
+      publicId: uploaded.publicId,
+      width: uploaded.width,
+      height: uploaded.height,
+    };
   }
 
   /* ---- Singleton sections ---- */
