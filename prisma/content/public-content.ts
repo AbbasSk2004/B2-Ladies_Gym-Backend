@@ -20,8 +20,10 @@
  * for the preview site. It is imported verbatim — including the parts that read
  * as provisional ("Sample offerings shown for design") — because replacing it
  * with tidier prose would be inventing content, and dropping it would be a
- * reduced import. `settings.preview` stays true, which is what keeps the site
- * out of search indexes until the owner approves it.
+ * reduced import. The `preview` / `previewLabel` ribbon keys that used to sit
+ * here are gone: keeping the site out of search indexes until the owner
+ * approves it was never this row's job — the frontend's own `SITE_PREVIEW`
+ * flag decides that.
  *
  * Two things are deliberately NOT here:
  *
@@ -647,11 +649,6 @@ export const CANONICAL_SECTIONS: readonly CanonicalSection[] = [
     payload: {
       name: t('LADIES GYM', 'نادي السيدات'),
       descriptor: t('A SPACE FOR YOU', 'مساحة لكِ'),
-      preview: true,
-      previewLabel: t(
-        'DESIGN PREVIEW · Sample copy & imagery. Gym details to follow.',
-        'معاينة التصميم · النصوص والصور توضيحية. تفاصيل النادي ستُضاف لاحقاً.',
-      ),
       navigation: [
         { label: t('About', 'عن النادي'), href: '#about' },
         { label: t('Services', 'الخدمات'), href: '#services' },

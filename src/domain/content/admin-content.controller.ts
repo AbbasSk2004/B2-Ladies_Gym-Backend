@@ -41,6 +41,7 @@ import {
   UpdatePlanDto,
   UpdateScheduleDto,
   UpdateServiceDto,
+  UpdateTestimonialDto,
   type HeadingKey,
   type SingletonSection,
 } from './dto/content.dto';
@@ -228,6 +229,22 @@ export class AdminContentController {
     return this.content.setServiceStatus(id, body.status, actorFrom(user, req));
   }
 
+  /**
+   * Removes a service for good.
+   *
+   * DELETE rather than another status: a service has no archived state, and
+   * "off the website for good" has to mean the row is gone.
+   */
+  @Delete('services/:id')
+  @HttpCode(HttpStatus.OK)
+  async deleteService(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.deleteService(id, actorFrom(user, req));
+  }
+
   /* ---- Membership plans ---- */
 
   @Post('plans')
@@ -360,6 +377,17 @@ export class AdminContentController {
     return this.content.setFaqStatus(id, body.status, actorFrom(user, req));
   }
 
+  /** Removes a question for good, rather than retiring it. */
+  @Delete('faqs/:id')
+  @HttpCode(HttpStatus.OK)
+  async deleteFaq(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.deleteFaq(id, actorFrom(user, req));
+  }
+
   /* ---- Reviews ---- */
 
   @Post('testimonials')
@@ -391,6 +419,34 @@ export class AdminContentController {
     @Req() req: Request,
   ): Promise<AdminContentView> {
     return this.content.setTestimonialStatus(id, body.status, actorFrom(user, req));
+  }
+
+  /**
+   * A correction to a review's own fields, in whatever state it is in.
+   *
+   * Separate from the status routes because editing is not moderating: the
+   * words are fixed here, whether they are shown is decided by `status`.
+   */
+  @Patch('testimonials/:id')
+  @HttpCode(HttpStatus.OK)
+  async updateTestimonial(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateTestimonialDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.updateTestimonial(id, body, actorFrom(user, req));
+  }
+
+  /** Removes a review for good, rather than retiring it. */
+  @Delete('testimonials/:id')
+  @HttpCode(HttpStatus.OK)
+  async deleteTestimonial(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminContentView> {
+    return this.content.deleteTestimonial(id, actorFrom(user, req));
   }
 
   /* ---- Opening hours ---- */

@@ -102,6 +102,23 @@ export class ChangePasswordDto {
   newPassword!: string;
 }
 
+/**
+ * The administrator changing her own password.
+ *
+ * The member route sends two fields, because a member types her password twice
+ * when she signs up. The console has no signup, so the confirmation belongs
+ * here instead: there is no reset flow behind the single administrative
+ * account, which makes a mistyped new password unrecoverable rather than
+ * merely annoying. The length floor is the same one every other password in
+ * the system is held to — this adds a field, not a policy.
+ */
+export class ChangeAdminPasswordDto extends ChangePasswordDto {
+  @IsString()
+  @IsNotEmpty({ message: 'isNotEmpty' })
+  @MaxLength(128)
+  confirmPassword!: string;
+}
+
 export class UpdateProfileDto {
   @IsOptional()
   @Transform(trim)

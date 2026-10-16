@@ -2,7 +2,8 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req } from '@nestjs/
 import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
-import { UpdateAdminProfileDto } from './dto/auth.dto';
+import { errors } from '../../core/errors/app-error';
+import { ChangeAdminPasswordDto, UpdateAdminProfileDto } from './dto/auth.dto';
 import { IdentityService, type AdminProfileView } from './identity.service';
 
 /**
@@ -46,5 +47,40 @@ export class AdminProfileController {
       ip: req.ip ?? undefined,
       userAgent: req.headers['user-agent'] ?? undefined,
     });
+  }
+
+  /**
+   * The administrator's own password.
+   *
+   * Her id comes from the session, so this can only ever change the password of
+   * whoever is signed in — and the current password is required, so possession
+   * of a borrowed session is not on its own enough to lock the owner out.
+   *
+   * The heavy lifting — verifying the current password, hashing the new one,
+   * keeping this device signed in and revoking every other session — is the
+   * same code the member route uses. Only the confirmation step is added here,
+   * and it is checked before anything is written.
+   */
+  @Post('password')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async changePassword(
+    @Body() body: ChangeAdminPasswordDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<void> {
+    if (body.newPassword !== body.confirmPassword) {
+      throw errors.validation({ confirmPassword: ['passwordMismatch'] });
+    }
+
+    await this.identity.changePassword(
+      user.userId,
+      body.currentPassword,
+      body.newPassword,
+      user.sessionId,
+      {
+        ip: req.ip ?? undefined,
+        userAgent: req.headers['user-agent'] ?? undefined,
+      },
+    );
   }
 }

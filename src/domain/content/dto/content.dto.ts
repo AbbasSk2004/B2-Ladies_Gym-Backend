@@ -273,13 +273,6 @@ export class SiteMetaDto {
   @Type(() => ContentTextDto)
   descriptor!: ContentTextDto;
 
-  @IsBoolean()
-  preview!: boolean;
-
-  @ValidateNested()
-  @Type(() => ContentLongTextDto)
-  previewLabel!: ContentLongTextDto;
-
   @IsArray()
   @ArrayMaxSize(12)
   @ValidateNested({ each: true })
@@ -718,6 +711,44 @@ export class CreateTestimonialDto {
   @IsString()
   @MaxLength(40)
   reviewerPhone?: string;
+}
+
+/**
+ * A correction to a review that is already stored.
+ *
+ * A partial edit: an omitted field is left exactly as it is. `role`, `rating`
+ * and `reviewerPhone` accept null as well, because clearing one is a real edit
+ * — an admin who removes a wrong star rating must be able to save without it,
+ * and "absent" and "cleared" are not the same instruction. `status` is not here:
+ * moderation has its own routes and its own line in the log.
+ */
+export class UpdateTestimonialDto {
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  name?: ContentTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentLongTextDto)
+  quote?: ContentLongTextDto;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => ContentTextDto)
+  role?: ContentTextDto | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating?: number | null;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(40)
+  reviewerPhone?: string | null;
 }
 
 /* -------------------------------------------------------------------------- */
