@@ -4,6 +4,7 @@ import type { TimeString, TimestamptzString, Varchar } from '@prisma/orm-postgre
 import { instanceToPlain } from 'class-transformer';
 import { AuditService } from '../../core/audit/audit.service';
 import { errors } from '../../core/errors/app-error';
+import type { TxContext } from '../../core/prisma/db';
 import type { ContentSectionKey, InputJsonValue, MembershipPeriod, Weekday } from '../../core/prisma/types';
 import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { PrismaService } from '../../core/prisma/prisma.service';
@@ -29,6 +30,7 @@ import type {
   UpdatePlanDto,
   UpdateScheduleDto,
   UpdateServiceDto,
+  UpdateTestimonialDto,
 } from './dto/content.dto';
 import { RevalidationService, type RevalidationTag } from './revalidation.service';
 import type {
@@ -722,6 +724,40 @@ export class ContentService {
     return this.getAdminContent();
   }
 
+  /**
+   * Removes a service card for good.
+   *
+   * Services are not archived: a card that is no longer offered is deleted, not
+   * retired into a state nobody looks at. The delete is what "off the website
+   * for good" means here, so there is no ARCHIVED path for a service in the
+   * console — and the row still stuck in that state from before is deletable by
+   * exactly this route.
+   *
+   * The remaining positions are closed up in the same transaction, so the gap
+   * the delete leaves is never visible to the next reorder.
+   */
+  async deleteService(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Services.first({ id });
+      if (!existing) throw errors.notFound('service');
+
+      await tx.orm.public.Services.where({ id }).delete();
+      await this.compactPositions('service', tx);
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_ARCHIVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: textOf(existing.title),
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
+    return this.getAdminContent();
+  }
+
   async reorderServices(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
     await this.reorder('service', orderedIds, actor);
     await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
@@ -1117,6 +1153,35 @@ export class ContentService {
     return this.getAdminContent();
   }
 
+  /**
+   * Removes a question for good.
+   *
+   * Like a service, a question is deleted rather than archived — there is no
+   * retired state for one, and the positions are closed up in the same
+   * transaction so the list stays a dense run.
+   */
+  async deleteFaq(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Faqs.first({ id });
+      if (!existing) throw errors.notFound('faq');
+
+      await tx.orm.public.Faqs.where({ id }).delete();
+      await this.compactPositions('faq', tx);
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_ARCHIVED',
+        entity: 'CONTENT',
+        entityId: id,
+        subject: textOf(existing.question),
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.FAQ_HEADING);
+    return this.getAdminContent();
+  }
+
   async reorderFaqs(orderedIds: string[], actor: ContentActor): Promise<AdminContentView> {
     await this.reorder('faq', orderedIds, actor);
     await this.revalidation.request(REVALIDATE.FAQ_HEADING);
@@ -1214,6 +1279,93 @@ export class ContentService {
         entity: 'TESTIMONIAL',
         entityId: id,
         subject: null,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      }, tx);
+    });
+
+    await this.revalidation.request(REVALIDATE.TESTIMONIALS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /**
+   * Corrects a stored review's own fields, whatever state it is in.
+   *
+   * A review is edited in place rather than retyped: a misspelt name or a wrong
+   * star rating is a correction, not a second review, and the moderation state
+   * it already carries survives the edit. `status` is deliberately not editable
+   * here — approving and hiding have their own routes and their own log lines.
+   *
+   * `role`, `rating` and `reviewerPhone` may be sent as null to CLEAR them, so
+   * "absent" and "cleared" stay distinguishable: an omitted key leaves the
+   * column alone.
+   */
+  async updateTestimonial(
+    id: string,
+    patch: UpdateTestimonialDto,
+    actor: ContentActor,
+  ): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Testimonials.first({ id });
+      if (!existing) throw errors.notFound('review');
+
+      const data = {
+        ...(patch.name === undefined ? {} : { name: json(patch.name) }),
+        ...(patch.quote === undefined ? {} : { quote: json(patch.quote) }),
+        ...(patch.role === undefined
+          ? {}
+          : { role: patch.role === null ? null : json(patch.role) }),
+        ...(patch.rating === undefined ? {} : { rating: patch.rating }),
+        ...(patch.reviewerPhone === undefined
+          ? {}
+          : {
+              reviewerPhone: patch.reviewerPhone
+                ? asVarchar<32>(patch.reviewerPhone)
+                : null,
+            }),
+      };
+
+      // An empty write is not issued at all: a PATCH that carries nothing would
+      // otherwise be a no-op statement, and it has no `updatedAt` column to
+      // make the payload non-empty for it.
+      if (Object.keys(data).length > 0) {
+        await tx.orm.public.Testimonials.where({ id }).update(data);
+
+        await this.audit.recordByUser(actor, {
+          action: 'CONTENT_SAVED',
+          entity: 'TESTIMONIAL',
+          entityId: id,
+          subject: textOf(patch.name ?? existing.name),
+          ip: actor.ip ?? null,
+          userAgent: actor.userAgent ?? null,
+        }, tx);
+      }
+    });
+
+    await this.revalidation.request(REVALIDATE.TESTIMONIALS_HEADING);
+    return this.getAdminContent();
+  }
+
+  /**
+   * Removes a review for good.
+   *
+   * Reviews are deleted rather than archived, so a review nobody wants is gone
+   * from the database and not parked in a state the console would have to
+   * explain. Positions are closed up in the same transaction.
+   */
+  async deleteTestimonial(id: string, actor: ContentActor): Promise<AdminContentView> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const existing = await tx.orm.public.Testimonials.first({ id });
+      if (!existing) throw errors.notFound('review');
+
+      await tx.orm.public.Testimonials.where({ id }).delete();
+      await this.compactPositions('testimonial', tx);
+
+      await this.audit.recordByUser(actor, {
+        action: 'CONTENT_ARCHIVED',
+        entity: 'TESTIMONIAL',
+        entityId: id,
+        subject: textOf(existing.name),
         ip: actor.ip ?? null,
         userAgent: actor.userAgent ?? null,
       }, tx);
@@ -1387,6 +1539,70 @@ export class ContentService {
   /* ======================================================================== */
   /* Shared helpers                                                           */
   /* ======================================================================== */
+
+  /**
+   * Closes the gap that removing a row leaves in a collection's positions.
+   *
+   * A delete takes a row out of the middle of the order, so everything after it
+   * keeps a position that no longer continues the run. The list would still
+   * sort correctly, which is exactly why this is worth doing: the damage would
+   * stay invisible until the next whole-list reorder — which demands every id
+   * exactly once and renumbers from zero — quietly disagreed with the order the
+   * person had been looking at. Compacting keeps "ordered by position" a dense
+   * run at all times, so a delete and a reorder cannot mean different things.
+   *
+   * Runs inside the caller's transaction: a delete that failed after this would
+   * otherwise leave the collection renumbered for a row that is still there.
+   */
+  private async compactPositions(
+    collection: 'service' | 'faq' | 'testimonial',
+    tx: TxContext,
+  ): Promise<void> {
+    const now = asTimestamp<TimestamptzString<6>>(new Date());
+
+    if (collection === 'service') {
+      const rows = await tx.orm.public.Services
+        .orderBy((row) => row.position.asc())
+        .select('id', 'position')
+        .all();
+      for (const [position, row] of rows.entries()) {
+        if (row.position !== position) {
+          await tx.orm.public.Services.where({ id: row.id }).update({
+            position,
+            updatedAt: now,
+          });
+        }
+      }
+      return;
+    }
+
+    if (collection === 'faq') {
+      const rows = await tx.orm.public.Faqs
+        .orderBy((row) => row.position.asc())
+        .select('id', 'position')
+        .all();
+      for (const [position, row] of rows.entries()) {
+        if (row.position !== position) {
+          await tx.orm.public.Faqs.where({ id: row.id }).update({
+            position,
+            updatedAt: now,
+          });
+        }
+      }
+      return;
+    }
+
+    // A review has no `updatedAt` column, so only the position moves.
+    const rows = await tx.orm.public.Testimonials
+      .orderBy((row) => row.position.asc())
+      .select('id', 'position')
+      .all();
+    for (const [position, row] of rows.entries()) {
+      if (row.position !== position) {
+        await tx.orm.public.Testimonials.where({ id: row.id }).update({ position });
+      }
+    }
+  }
 
   /**
    * Rewrites a collection's positions from a complete, ordered id list.
@@ -1570,6 +1786,19 @@ function toTimeOfDay(value: string): TimeString<0> {
 }
 
 /**
+ * The English half of a stored bilingual text, for an audit entry's subject.
+ *
+ * The subject is a written label beside the action, and a row's uuid means
+ * nothing to the person reading the log — the title is what makes the entry
+ * answer "what was it?". Only used where the row is about to be or has just
+ * been removed, so a missing or malformed value is simply no subject.
+ */
+function textOf(value: unknown): string | null {
+  const en = (value as { en?: unknown } | null)?.en;
+  return typeof en === 'string' ? en : null;
+}
+
+/**
  * The SETTINGS payload, reshaped into the site's `SiteContent`.
  *
  * The row stores `seoTitle` / `seoDescription` / `seoImage` because that is what
@@ -1581,8 +1810,6 @@ function toSiteView(settings: unknown): Record<string, unknown> {
   return {
     name: source['name'] ?? null,
     descriptor: source['descriptor'] ?? null,
-    preview: source['preview'] ?? true,
-    previewLabel: source['previewLabel'] ?? null,
     navigation: source['navigation'] ?? [],
     navigationAction: source['navigationAction'] ?? null,
     seo: {
