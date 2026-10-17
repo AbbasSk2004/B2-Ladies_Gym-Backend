@@ -647,7 +647,7 @@ export const CANONICAL_SECTIONS: readonly CanonicalSection[] = [
   {
     key: 'SETTINGS',
     payload: {
-      name: t('LADIES GYM', 'نادي السيدات'),
+      name: t('B2 Ladies Gym', 'نادي B2 للسيدات'),
       descriptor: t('A SPACE FOR YOU', 'مساحة لكِ'),
       navigation: [
         { label: t('About', 'عن النادي'), href: '#about' },
@@ -661,13 +661,13 @@ export const CANONICAL_SECTIONS: readonly CanonicalSection[] = [
         label: t('Find your membership', 'اختاري اشتراكك'),
         href: '#memberships',
       },
-      // Production copy, not a placeholder. The previous pair described the
-      // site as a preview of a design — which is what search engines were
-      // showing for the gym's own name. This is what the gym actually is, where
-      // it is, and who it is for.
-      seoTitle: 'B2 Ladies Gym — Women-Only Fitness in Hadath, Lebanon',
+      // Official production copy. The previous pair described the site as a
+      // preview of a design — which is what search engines were showing for
+      // the gym's own name. This names the gym, its city and what it offers.
+      seoTitle:
+        'B2 Ladies Gym — Women-Only Gym & Personal Training in Hadath, Lebanon',
       seoDescription:
-        'A women-only gym in Hadath, Lebanon. Strength, movement and personal training in a space designed around you. See our memberships and opening hours.',
+        'B2 Ladies Gym in Hadath, Lebanon is a dedicated women-only fitness space offering strength and weights training, group movement classes, and one-to-one personal coaching.',
       seoImage: '/images/hero-demo.jpg',
     },
   },
