@@ -24,6 +24,9 @@ src/generated/
 # Composer build output (the self-contained deployment bundle)
 dist-compute/
 
+# Production table pre-images (data snapshots, never committed)
+prod-preimage/
+
 # Logs
 *.log
 npm-debug.log*
