@@ -23,6 +23,59 @@ const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
 
 /**
+ * A cleared image field arrives as `null` or `""` from the console; both mean
+ * "no picture". Normalised to `undefined` so `@IsOptional` reads the field as
+ * absent rather than as an invalid URL.
+ */
+const blankToUndefined = ({ value }: { value: unknown }): unknown => {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+/** A cleared image object arrives as `null`; write it as "absent". */
+const nullToUndefined = ({ value }: { value: unknown }): unknown =>
+  value === null ? undefined : value;
+
+/**
+ * Where a stored image may live.
+ *
+ * Accepts an absolute http(s) URL — Cloudinary's `secure_url`, or a picture the
+ * gym already hosts — and a site-relative path such as `/images/hero-demo.jpg`.
+ * Refuses `blob:` and `data:`: a blob URL only means anything inside the tab
+ * that created it, and storing one points the website at a picture no browser
+ * can load.
+ */
+function isImageLocation(value: unknown): boolean {
+  if (typeof value !== 'string' || value.trim() === '') return false;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  // Site-relative. `//host/...` is protocol-relative, not relative.
+  return value.startsWith('/') && !value.startsWith('//') && !/\s/.test(value);
+}
+
+/** The decorator form of `isImageLocation`, with a constraint KEY as message. */
+function IsImageLocation(options?: ValidationOptions): PropertyDecorator {
+  return ValidateBy(
+    {
+      name: 'mustBeAnImageUrl',
+      validator: {
+        validate: (value: unknown) => isImageLocation(value),
+        defaultMessage: () => 'mustBeAnImageUrl',
+      },
+    },
+    options,
+  );
+}
+
+/**
  * A social link, checked against the platform's own domains.
  *
  * The rule itself is in `../social`, shared with the service — this is only the
@@ -88,9 +141,10 @@ export class ContentActionDto {
 }
 
 export class ContentImageDto {
-  @Transform(trim)
+  @Transform(blankToUndefined)
   @IsString()
   @Length(1, 500)
+  @IsImageLocation()
   src!: string;
 
   @ValidateNested()
@@ -159,6 +213,7 @@ export class HeroContentDto {
   imageCaption!: ContentTextDto;
 
   @IsOptional()
+  @Transform(nullToUndefined)
   @ValidateNested()
   @Type(() => ContentImageDto)
   image?: ContentImageDto;
@@ -215,6 +270,7 @@ export class AboutContentDto {
   signature!: ContentTextDto;
 
   @IsOptional()
+  @Transform(nullToUndefined)
   @ValidateNested()
   @Type(() => ContentImageDto)
   image?: ContentImageDto;
@@ -349,17 +405,33 @@ export class SiteMetaDto {
   seoDescription!: string;
 
   @IsOptional()
-  @Transform(trim)
+  @Transform(blankToUndefined)
   @IsString()
   @MaxLength(500)
+  @IsImageLocation()
   seoImage?: string;
 
   /** The site's own mark, rendered in the header and the footer. */
   @IsOptional()
-  @Transform(trim)
+  @Transform(blankToUndefined)
   @IsString()
   @MaxLength(500)
+  @IsImageLocation()
   logoUrl?: string;
+
+  /**
+   * Retired ribbon keys some stored settings payloads still carry.
+   *
+   * The site no longer reads them, but the console round-trips the stored draft
+   * on every save, and `forbidNonWhitelisted` would otherwise turn each save
+   * into a 422. Declared only so the payload passes validation; the service
+   * drops them before the write.
+   */
+  @IsOptional()
+  preview?: boolean;
+
+  @IsOptional()
+  previewLabel?: unknown;
 }
 
 /** The four section headings the CMS edits. */
@@ -442,6 +514,7 @@ export class CreateServiceDto {
   icon!: ServiceIcon;
 
   @IsOptional()
+  @Transform(nullToUndefined)
   @ValidateNested()
   @Type(() => ContentImageDto)
   image?: ContentImageDto;
@@ -463,6 +536,7 @@ export class UpdateServiceDto {
   icon?: ServiceIcon;
 
   @IsOptional()
+  @Transform(nullToUndefined)
   @ValidateNested()
   @Type(() => ContentImageDto)
   image?: ContentImageDto;

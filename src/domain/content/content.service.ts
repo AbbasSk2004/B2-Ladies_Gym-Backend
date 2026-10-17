@@ -1596,6 +1596,16 @@ export class ContentService {
     payload: unknown,
   ): InputJsonValue {
     const plain = instanceToPlain(payload) as Record<string, unknown>;
+
+    // The retired `preview` / `previewLabel` ribbon keys still sit in older
+    // settings drafts. The DTO accepts them so a round-trip validates, but
+    // nothing reads them any more, so they are not written back.
+    if (section === 'settings') {
+      delete plain['preview'];
+      delete plain['previewLabel'];
+      return plain as InputJsonValue;
+    }
+
     if (section !== 'location') return plain as InputJsonValue;
 
     const phone = typeof plain['phone'] === 'string' ? plain['phone'] : '';
