@@ -731,6 +731,7 @@ export class ContentService {
     });
 
     await this.pruneOrphanedImages(displaced);
+    await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
 
     return this.getAdminContent();
   }
@@ -750,9 +751,9 @@ export class ContentService {
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
-    if (status === 'PUBLISHED' || status === 'HIDDEN' || status === 'ARCHIVED') {
-      await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
-    }
+    // Also covers PUBLISHED -> DRAFT: the row leaves the public query, so the
+    // cached page is stale even though the new status is not itself public.
+    await this.revalidation.request(REVALIDATE.SERVICES_HEADING);
     return this.getAdminContent();
   }
 
@@ -929,6 +930,7 @@ export class ContentService {
 
     // A sold membership is untouched by this: it holds its own price, duration
     // and entitlement snapshot from the moment it was bought.
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
     return this.getAdminContent();
   }
 
@@ -958,9 +960,8 @@ export class ContentService {
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
-    if (status !== 'DRAFT') {
-      await this.revalidation.request(REVALIDATE.PLANS_HEADING);
-    }
+    // Also covers PUBLISHED -> DRAFT: the row leaves the public query.
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
     return this.getAdminContent();
   }
 
@@ -1078,6 +1079,7 @@ export class ContentService {
       }, tx);
     });
 
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
     return this.getAdminContent();
   }
 
@@ -1106,9 +1108,8 @@ export class ContentService {
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
-    if (status !== 'DRAFT') {
-      await this.revalidation.request(REVALIDATE.PLANS_HEADING);
-    }
+    // Also covers PUBLISHED -> DRAFT: the row leaves the public query.
+    await this.revalidation.request(REVALIDATE.PLANS_HEADING);
     return this.getAdminContent();
   }
 
@@ -1167,6 +1168,7 @@ export class ContentService {
       }, tx);
     });
 
+    await this.revalidation.request(REVALIDATE.FAQ_HEADING);
     return this.getAdminContent();
   }
 
@@ -1185,9 +1187,8 @@ export class ContentService {
       await this.audit.recordByUser(actor, this.statusAudit(status, 'CONTENT', id), tx);
     });
 
-    if (status !== 'DRAFT') {
-      await this.revalidation.request(REVALIDATE.FAQ_HEADING);
-    }
+    // Also covers PUBLISHED -> DRAFT: the row leaves the public query.
+    await this.revalidation.request(REVALIDATE.FAQ_HEADING);
     return this.getAdminContent();
   }
 
@@ -1457,12 +1458,15 @@ export class ContentService {
     patch: UpdateScheduleDto,
     actor: ContentActor,
   ): Promise<AdminContentView> {
+    let wasActive = false;
+
     await this.prisma.runInTransaction(async (tx) => {
       const existing = await tx.orm.public.OpeningSchedules
         .where({ id })
         .include('openingDays')
         .first();
       if (!existing) throw errors.notFound('opening schedule');
+      wasActive = existing.isActive;
 
       if (patch.name) {
         await tx.orm.public.OpeningSchedules.where({ id }).update({
@@ -1508,8 +1512,12 @@ export class ContentService {
       }, tx);
     });
 
-    // An inactive schedule changes nothing the public sees, so there is nothing
-    // to invalidate until it is activated.
+    // Editing the active schedule changes the hours the site serves. An
+    // inactive one changes nothing public until it is activated, and activation
+    // invalidates on its own.
+    if (wasActive) {
+      await this.revalidation.request(REVALIDATE.LOCATION);
+    }
     return this.getAdminContent();
   }
 
