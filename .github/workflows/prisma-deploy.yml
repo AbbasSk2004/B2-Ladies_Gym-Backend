@@ -4,63 +4,53 @@ name: Deploy to Prisma Compute
 # Prisma Compute deployment workflow for the B2 Ladies Gym Backend
 # =============================================================================
 #
-# Deploys the Prisma ORM 8 backend to Prisma Compute from two branches:
-#
-#   preview/prisma8 → the preview stage for that branch
-#   main            → production
+# Deploys the Prisma ORM 8 backend to Prisma Compute from the `main` branch.
+# `main` is the repository's default branch, so every workflow run targets
+# Production.
 #
 # ─── WHY THE STAGE IS NOT WRITTEN DOWN HERE ──────────────────────────────────
 #
-# `prisma/cloud-deploy-action` derives the target stage from the branch:
-#
-#   * a push to the repository's DEFAULT branch deploys PRODUCTION
-#   * a push to any other branch deploys a PREVIEW stage named after it
+# `prisma/cloud-deploy-action` derives the target stage from the branch: a
+# push to the repository's DEFAULT branch deploys PRODUCTION.
 #
 # `main` is the default branch of this repository (confirmed against the remote
-# HEAD), so the branch that triggered the run is the entire stage decision. The
-# `stage` input is therefore deliberately NOT passed: hardcoding
-# `stage: preview/prisma8` — which an earlier revision of this file did in its
-# documentation — would silently pin every deploy, including a production one,
-# to the preview stage the moment the trigger list grew.
+# HEAD), and it is the only branch this workflow deploys. The `stage` input is
+# therefore deliberately NOT passed: hardcoding a stage name would silently pin
+# the deployment to that stage instead of letting the action derive Production.
 #
 # ─── THE PRODUCTION APPROVAL GATE ────────────────────────────────────────────
 #
-# The two branches deploy through SEPARATE jobs so that exactly one of them can
-# carry a GitHub Environment:
-#
-#   deploy-preview     no `environment:` → never waits for approval
-#   deploy-production  `environment: production` → waits for a reviewer
-#
-# GitHub Environments pause a job before its first step only when the
-# environment has been configured with Required reviewers. An environment that
-# merely exists — including one GitHub auto-creates on first use — has no
-# protection rules and will NOT gate anything. See docs/deployment.md §10 for
-# the Console settings that arm this gate.
+# Verification must succeed before anything deploys. The single deployment job,
+# `deploy-production`, carries the `production` GitHub Environment. GitHub
+# Environments pause a job before its first step only when the environment has
+# been configured with Required reviewers. An environment that merely exists —
+# including one GitHub auto-creates on first use — has no protection rules and
+# will NOT gate anything. See docs/deployment.md §10 for the Console settings
+# that arm this gate.
 #
 # ─── MIGRATIONS ARE NOT RUN HERE ─────────────────────────────────────────────
 #
-# This workflow never applies migrations to a hosted database, production or
-# preview. The Compute resource is declared with `rawPostgres()`, so the
-# platform does not migrate it either — see compute/service.ts. Applying a
-# schema change to a live database is a deliberate operator action with a
-# backup taken first, and it is documented in docs/deployment.md §10 and §11.
+# This workflow never applies migrations to a hosted database. The Compute
+# resource is declared with `rawPostgres()`, so the platform does not migrate it
+# either — see compute/service.ts. Applying a schema change to a live database
+# is a deliberate operator action with a backup taken first, and it is
+# documented in docs/deployment.md §10 and §11.
 #
 # REQUIRED SETUP:
 # - Repository connected to Prisma Console via `prisma git connect`
 # - `id-token: write` for OIDC (declared below)
-# - Environment variables set per stage with `prisma project env add --role`
+# - Production environment variables set with `prisma project env add --role`
 #
 # See docs/deployment.md for the full deployment documentation.
 
+# `main` is the default branch and the only deployment trigger.
 on:
   push:
     branches:
-      - preview/prisma8
       - main
 
-# Prevent concurrent deployments to the same stage, but don't cancel an
-# in-flight deployment halfway through. `github.ref` is the branch, so the two
-# stages get separate groups and cannot block each other.
+# Prevent concurrent Production deployments, but don't cancel an in-flight
+# deployment halfway through. `github.ref` keeps the lock scoped to the branch.
 concurrency:
   group: prisma-deploy-${{ github.ref }}
   cancel-in-progress: false
@@ -206,97 +196,14 @@ jobs:
             echo "- Standard NestJS build"
             echo "- Compute bundle build"
             echo ""
-            echo "Stage is decided by the branch: \`${GITHUB_REF_NAME}\`."
+            echo "Production stage is derived from the default branch \`main\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # Preview — ungated. Any branch other than the default deploys to a preview
-  # stage, and that must stay frictionless.
-  # ---------------------------------------------------------------------------
-  deploy-preview:
-    name: Deploy preview
-    runs-on: ubuntu-latest
-    needs: verify
-    if: github.ref == 'refs/heads/preview/prisma8'
-    timeout-minutes: 20
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.2'
-
-      # No `stage:` input — the action derives the preview stage from the branch.
-      - name: Deploy to Prisma Compute
-        id: deploy
-        uses: prisma/cloud-deploy-action@v1
-        with:
-          module: compute/module.ts
-          build-command: npm run build:compute
-          install-command: npm ci
-
-      - name: Deployment summary
-        if: success()
-        run: |
-          {
-            echo "### Preview deployment"
-            echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| Branch | \`${GITHUB_REF_NAME}\` |"
-            echo "| Stage | preview (derived from branch) |"
-            echo "| Commit | \`${GITHUB_SHA}\` |"
-            echo "| Outcome | \`${{ steps.deploy.outputs.outcome }}\` |"
-            echo "| Build ID | \`${{ steps.deploy.outputs.build-id }}\` |"
-            echo "| URL | ${{ steps.deploy.outputs.url }} |"
-            echo ""
-            echo "The preview database was **not** migrated by this workflow. If this"
-            echo "deploy carried a schema change, replay the migration graph manually —"
-            echo "see docs/deployment.md §11."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Deployment failed
-        if: failure()
-        run: |
-          echo "❌ Preview deployment failed"
-          echo ""
-          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
-          echo ""
-          echo "Common issues:"
-          echo "  - Repository not connected to Prisma Console"
-          echo "  - OIDC authentication failed"
-          echo "  - Build command failed"
-          echo "  - Invalid Compute module configuration"
-          echo "  - Missing preview-scoped environment variables (the app refuses to"
-          echo "    start without its required configuration — check the service logs)"
-
-      - name: Deployment skipped
-        if: steps.deploy.outputs.outcome == 'skipped-no-credential'
-        run: |
-          echo "⚠️  Deployment skipped - no credential available"
-          echo ""
-          echo "This usually means:"
-          echo "  - Repository is not connected via Prisma Console"
-          echo "  - OIDC exchange failed"
-          echo "  - Run triggered from a fork"
-          echo ""
-          echo "To fix:"
-          echo "  1. Run: bunx prisma git connect https://github.com/AbbasSk2004/B2-Ladies_Gym-Backend"
-          echo "  2. Ensure you have admin access to the repository"
-          echo "  3. Verify the Prisma GitHub App is installed"
-
-  # ---------------------------------------------------------------------------
-  # Production — gated. `main` is the repository's default branch, which is what
-  # makes the action treat this as the production stage.
+  # Production — the only deployment job. `main` is the repository's default
+  # branch, which is what makes the action treat this as the production stage.
+  # The `production` environment provides the approval gate once Required
+  # reviewers are configured.
   # ---------------------------------------------------------------------------
   deploy-production:
     name: Deploy production
@@ -305,9 +212,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     timeout-minutes: 20
 
-    # THE APPROVAL GATE. This pauses the job until a required reviewer approves
-    # it — but only once the `production` environment has Required reviewers
-    # configured. An unprotected environment waits for nothing.
+    # THE APPROVAL GATE. When the `production` environment has Required
+    # reviewers configured, this pauses the job until a reviewer approves it.
+    # An environment without protection rules waits for nothing and enforces
+    # no approval.
     environment:
       name: production
       url: ${{ steps.deploy.outputs.url }}
@@ -327,14 +235,16 @@ jobs:
         with:
           bun-version: '1.4.2'
 
-      - name: Confirm the approval gate is the only thing letting this run
+      - name: Confirm Production deployment context
         run: |
           echo "Deploying PRODUCTION from the default branch ${GITHUB_REF_NAME}."
           echo "Commit: ${GITHUB_SHA}"
           echo ""
-          echo "This job runs only after the 'production' environment approved it."
-          echo "If this ran without an approval prompt, the environment has no"
-          echo "Required reviewers configured — see docs/deployment.md §10."
+          echo "This job runs only after the verification gate succeeds. It also"
+          echo "waits for approval when the 'production' environment has Required"
+          echo "reviewers configured. If this ran without an approval prompt, the"
+          echo "environment has no Required reviewers configured — see"
+          echo "docs/deployment.md §10."
 
       # No `stage:` input — `main` is the default branch, so the action derives
       # the production stage. Passing a stage here is what would break that.
