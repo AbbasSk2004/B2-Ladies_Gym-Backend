@@ -11,6 +11,7 @@ import {
   Length,
   Max,
   MaxLength,
+  Matches,
   Min,
   ValidateBy,
   ValidateNested,
@@ -18,6 +19,7 @@ import {
 } from 'class-validator';
 import type { ServiceIcon } from '../../../core/prisma/types';
 import { isOptionalSocialUrl, type SocialPlatform } from '../social';
+import { normalizeReviewName, normalizeReviewPhone } from '../review-normalization';
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
@@ -815,13 +817,32 @@ export class UpdateFaqDto {
   answer?: ContentLongTextDto;
 }
 
-/**
- * A review written by the desk.
- *
- * `rating` is a whole star from 1 to 5, matching the database's CHECK. The
- * reviewer's phone is accepted here because a desk-entered review may carry one
- * for follow-up, and it is never part of a public response.
- */
+/** Required public fields; localization and moderation status are server-owned. */
+export class SubmitTestimonialDto {
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeReviewName(value) : value)
+  @IsString()
+  @Length(3, 100)
+  name!: string;
+
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? normalizeReviewPhone(value) : value)
+  @IsString()
+  @Matches(/^\+[1-9]\d{6,14}$/)
+  reviewerPhone!: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating!: number;
+
+  @Transform(trim)
+  @IsString()
+  @Length(10, 2000)
+  quote!: string;
+}
+
+/** A desk-entered review may omit its rating, role and verification phone. */
 export class CreateTestimonialDto {
   @ValidateNested()
   @Type(() => ContentTextDto)

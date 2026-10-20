@@ -26,6 +26,7 @@ import type {
   SectionHeadingDto,
   SingletonSection,
   SiteMetaDto,
+  SubmitTestimonialDto,
   UpdateFaqDto,
   UpdatePackageDto,
   UpdatePlanDto,
@@ -35,6 +36,7 @@ import type {
 } from './dto/content.dto';
 import { RevalidationService, type RevalidationTag } from './revalidation.service';
 import { toWhatsAppUrl } from './social';
+import { normalizeReviewName, normalizeReviewPhone } from './review-normalization';
 import type {
   AdminContentView,
   FaqItemView,
@@ -1231,6 +1233,40 @@ export class ContentService {
   /* Reviews                                                                  */
   /* ======================================================================== */
 
+  async submitTestimonial(input: SubmitTestimonialDto): Promise<{ status: 'PENDING' }> {
+    const name = normalizeReviewName(input.name);
+    const phone = normalizeReviewPhone(input.reviewerPhone);
+    if (!phone) throw errors.validation({ reviewerPhone: ['invalidPhone'] });
+
+    await this.prisma.runInTransaction(async (tx) => {
+      // Reviews are a small collection. This short table lock also covers admin
+      // writes, so check-and-insert cannot race without adding legacy constraints.
+      await tx.execute(this.prisma.raw.sql`LOCK TABLE testimonials IN SHARE ROW EXCLUSIVE MODE`.affectedCount().build());
+      const existing = await tx.orm.public.Testimonials.select('name', 'reviewerPhone', 'position').all();
+      const nameKey = name.toLowerCase();
+      if (existing.some((review) => [...stringsIn(review.name)].some(
+        (value) => normalizeReviewName(value).toLowerCase() === nameKey,
+      ))) {
+        throw errors.validation({ name: ['reviewAlreadySubmitted'] });
+      }
+      if (existing.some((review) => review.reviewerPhone && normalizeReviewPhone(review.reviewerPhone) === phone)) {
+        throw errors.validation({ reviewerPhone: ['reviewAlreadySubmitted'] });
+      }
+      await tx.orm.public.Testimonials.create({
+        name: json({ en: name, ar: name }),
+        // Keep the original words in both locales until the gym edits a translation.
+        quote: json({ en: input.quote.trim(), ar: input.quote.trim() }),
+        reviewerPhone: asVarchar<32>(phone),
+        rating: input.rating,
+        status: 'PENDING',
+        source: 'PUBLIC',
+        position: existing.reduce((last, review) => Math.max(last, review.position), -1) + 1,
+      });
+    });
+    // Pending reviews never invalidate or enter the public published snapshot.
+    return { status: 'PENDING' };
+  }
+
   async createTestimonial(
     input: CreateTestimonialDto,
     actor: ContentActor,
@@ -1246,7 +1282,7 @@ export class ContentService {
         rating: input.rating ?? null,
         // A review written by the desk is published on the desk's authority;
         // a review arriving from a public form is a different path and still
-        // lands PENDING. There is no public submission form today.
+        // lands PENDING.
         status: 'PUBLISHED',
         source: 'ADMIN',
         reviewerPhone:
