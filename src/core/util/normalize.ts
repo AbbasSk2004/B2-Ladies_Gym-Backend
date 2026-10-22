@@ -16,6 +16,11 @@ export function normalizeEmail(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+/** Empty searches omit the predicate; internal whitespace has one spelling. */
+export function normalizeSearch(raw: string | null | undefined): string | undefined {
+  return raw?.trim().replace(/\s+/g, ' ') || undefined;
+}
+
 export function isEmailLike(value: string): boolean {
   return EMAIL.test(value.trim());
 }

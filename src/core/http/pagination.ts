@@ -1,5 +1,6 @@
 import { Transform, Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { normalizeSearch } from '../util/normalize';
 
 /**
  * Shared list query.
@@ -23,7 +24,7 @@ export class PaginationQuery {
   pageSize?: number;
 
   @IsOptional()
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @Transform(({ value }) => (typeof value === 'string' ? normalizeSearch(value) : value))
   @IsString()
   @MaxLength(120)
   q?: string;
@@ -41,7 +42,9 @@ export interface Page<T> {
 }
 
 export function resolvePage(query: PaginationQuery): { page: number; pageSize: number; skip: number } {
-  const page = query.page ?? 1;
-  const pageSize = Math.min(query.pageSize ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+  const page = Number.isSafeInteger(query.page) && query.page! > 0 ? query.page! : 1;
+  const pageSize = Number.isSafeInteger(query.pageSize)
+    ? Math.max(1, Math.min(query.pageSize!, MAX_PAGE_SIZE))
+    : DEFAULT_PAGE_SIZE;
   return { page, pageSize, skip: (page - 1) * pageSize };
 }

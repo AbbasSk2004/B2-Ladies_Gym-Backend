@@ -5,10 +5,10 @@ import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import { normalizePhone } from '../../core/util/normalize';
+import { normalizePhone, normalizeSearch } from '../../core/util/normalize';
 import { escapeLikePattern } from '../../core/util/sql';
 import { toIso } from '../../core/util/dates';
-import type { Page } from '../../core/http/pagination';
+import { resolvePage, type Page } from '../../core/http/pagination';
 
 /** The scalar columns a member view reads. */
 type MemberRow = Pick<
@@ -138,10 +138,11 @@ export class MembersService {
     skip: number;
     q?: string;
   }): Promise<Page<MemberView>> {
-    const term = query.q?.trim() ?? '';
-    let ids: string[] | null = null;
+    const { page, pageSize, skip } = resolvePage(query);
+    const term = normalizeSearch(query.q);
+    let members = this.prisma.orm.public.Members;
 
-    if (term !== '') {
+    if (term) {
       const digits = normalizePhone(term);
       // Raw SQL, deliberately: the phone-prefix `LIKE` and the trigram name
       // match are backed by hand-written indexes the contract cannot express, so
@@ -152,28 +153,23 @@ export class MembersService {
       // the search input must match that character, not act as a wildcard. The
       // phone-normalized digits are numeric only, so they need no escaping.
       const escapedTerm = escapeLikePattern(term);
-      const plan = this.prisma.raw.sql`
-        SELECT m.id
-        FROM members m
-        JOIN users u ON u.id = m.user_id
+      const matchingUsers = this.prisma.raw.sql`
+        SELECT u.id
+        FROM users u
         WHERE
           lower(u.first_name || ' ' || u.father_name || ' ' || u.family_name)
             LIKE '%' || lower(${escapedTerm}) || '%' ESCAPE '\'
           OR (u.display_name IS NOT NULL AND lower(u.display_name) LIKE '%' || lower(${escapedTerm}) || '%' ESCAPE '\')
           OR (${digits !== null} AND u.phone_normalized LIKE ${digits ?? ''} || '%')
-        ORDER BY u.family_name, u.first_name
-        LIMIT 500
-      `.returnsRow({ id: 'pg/uuid@1' }).build();
-      const rows = await this.prisma.runtime().query(plan);
-      ids = rows.map((row) => row.id);
-      if (ids.length === 0) {
-        return { items: [], page: query.page, pageSize: query.pageSize, total: 0, hasMore: false };
-      }
+      `.returnsRow({ id: 'pg/uuid@1' });
+      // Keep matching IDs in PostgreSQL. The page and count share this scope,
+      // so results are not truncated by an intermediate candidate limit.
+      members = members.where((member) =>
+        this.prisma.raw.sql`${member.userId} IN (${matchingUsers})`
+          .returns('pg/bool@1')
+          .buildAst(),
+      );
     }
-
-    const members = ids
-      ? this.prisma.orm.public.Members.where((member) => member.id.in(ids))
-      : this.prisma.orm.public.Members;
 
     const [rows, counted] = await Promise.all([
       members
@@ -183,8 +179,8 @@ export class MembersService {
           (member) => member.user.firstName.asc(),
           (member) => member.id.asc(),
         ])
-        .offset(query.skip)
-        .limit(query.pageSize)
+        .offset(skip)
+        .limit(pageSize)
         .all(),
       members.aggregate((aggregate) => ({ total: aggregate.count() })),
     ]);
@@ -192,10 +188,10 @@ export class MembersService {
 
     return {
       items: rows.map((row) => this.toView(row, row.user!)),
-      page: query.page,
-      pageSize: query.pageSize,
+      page,
+      pageSize,
       total,
-      hasMore: query.skip + rows.length < total,
+      hasMore: skip + rows.length < total,
     };
   }
 

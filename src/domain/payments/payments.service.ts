@@ -3,7 +3,7 @@ import { and, or } from '@prisma/orm-postgres/orm-client';
 import { Injectable, Logger } from '@nestjs/common';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
-import type { Page } from '../../core/http/pagination';
+import { resolvePage, type Page } from '../../core/http/pagination';
 import type { TxContext } from '../../core/prisma/db';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import type {
@@ -16,6 +16,7 @@ import type {
 } from '../../core/prisma/types';
 import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { toIso } from '../../core/util/dates';
+import { normalizeSearch } from '../../core/util/normalize';
 import { escapeLikePattern } from '../../core/util/sql';
 import type { PaymentProvider } from './payment-provider';
 import type { AdminPaymentView, PaymentView } from './views';
@@ -580,6 +581,7 @@ export class PaymentsService {
     skip: number;
     q?: string;
   }): Promise<Page<AdminPaymentView>> {
+    const { page, pageSize, skip } = resolvePage(query);
     /**
      * The admin list's search — a member's display name or phone number.
      *
@@ -591,7 +593,7 @@ export class PaymentsService {
      * `%`, `_`, or `\` in the search must match that character, not act as a
      * wildcard.
      */
-    const term = query.q?.trim();
+    const term = normalizeSearch(query.q);
     const escapedTerm = term ? escapeLikePattern(term) : undefined;
     const filtered = escapedTerm
       ? this.prisma.orm.public.Payments.where((payment) =>
@@ -645,18 +647,18 @@ export class PaymentsService {
         )
         .include('subscription', (subscription) => subscription.select('status'))
         .include('enrollment', (enrollment) => enrollment.select('status'))
-        .orderBy((payment) => payment.createdAt.desc())
-        .offset(query.skip)
-        .limit(query.pageSize)
+        .orderBy([(payment) => payment.createdAt.desc(), (payment) => payment.id.desc()])
+        .offset(skip)
+        .limit(pageSize)
         .all(),
     ]);
 
     return {
       items: rows.map(toAdminPaymentView),
-      page: query.page,
-      pageSize: query.pageSize,
+      page,
+      pageSize,
       total: counted.total,
-      hasMore: query.skip + rows.length < counted.total,
+      hasMore: skip + rows.length < counted.total,
     };
   }
 
