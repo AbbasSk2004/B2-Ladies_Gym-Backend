@@ -516,29 +516,44 @@ export class MembershipsService implements OnModuleInit {
     return true;
   }
 
-  /** Activates a subscription whose payment has already settled. */
+  /** Confirms pending cash, or activates an already-paid subscription. */
   async approve(subscriptionId: string, actor: Actor): Promise<void> {
-    const subscription = await this.prisma.orm.public.Subscriptions
-      .where({ id: subscriptionId })
-      .include('payments', (payments) =>
-        payments.orderBy((payment) => payment.createdAt.desc()).limit(1),
-      )
-      .first();
-    if (!subscription) throw errors.notFound('subscription');
-    if (subscription.status !== 'PENDING_APPROVAL') {
-      throw new AppError(ErrorCode.INVALID_STATE, { context: { status: subscription.status } });
-    }
-
-    const payment = subscription.payments[0];
-    if (!payment || payment.status !== 'PAID') {
-      throw new AppError(ErrorCode.INVALID_STATE, {
-        message: 'Membership cannot be approved before its payment is settled',
-        context: { paymentStatus: payment?.status ?? null },
-      });
-    }
-
     await this.prisma.runInTransaction(async (tx) => {
-      await this.activate(tx, subscriptionId, actor.userId);
+      const subscription = await tx.orm.public.Subscriptions
+        .where({ id: subscriptionId })
+        .select('id', 'memberId')
+        .first();
+      if (!subscription) throw errors.notFound('subscription');
+
+      // Match cash settlement's lock order: payment first, then the member's
+      // subscriptions. Validate the target only after acquiring those locks.
+      const payment = await tx.orm.public.Payments
+        .where({ subscriptionId })
+        .orderBy((row) => row.createdAt.desc())
+        .select('id', 'status')
+        .forUpdate()
+        .first();
+      const subscriptions = await tx.orm.public.Subscriptions
+        .where({ memberId: subscription.memberId })
+        .select('id', 'status')
+        .forUpdate()
+        .all();
+      const current = subscriptions.find((row) => row.id === subscriptionId);
+      if (!current) throw errors.notFound('subscription');
+      if (current.status !== 'PENDING_APPROVAL') {
+        throw new AppError(ErrorCode.INVALID_STATE, { context: { status: current.status } });
+      }
+
+      if (payment?.status === 'PENDING_CASH') {
+        await this.confirmCashInTransaction(tx, payment.id, actor);
+      } else if (payment?.status === 'PAID') {
+        await this.activate(tx, subscriptionId, actor.userId);
+      } else {
+        throw new AppError(ErrorCode.INVALID_STATE, {
+          message: 'Membership cannot be approved before its payment is settled',
+          context: { paymentStatus: payment?.status ?? null },
+        });
+      }
     });
   }
 
@@ -550,28 +565,9 @@ export class MembershipsService implements OnModuleInit {
    * on the books and the member is locked out.
    */
   async confirmCash(paymentId: string, actor: Actor): Promise<{ subscriptionId: string } | null> {
-    const settled = await this.prisma.runInTransaction(async (tx) => {
-      const result = await this.payments.settleCash(tx, paymentId, actor.userId);
-
-      if (result.subscriptionId) {
-        await this.activate(tx, result.subscriptionId, actor.userId);
-      }
-
-      await this.audit.record(
-        {
-          action: 'PAYMENT_CASH_MARKED_PAID',
-          entity: 'PAYMENT',
-          entityId: paymentId,
-          actorId: actor.userId,
-          actorRole: actor.role,
-          ip: actor.ip ?? null,
-          userAgent: actor.userAgent ?? null,
-        },
-        tx,
-      );
-
-      return result;
-    });
+    const settled = await this.prisma.runInTransaction((tx) =>
+      this.confirmCashInTransaction(tx, paymentId, actor),
+    );
 
     /**
      * A class place is confirmed through the same announcement the online path
@@ -599,6 +595,29 @@ export class MembershipsService implements OnModuleInit {
     }
 
     return settled.subscriptionId ? { subscriptionId: settled.subscriptionId } : null;
+  }
+
+  private async confirmCashInTransaction(tx: TxContext, paymentId: string, actor: Actor) {
+    const result = await this.payments.settleCash(tx, paymentId, actor.userId);
+
+    if (result.subscriptionId) {
+      await this.activate(tx, result.subscriptionId, actor.userId);
+    }
+
+    await this.audit.record(
+      {
+        action: 'PAYMENT_CASH_MARKED_PAID',
+        entity: 'PAYMENT',
+        entityId: paymentId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      },
+      tx,
+    );
+
+    return result;
   }
 
   /* ------------------------------------------------------------------ */

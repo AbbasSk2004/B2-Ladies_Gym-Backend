@@ -266,6 +266,67 @@ describe('admin portal endpoints (integration)', () => {
     expect(none.body.total).toBe(0);
   });
 
+  /**
+   * The Memberships screen's "Accept and activate" must be able to take a cash
+   * membership from PENDING_APPROVAL to ACTIVE on its own. The Payments screen
+   * settles the same obligation through `cash-confirm`; reaching approval from
+   * the other screen used to answer 409 because only an already-PAID payment
+   * was accepted. This exercises the newer branch directly: the payment starts
+   * PENDING_CASH and is deliberately not touched before the approve call.
+   */
+  it('approves a cash membership by settling its pending payment, with both audit entries', async () => {
+    const member = await createMember();
+    const sold = await asAdmin('post', '/admin/subscriptions').send({
+      memberId: member.id,
+      planId: CANONICAL_PLANS[0]!.id,
+      method: 'CASH',
+    });
+    expect(sold.status).toBe(201);
+
+    // Prove the regression path is the one running, not the already-PAID branch.
+    const paymentBefore = (await ctx.prisma.orm.public.Payments.first({ memberId: member.id }))!;
+    const subscriptionBefore = (await ctx.prisma.orm.public.Subscriptions.first({
+      id: sold.body.id,
+    }))!;
+    expect(paymentBefore.status).toBe('PENDING_CASH');
+    expect(subscriptionBefore.status).toBe('PENDING_APPROVAL');
+
+    const approved = await asAdmin('post', `/admin/subscriptions/${sold.body.id}/approve`);
+    expect(approved.status).toBe(204);
+
+    const admin = (await ctx.prisma.orm.public.Users
+      .where((row) => row.role.eq('ADMIN'))
+      .first())!;
+    const payment = (await ctx.prisma.orm.public.Payments.first({ id: paymentBefore.id }))!;
+    const subscription = (await ctx.prisma.orm.public.Subscriptions.first({
+      id: sold.body.id,
+    }))!;
+
+    // The payment and the membership move together, by the acting admin.
+    expect(payment.status).toBe('PAID');
+    expect(payment.paidAt).not.toBeNull();
+    expect(payment.settledById).toBe(admin.id);
+    expect(subscription.status).toBe('ACTIVE');
+    expect(subscription.approvedAt).not.toBeNull();
+    expect(subscription.approvedById).toBe(admin.id);
+
+    const paymentAudit = await ctx.prisma.orm.public.AuditLog
+      .where((row) => row.action.eq('PAYMENT_CASH_MARKED_PAID'))
+      .where((row) => row.entityId.eq(payment.id))
+      .first();
+    expect(paymentAudit).not.toBeNull();
+    expect(paymentAudit?.entity).toBe('PAYMENT');
+    expect(paymentAudit?.actorId).toBe(admin.id);
+
+    const membershipAudit = await ctx.prisma.orm.public.AuditLog
+      .where((row) => row.action.eq('MEMBERSHIP_APPROVED'))
+      .where((row) => row.entityId.eq(sold.body.id))
+      .first();
+    expect(membershipAudit).not.toBeNull();
+    expect(membershipAudit?.entity).toBe('MEMBERSHIP');
+    expect(membershipAudit?.actorId).toBe(admin.id);
+  });
+
   /* ====================================================================== */
   /* The member form                                                         */
   /* ====================================================================== */
