@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { PaymentPurpose } from '../../core/prisma/types';
+import type { TxContext } from '../../core/prisma/db';
 
 /** What a settled payment tells the rest of the application. */
 export interface PaymentSettledEvent {
@@ -15,6 +16,15 @@ export interface PaymentSettledEvent {
 }
 
 type SettlementListener = (event: PaymentSettledEvent) => Promise<void> | void;
+
+export interface PaymentRefundedEvent {
+  paymentId: string;
+  subscriptionId: string | null;
+  enrollmentId: string | null;
+  actor: { userId: string; role: 'ADMIN' | 'MEMBER'; ip?: string; userAgent?: string };
+}
+
+type RefundListener = (event: PaymentRefundedEvent, tx: TxContext) => Promise<void>;
 
 /**
  * The seam that breaks the `payments ↔ memberships` cycle.
@@ -52,6 +62,16 @@ type SettlementListener = (event: PaymentSettledEvent) => Promise<void> | void;
 export class PaymentEvents {
   private readonly logger = new Logger(PaymentEvents.name);
   private readonly listeners: SettlementListener[] = [];
+  private readonly refundListeners: RefundListener[] = [];
+
+  onRefunded(listener: RefundListener): void {
+    this.refundListeners.push(listener);
+  }
+
+  /** Refund and entitlement cancellation share a transaction; any failure rolls both back. */
+  async emitRefunded(event: PaymentRefundedEvent, tx: TxContext): Promise<void> {
+    for (const listener of this.refundListeners) await listener(event, tx);
+  }
 
   /** Registers a subscriber. Called once, from `onModuleInit`. */
   onSettled(listener: SettlementListener): void {
@@ -80,5 +100,6 @@ export class PaymentEvents {
   /** Test affordance: drop subscribers between suites. */
   clearListeners(): void {
     this.listeners.length = 0;
+    this.refundListeners.length = 0;
   }
 }

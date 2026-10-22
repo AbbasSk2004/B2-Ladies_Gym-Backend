@@ -810,5 +810,66 @@ describe('payments (integration)', () => {
       // other even if the cookie names were somehow confused.
       expect(response.status).toBe(401);
     });
+
+    it.each(['CASH', 'WHISH'] as const)('records a %s refund and stops the membership', async (method) => {
+      const member = await signUpMember('+96171111111');
+      const cookies = await adminCookies();
+      let subscription: SubscriptionBody;
+      if (method === 'CASH') {
+        subscription = await requestMembership(member.cookies, 'CASH');
+        const paid = await request(ctx.app.getHttpServer())
+          .post(`${API}/admin/payments/${subscription.paymentId}/cash-confirm`)
+          .set(CSRF_HEADERS).set('Cookie', cookies);
+        expect(paid.status).toBe(204);
+      } else {
+        const online = await startOnline(member.cookies);
+        subscription = online.subscription;
+        mock.settle(online.reference);
+        expect((await postWebhook(webhookBody(online.reference))).status).toBe(200);
+      }
+
+      const refund = await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${subscription.paymentId}/refund`)
+        .set(CSRF_HEADERS).set('Cookie', cookies).send({ reason: 'Returned at the desk' });
+      expect(refund.status).toBe(204);
+      const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
+      expect(payment!.status).toBe('REFUNDED');
+      expect(payment!.refundedAt).not.toBeNull();
+      expect(payment!.refundAmountMinor).toBe(PLAN_PRICE_USD);
+      expect(payment!.refundReason).toBe('Returned at the desk');
+      const stopped = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
+      expect(stopped!.status).toBe('CANCELLED');
+      const view = await request(ctx.app.getHttpServer())
+        .get(`${API}/admin/payments/${subscription.paymentId}`).set('Cookie', cookies);
+      expect(view.body).toMatchObject({ status: 'REFUNDED', subscriptionStatus: 'CANCELLED' });
+      const audit = await ctx.prisma.orm.public.AuditLog
+        .where((row) => row.entityId.eq(subscription.paymentId))
+        .where((row) => row.action.eq('PAYMENT_REFUNDED')).all();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]!.actorId).not.toBeNull();
+      // Reconciliation must never reinstate the refunded membership.
+      await reconciliation.reconcile();
+      expect((await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id }))!.status).toBe('CANCELLED');
+    });
+
+    it('allows only one concurrent refund and rejects unpaid or member requests', async () => {
+      const member = await signUpMember('+96171111111');
+      const cookies = await adminCookies();
+      const subscription = await requestMembership(member.cookies, 'CASH');
+      const refund = (session: string[]) => request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${subscription.paymentId}/refund`)
+        .set(CSRF_HEADERS).set('Cookie', session).send({});
+      expect((await refund(member.cookies)).status).toBe(401);
+      expect((await refund(cookies)).status).toBe(409);
+      await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${subscription.paymentId}/cash-confirm`)
+        .set(CSRF_HEADERS).set('Cookie', cookies).expect(204);
+      const responses = await Promise.all([refund(cookies), refund(cookies)]);
+      expect(responses.map((response) => response.status).sort()).toEqual([204, 409]);
+      const audits = await ctx.prisma.orm.public.AuditLog
+        .where((row) => row.entityId.eq(subscription.paymentId))
+        .where((row) => row.action.eq('PAYMENT_REFUNDED')).all();
+      expect(audits).toHaveLength(1);
+    });
   });
 });

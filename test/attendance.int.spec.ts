@@ -251,6 +251,26 @@ describe('attendance & lockers (integration)', () => {
       const board = await admin('get', '/admin/lockers');
       expect(board.body).toHaveLength(1);
       expect(board.body[0]).toMatchObject({ status: 'AVAILABLE', holder: null });
+      const history = await admin('get', '/admin/attendance');
+      expect(history.body.items[0].locker).toMatchObject({ id: key.id, label: '14' });
+    });
+
+    it('links a handed-out key to an open visit and keeps it after return and reuse', async () => {
+      const memberId = await createMember('+96171111111');
+      const key = await createKey('12');
+      const visit = await checkIn({ memberId });
+      const assigned = await admin('post', `/admin/lockers/${key.id}/assign`)
+        .send({ attendanceId: visit.body.id });
+      expect(assigned.status).toBe(200);
+      expect(assigned.body).toMatchObject({ attendanceId: visit.body.id, holder: { id: memberId } });
+      expect((await admin('post', `/admin/lockers/${key.id}/release`)).status).toBe(200);
+      expect((await checkOut(visit.body.id)).status).toBe(200);
+      const nextMember = await createMember('+96172222222');
+      expect((await checkIn({ memberId: nextMember, lockerKeyId: key.id })).status).toBe(201);
+      const history = await admin('get', '/admin/attendance');
+      const previous = history.body.items.find((row: { id: string }) => row.id === visit.body.id);
+      expect(previous.locker).toMatchObject({ id: key.id, label: '12' });
+      expect(previous.checkedOutAt).not.toBeNull();
     });
 
     it('refuses a double check-out rather than closing twice', async () => {

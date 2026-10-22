@@ -91,6 +91,7 @@ export const CONSTRAINT_MESSAGE: Partial<Record<DbConstraint, string>> = {
   [DbConstraint.USERS_PHONE_NORMALIZED_KEY]: 'That phone number is already registered',
   [DbConstraint.USERS_EMAIL_NORMALIZED_KEY]: 'That email address is already registered',
   [DbConstraint.LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY]: 'That locker key is already with a member',
+  [DbConstraint.LOCKERS_LABEL_KEY]: 'That locker key label is already in use',
   [DbConstraint.ATTENDANCE_ONE_OPEN_PER_MEMBER]: 'That member is already checked in',
   [DbConstraint.ENROLLMENTS_ONE_LIVE_PER_MEMBER_SESSION]:
     'That member already has a place in this class',

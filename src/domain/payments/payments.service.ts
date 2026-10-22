@@ -1,6 +1,7 @@
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { and, or } from '@prisma/orm-postgres/orm-client';
 import { Injectable, Logger } from '@nestjs/common';
+import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { resolvePage, type Page } from '../../core/http/pagination';
@@ -19,6 +20,7 @@ import { toIso } from '../../core/util/dates';
 import { normalizeSearch } from '../../core/util/normalize';
 import { escapeLikePattern } from '../../core/util/sql';
 import type { PaymentProvider } from './payment-provider';
+import { PaymentEvents, type PaymentRefundedEvent } from './payment-events';
 import type { AdminPaymentView, PaymentView } from './views';
 
 export interface ObligationInput {
@@ -90,7 +92,58 @@ export interface InitiatedAttempt {
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly paymentEvents: PaymentEvents,
+  ) {}
+
+  /** Record money already returned by the desk, for cash or Whish. No gateway call. */
+  async refund(
+    paymentId: string,
+    reason: string | undefined,
+    actor: PaymentRefundedEvent['actor'],
+  ): Promise<void> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const now = asTimestamp<TimestamptzString<6>>(new Date());
+      const count = await tx.orm.public.Payments
+        .where((payment) => and(payment.id.eq(paymentId), payment.status.eq('PAID')))
+        .updateAndCount({ status: 'REFUNDED', refundedAt: now, refundReason: reason ?? null, updatedAt: now });
+      if (count === 0) {
+        const existing = await tx.orm.public.Payments.select('status').first({ id: paymentId });
+        if (!existing) throw errors.notFound('payment');
+        throw new AppError(ErrorCode.INVALID_STATE, {
+          message: existing.status === 'REFUNDED'
+            ? 'That payment has already been refunded'
+            : 'Only a paid payment can be refunded',
+        });
+      }
+
+      const payment = await tx.orm.public.Payments
+        .select('amountMinor', 'currencyCode', 'subscriptionId', 'enrollmentId')
+        .first({ id: paymentId });
+      if (!payment) throw errors.notFound('payment');
+      await tx.orm.public.Payments.where({ id: paymentId }).update({ refundAmountMinor: payment.amountMinor });
+
+      await this.paymentEvents.emitRefunded({ paymentId, ...payment, actor }, tx);
+      await this.audit.record({
+        action: 'PAYMENT_REFUNDED',
+        entity: 'PAYMENT',
+        entityId: paymentId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+        metadata: {
+          amountMinor: payment.amountMinor.toString(),
+          currencyCode: payment.currencyCode,
+          reason: reason ?? null,
+          subscriptionId: payment.subscriptionId,
+          enrollmentId: payment.enrollmentId,
+        },
+      }, tx);
+    });
+  }
 
   /* ------------------------------------------------------------------ */
   /* Obligations                                                         */

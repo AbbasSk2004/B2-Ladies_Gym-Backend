@@ -114,6 +114,9 @@ export class MembershipsService implements OnModuleInit {
    */
   onModuleInit(): void {
     this.paymentEvents.onSettled((event) => this.onPaymentSettled(event));
+    this.paymentEvents.onRefunded(async (event, tx) => {
+      if (event.subscriptionId) await this.cancelInTransaction(tx, event.subscriptionId, event.actor);
+    });
   }
 
   private async onPaymentSettled(event: PaymentSettledEvent): Promise<void> {
@@ -625,44 +628,46 @@ export class MembershipsService implements OnModuleInit {
   /* ------------------------------------------------------------------ */
 
   async cancel(subscriptionId: string, actor: Actor): Promise<void> {
+    await this.prisma.runInTransaction((tx) => this.cancelInTransaction(tx, subscriptionId, actor));
+  }
+
+  private async cancelInTransaction(tx: TxContext, subscriptionId: string, actor: Actor): Promise<void> {
     const now = new Date();
-    await this.prisma.runInTransaction(async (tx) => {
-      const subscription = await tx.orm.public.Subscriptions
-        .where({ id: subscriptionId })
-        .include('payments')
-        .first();
-      if (!subscription) throw errors.notFound('subscription');
-      if (subscription.status === 'CANCELLED') return;
+    const subscription = await tx.orm.public.Subscriptions
+      .where({ id: subscriptionId })
+      .include('payments')
+      .first();
+    if (!subscription) throw errors.notFound('subscription');
+    if (subscription.status === 'CANCELLED') return;
 
-      await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
-        status: 'CANCELLED',
-        updatedAt: asTimestamp<TimestamptzString<6>>(now),
-      });
-
-      // An unpaid obligation dies with the membership; a settled one is left
-      // alone so the money stays on the books until a refund is recorded.
-      await tx.orm.public.Payments
-        .where((payment) =>
-          and(
-            payment.subscriptionId.eq(subscriptionId),
-            payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']),
-          ),
-        )
-        .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<TimestamptzString<6>>(now) });
-
-      await this.audit.record(
-        {
-          action: 'MEMBERSHIP_CANCELLED',
-          entity: 'MEMBERSHIP',
-          entityId: subscriptionId,
-          actorId: actor.userId,
-          actorRole: actor.role,
-          ip: actor.ip ?? null,
-          userAgent: actor.userAgent ?? null,
-        },
-        tx,
-      );
+    await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
+      status: 'CANCELLED',
+      updatedAt: asTimestamp<TimestamptzString<6>>(now),
     });
+
+    // An unpaid obligation dies with the membership; a settled one is left
+    // alone so the money stays on the books until a refund is recorded.
+    await tx.orm.public.Payments
+      .where((payment) =>
+        and(
+          payment.subscriptionId.eq(subscriptionId),
+          payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']),
+        ),
+      )
+      .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<TimestamptzString<6>>(now) });
+
+    await this.audit.record(
+      {
+        action: 'MEMBERSHIP_CANCELLED',
+        entity: 'MEMBERSHIP',
+        entityId: subscriptionId,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+      },
+      tx,
+    );
   }
 
   /* ------------------------------------------------------------------ */

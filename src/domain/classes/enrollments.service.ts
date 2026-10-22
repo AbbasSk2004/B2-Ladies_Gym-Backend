@@ -171,6 +171,15 @@ export class EnrollmentsService implements OnModuleInit {
    */
   onModuleInit(): void {
     this.paymentEvents.onSettled((event) => this.onPaymentSettled(event));
+    this.paymentEvents.onRefunded(async (event, tx) => {
+      if (!event.enrollmentId) return;
+      const enrollment = await tx.orm.public.ClassEnrollments
+        .select('id', 'memberId', 'sessionId', 'status')
+        .first({ id: event.enrollmentId });
+      if (!enrollment) throw errors.notFound('enrollment');
+      // Release future access, preserving an attended or cancelled place as history.
+      if (enrollment.status === 'ACCEPTED') await this.releaseInTransaction(tx, enrollment, event.actor);
+    });
   }
 
   private async onPaymentSettled(event: PaymentSettledEvent): Promise<void> {
@@ -608,40 +617,46 @@ export class EnrollmentsService implements OnModuleInit {
     enrollment: { id: string; memberId: string; sessionId: string },
     actor: EnrollmentActor,
   ): Promise<void> {
-    await this.prisma.runInTransaction(async (tx) => {
-      const now = new Date();
-      const cancelled = await tx.orm.public.ClassEnrollments
-        .where((place) => place.id.eq(enrollment.id))
-        .where((place) => place.status.eq('ACCEPTED'))
-        .updateAndCount({ status: 'CANCELLED', cancelledAt: asTimestamp<Timestamptz>(now) });
-      if (cancelled === 0) {
-        throw new AppError(ErrorCode.INVALID_STATE, {
-          message: 'This place can no longer be cancelled',
-        });
-      }
+    await this.prisma.runInTransaction((tx) => this.releaseInTransaction(tx, enrollment, actor));
+  }
 
-      // An unpaid obligation dies with the booking. A paid one is left alone so
-      // the money stays on the books until a refund is recorded — the same rule
-      // as cancelling a membership.
-      await tx.orm.public.Payments
-        .where((payment) => payment.enrollmentId.eq(enrollment.id))
-        .where((payment) => payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']))
-        .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<Timestamptz>(now) });
+  private async releaseInTransaction(
+    tx: TxContext,
+    enrollment: { id: string; memberId: string; sessionId: string },
+    actor: EnrollmentActor,
+  ): Promise<void> {
+    const now = new Date();
+    const cancelled = await tx.orm.public.ClassEnrollments
+      .where((place) => place.id.eq(enrollment.id))
+      .where((place) => place.status.eq('ACCEPTED'))
+      .updateAndCount({ status: 'CANCELLED', cancelledAt: asTimestamp<Timestamptz>(now) });
+    if (cancelled === 0) {
+      throw new AppError(ErrorCode.INVALID_STATE, {
+        message: 'This place can no longer be cancelled',
+      });
+    }
 
-      await this.audit.record(
-        {
-          action: 'ENROLLMENT_CANCELLED',
-          entity: 'ENROLLMENT',
-          entityId: enrollment.id,
-          actorId: actor.userId,
-          actorRole: actor.role,
-          ip: actor.ip ?? null,
-          userAgent: actor.userAgent ?? null,
-          metadata: { classSessionId: enrollment.sessionId },
-        },
-        tx,
-      );
-    });
+    // An unpaid obligation dies with the booking. A paid one is left alone so
+    // the money stays on the books until a refund is recorded — the same rule
+    // as cancelling a membership.
+    await tx.orm.public.Payments
+      .where((payment) => payment.enrollmentId.eq(enrollment.id))
+      .where((payment) => payment.status.in(['REQUIRED', 'PENDING', 'PENDING_CASH']))
+      .updateAll({ status: 'CANCELLED', updatedAt: asTimestamp<Timestamptz>(now) });
+
+    await this.audit.record(
+      {
+        action: 'ENROLLMENT_CANCELLED',
+        entity: 'ENROLLMENT',
+        entityId: enrollment.id,
+        actorId: actor.userId,
+        actorRole: actor.role,
+        ip: actor.ip ?? null,
+        userAgent: actor.userAgent ?? null,
+        metadata: { classSessionId: enrollment.sessionId },
+      },
+      tx,
+    );
   }
 
   /* ------------------------------------------------------------------ */

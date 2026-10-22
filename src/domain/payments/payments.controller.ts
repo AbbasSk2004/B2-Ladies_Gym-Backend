@@ -9,14 +9,16 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
 import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
 import { PaginationQuery, resolvePage, type Page } from '../../core/http/pagination';
 import { resolveReturnUrl } from '../../core/http/return-url';
 import { MembersService } from '../members/members.service';
-import { InitiatePaymentDto } from './dto/payment.dto';
+import { InitiatePaymentDto, RefundPaymentDto } from './dto/payment.dto';
 import { PAYMENT_PROVIDER, type PaymentProvider } from './payment-provider';
 import { PaymentReconciliationService } from './payment-reconciliation.service';
 import { PaymentsService } from './payments.service';
@@ -116,5 +118,21 @@ export class AdminPaymentsController {
   @Get(':id')
   async get(@Param('id', ParseUUIDPipe) id: string): Promise<AdminPaymentView> {
     return this.payments.getForAdmin(id);
+  }
+
+  @Post(':id/refund')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async refund(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: RefundPaymentDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<void> {
+    await this.payments.refund(id, body.reason, {
+      userId: user.userId,
+      role: user.role,
+      ip: req.ip ?? undefined,
+      userAgent: req.headers['user-agent'] ?? undefined,
+    });
   }
 }

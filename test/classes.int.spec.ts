@@ -416,7 +416,7 @@ describe('classes (integration)', () => {
       expect(chose.body.error.code).toBe('PAYMENT_NOT_PAYABLE');
     });
 
-    it('refuses to confirm a class below its minimum', async () => {
+    it('allows an admin to confirm a class below its advisory minimum', async () => {
       const member = await signUpMember('+96171111111');
       const plan = await paidPlan();
       await giveSubscription(member.memberId, plan);
@@ -424,15 +424,55 @@ describe('classes (integration)', () => {
 
       await enroll(member.cookies, session.id);
 
-      // §3: the minimum is a real floor. One place is not three.
-      const tooEarly = await setStatus(session.id, 'CONFIRMED');
-      expect(tooEarly.status).toBe(409);
+      const confirmed = await setStatus(session.id, 'CONFIRMED');
+      expect(confirmed.status).toBe(200);
       expect(
         mustExist(
           await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
           'session',
         ).status,
-      ).toBe('OPEN');
+      ).toBe('CONFIRMED');
+    });
+
+    it('confirms an empty session and records the admin decision', async () => {
+      const session = await createSession({ status: 'OPEN', minParticipants: 4 });
+      const listed = await request(ctx.app.getHttpServer())
+        .get(`${API}/admin/classes/${session.id}`).set('Cookie', adminCookies);
+      expect(listed.body).toMatchObject({ canConfirm: true, recommendation: 'CANCEL' });
+      const confirmed = await setStatus(session.id, 'CONFIRMED');
+      expect(confirmed.status).toBe(200);
+      expect(confirmed.body).toMatchObject({ status: 'CONFIRMED', enrolledCount: 0 });
+      const audit = await ctx.prisma.orm.public.AuditLog
+        .where((row) => row.entityId.eq(session.id))
+        .where((row) => row.action.eq('CLASS_CONFIRMED'))
+        .first();
+      expect(audit).not.toBeNull();
+    });
+
+    it.each(['ACCEPTED', 'ATTENDED'] as const)('refunds a class fee while handling a %s place', async (status) => {
+      const member = await signUpMember('+96171111111');
+      const plan = await paidPlan();
+      await giveSubscription(member.memberId, plan);
+      const session = await createSession({ status: 'CONFIRMED' });
+      const reserved = await enroll(member.cookies, session.id);
+      expect(reserved.status).toBe(201);
+      const fee = await ctx.prisma.orm.public.Payments.first({ enrollmentId: reserved.body.id });
+      expect(fee).not.toBeNull();
+      const chose = await request(ctx.app.getHttpServer())
+        .post(`${API}/me/enrollments/${reserved.body.id}/method`)
+        .set(CSRF_HEADERS).set('Cookie', member.cookies).send({ method: 'CASH' });
+      expect(chose.status).toBe(200);
+      expect((await cashConfirm(fee!.id)).status).toBe(204);
+      if (status === 'ATTENDED') {
+        await ctx.prisma.orm.public.ClassEnrollments.where({ id: reserved.body.id }).update({ status });
+      }
+      const refunded = await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/payments/${fee!.id}/refund`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).send({});
+      expect(refunded.status).toBe(204);
+      expect((await ctx.prisma.orm.public.Payments.first({ id: fee!.id }))!.status).toBe('REFUNDED');
+      const place = await ctx.prisma.orm.public.ClassEnrollments.first({ id: reserved.body.id });
+      expect(place!.status).toBe(status === 'ACCEPTED' ? 'CANCELLED' : 'ATTENDED');
     });
 
     it('confirms once the minimum is reached, counting places nobody has paid for yet', async () => {

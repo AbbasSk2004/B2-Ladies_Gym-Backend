@@ -7,6 +7,8 @@ import { db } from '../src/core/prisma/db';
 import { PrismaService } from '../src/core/prisma/prisma.service';
 import { MembersService } from '../src/domain/members/members.service';
 import { PaymentsService } from '../src/domain/payments/payments.service';
+import { AuditService } from '../src/core/audit/audit.service';
+import { PaymentEvents } from '../src/domain/payments/payment-events';
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -59,7 +61,7 @@ function searchHarness() {
   return {
     plans,
     members: new MembersService(prisma, {} as never),
-    payments: new PaymentsService(prisma),
+    payments: new PaymentsService(prisma, new AuditService(prisma), new PaymentEvents()),
   };
 }
 

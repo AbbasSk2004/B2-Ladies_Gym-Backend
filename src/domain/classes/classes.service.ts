@@ -323,30 +323,8 @@ export class ClassesService {
         });
       }
 
-      /**
-       * The minimum is a real floor, not a hint.
-       *
-       * §3: a class below its minimum cannot be confirmed. The count is of
-       * *accepted* places — everybody holding a seat, whether or not they have
-       * paid, because nobody has been asked to pay yet. Cancelled places are not
-       * counted, so a cancellation can drop a class back below the line.
-       */
-      if (status === 'CONFIRMED') {
-        const accepted = await tx.orm.public.ClassEnrollments
-          .where((enrollment) => enrollment.sessionId.eq(id))
-          .where((enrollment) => enrollment.status.neq('CANCELLED'))
-          .aggregate((aggregate) => ({ n: aggregate.count() }));
-
-        if (accepted.n < session.minParticipants) {
-          throw new AppError(ErrorCode.CONFLICT, {
-            message: `This class needs ${session.minParticipants} places taken to be confirmed`,
-            context: {
-              acceptedCount: accepted.n,
-              minParticipants: session.minParticipants,
-            },
-          });
-        }
-      }
+      // Minimum participants drives the suggestion; the admin decides whether
+      // the session runs, including when no places have been taken yet.
 
       const now = new Date();
       const updated = await tx.orm.public.ClassSessions
@@ -784,16 +762,8 @@ export class ClassesService {
        * coach reads under time pressure helps nobody.
        */
       remainingSeats: Math.max(0, session.maxParticipants - counts.enrolledCount),
-      /**
-       * Whether the session is at or past its minimum and may be confirmed.
-       *
-       * The same condition the confirmation endpoint enforces, exposed so the
-       * coach screen can enable the button rather than let her press it and get a
-       * conflict back. The server is still the authority — this is a courtesy for
-       * the UI, and the check that matters happens under the row lock.
-       */
-      canConfirm:
-        session.status === 'OPEN' && counts.enrolledCount >= session.minParticipants,
+      // The threshold is advisory; any open session can be confirmed by an admin.
+      canConfirm: session.status === 'OPEN',
       isOpenForEnrollment:
         (session.status === 'OPEN' || session.status === 'CONFIRMED') &&
         startsAt.getTime() > now &&
