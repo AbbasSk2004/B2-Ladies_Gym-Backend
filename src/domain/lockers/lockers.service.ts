@@ -5,11 +5,13 @@ import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
-import type { Page } from '../../core/http/pagination';
+import { resolvePage, type Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { toIso } from '../../core/util/dates';
+import { normalizeSearch } from '../../core/util/normalize';
+import { escapeLikePattern } from '../../core/util/sql';
 import { LockerRepository } from './locker.repository';
-import type { AssignLockerDto, CreateLockerDto, UpdateLockerDto } from './dto/locker.dto';
+import type { AssignLockerDto, CreateLockerDto, LockersQuery, UpdateLockerDto } from './dto/locker.dto';
 import type { LockerAssignmentView, LockerHolderView, LockerStatus, LockerView } from './views';
 
 export interface LockerActor {
@@ -72,19 +74,36 @@ export class LockersService {
   /* ------------------------------------------------------------------ */
 
   /**
-   * Every key, with whoever is holding it.
-   *
-   * Not paginated: the board is a fixed, small set — the audit describes it as
-   * bounded by the number of physical lockers — and a paginated board would be a
-   * page of a thing the desk needs whole.
+   * Filtered keys, with whoever is holding them.
    *
    * Sorted numerically on the label, matching the frontend's
    * `localeCompare(…, { numeric: true })` so "2" precedes "10". Done here rather
    * than in SQL because the label is free text and an `::int` cast would raise
-   * on a long numeric label, turning a cosmetic concern into a 500.
+   * on a long numeric label, turning a cosmetic concern into a 500. The physical
+   * key set is small: sort the matches before slicing so pages stay natural.
    */
-  async board(): Promise<LockerView[]> {
-    const keys = await this.prisma.orm.public.LockerKeys
+  async board(query: LockersQuery = {}): Promise<Page<LockerView>> {
+    const { page, pageSize, skip } = resolvePage({ ...query, pageSize: query.pageSize ?? 10 });
+    const term = normalizeSearch(query.q) ?? normalizeSearch(query.search);
+    let keys = this.prisma.orm.public.LockerKeys;
+
+    if (term) {
+      const escaped = escapeLikePattern(term);
+      keys = keys.where((key) => this.prisma.raw.sql`
+        lower(${key.label}) LIKE '%' || lower(${escaped}) || '%' ESCAPE '\\'
+      `.returns('pg/bool@1').buildAst());
+    }
+    if (query.status) {
+      const status = query.status;
+      keys = keys.where((key) => this.prisma.raw.sql`
+        (CASE WHEN EXISTS (
+          SELECT 1 FROM locker_assignments a
+          WHERE a.locker_key_id = ${key.id} AND a.released_at IS NULL
+        ) THEN 'IN_USE' ELSE CAST(${key.state} AS text) END) = ${status}
+      `.returns('pg/bool@1').buildAst());
+    }
+
+    const matches = await keys
       .include('lockerAssignments', (assignment) =>
         assignment
           .where((open) => open.releasedAt.isNull())
@@ -98,9 +117,12 @@ export class LockersService {
       )
       .all();
 
-    return keys
+    const sorted = matches
       .map((key) => this.toView(key))
-      .sort((a, b) => a.label.localeCompare(b.label, 'en', { numeric: true }));
+      .sort((a, b) => a.label.localeCompare(b.label, 'en', { numeric: true })
+        || a.label.localeCompare(b.label, 'en') || a.id.localeCompare(b.id));
+    const total = sorted.length;
+    return { items: sorted.slice(skip, skip + pageSize), total, page, pageSize, hasMore: skip + pageSize < total };
   }
 
   async getBoardKey(lockerKeyId: string): Promise<LockerView> {

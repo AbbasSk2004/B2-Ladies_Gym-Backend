@@ -9,6 +9,8 @@ import { MembersService } from '../src/domain/members/members.service';
 import { PaymentsService } from '../src/domain/payments/payments.service';
 import { AuditService } from '../src/core/audit/audit.service';
 import { PaymentEvents } from '../src/domain/payments/payment-events';
+import { LockersQuery } from '../src/domain/lockers/dto/locker.dto';
+import { LockersService } from '../src/domain/lockers/lockers.service';
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -39,6 +41,15 @@ describe('search normalization and bounds', () => {
     expect(resolvePage({ page: -1, pageSize: 0 })).toEqual({ page: 1, pageSize: 1, skip: 0 });
     expect(resolvePage({ page: NaN, pageSize: Infinity })).toEqual({ page: 1, pageSize: 25, skip: 0 });
   });
+
+  it('reuses search normalization and validates locker query aliases and statuses', async () => {
+    const query = plainToInstance(LockersQuery, { q: '  12  ', search: '  Locker\t 12  ', status: 'OCCUPIED' });
+    expect(query).toMatchObject({ q: '12', search: 'Locker 12', status: 'IN_USE' });
+    expect(await validate(query)).toHaveLength(0);
+    for (const input of [{ search: 42 }, { search: ['12'] }, { status: 'UNKNOWN' }, { pageSize: 101 }]) {
+      expect(await validate(plainToInstance(LockersQuery, input))).not.toHaveLength(0);
+    }
+  });
 });
 
 /** Exercise real Prisma query construction while replacing execution entirely. */
@@ -62,10 +73,32 @@ function searchHarness() {
     plans,
     members: new MembersService(prisma, {} as never),
     payments: new PaymentsService(prisma, new AuditService(prisma), new PaymentEvents()),
+    lockers: new LockersService(prisma, {} as never, new AuditService(prisma)),
   };
 }
 
 describe('database search filters', () => {
+  it('omits blank locker searches and defaults to ten rows', async () => {
+    const harness = searchHarness();
+    expect(await harness.lockers.board({ q: ' \t ' })).toEqual({ items: [], total: 0, page: 1, pageSize: 10, hasMore: false });
+    expect(harness.plans).toHaveLength(1);
+    expect(harness.plans[0]!.ast.where).toBeUndefined();
+    expect(harness.plans[0]!.sql).not.toMatch(/ILIKE|LIKE/);
+  });
+
+  it('normalizes and escapes locker labels and filters status using only open assignments', async () => {
+    const harness = searchHarness();
+    const page = await harness.lockers.board({ search: '  Locker\t 50%_\\  ', status: 'AVAILABLE', page: 2 });
+    expect(page).toMatchObject({ page: 2, pageSize: 10 });
+    expect(harness.plans).toHaveLength(1);
+    const plan = harness.plans[0]!;
+    expect(plan.params).toContain('Locker 50\\%\\_\\\\');
+    expect(plan.params).toContain('AVAILABLE');
+    expect(plan.sql).toContain('LIKE');
+    expect(plan.sql).toContain('EXISTS');
+    expect(plan.sql).toContain('released_at IS NULL');
+  });
+
   it.each(['members', 'payments'] as const)('omits the %s search predicate when q is blank', async (kind) => {
     const harness = searchHarness();
     const query = { page: 1, pageSize: 25, skip: 0, q: ' \t ' };

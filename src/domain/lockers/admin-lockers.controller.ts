@@ -15,7 +15,7 @@ import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
 import { PaginationQuery, resolvePage, type Page } from '../../core/http/pagination';
-import { AssignLockerDto, CreateLockerDto, SetLockerStateDto, UpdateLockerDto } from './dto/locker.dto';
+import { AssignLockerDto, CreateLockerDto, LockersQuery, SetLockerStateDto, UpdateLockerDto } from './dto/locker.dto';
 import { LockersService, type LockerActor } from './lockers.service';
 import type { LockerAssignmentView, LockerView } from './views';
 
@@ -41,10 +41,10 @@ function actorFrom(user: SessionUser, req: Request): LockerActor {
 export class AdminLockersController {
   constructor(private readonly lockers: LockersService) {}
 
-  /** The whole board. Small and fixed-size, so it is not paginated. */
+  /** The filtered board; selectors can walk every page for the complete set. */
   @Get()
-  async board(): Promise<LockerView[]> {
-    return this.lockers.board();
+  async board(@Query() query: LockersQuery): Promise<Page<LockerView>> {
+    return this.lockers.board(query);
   }
 
   @Post()

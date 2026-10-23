@@ -1,9 +1,25 @@
 import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, IsString, IsUUID, Length, MaxLength } from 'class-validator';
 import type { LockerState } from '../../../core/prisma/types';
+import { PaginationQuery } from '../../../core/http/pagination';
+import { normalizeSearch } from '../../../core/util/normalize';
+import type { LockerStatus } from '../views';
 
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
+
+export class LockersQuery extends PaginationQuery {
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? normalizeSearch(value) : value))
+  @IsString()
+  @MaxLength(120)
+  search?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === 'OCCUPIED' ? 'IN_USE' : value))
+  @IsIn(['AVAILABLE', 'IN_USE', 'OUT_OF_SERVICE'], { message: 'isIn' })
+  status?: LockerStatus;
+}
 
 /**
  * A key label is what is written on the physical fob, so it is stored verbatim

@@ -281,8 +281,8 @@ describe('attendance & lockers (integration)', () => {
       expect(closed.body.locker.releasedAt).not.toBeNull();
 
       const board = await admin('get', '/admin/lockers');
-      expect(board.body).toHaveLength(1);
-      expect(board.body[0]).toMatchObject({ status: 'AVAILABLE', holder: null });
+      expect(board.body.items).toHaveLength(1);
+      expect(board.body.items[0]).toMatchObject({ status: 'AVAILABLE', holder: null });
       const history = await admin('get', '/admin/attendance');
       expect(history.body.items[0].locker).toMatchObject({ id: key.id, label: '14' });
     });
@@ -343,14 +343,89 @@ describe('attendance & lockers (integration)', () => {
   /* ================================================================== */
 
   describe('the locker board', () => {
+    it('defaults to ten rows and sorts numeric keys naturally before paging', async () => {
+      for (let label = 20; label >= 1; label--) await createKey(String(label));
+      const first = await admin('get', '/admin/lockers');
+      const second = await admin('get', '/admin/lockers').query({ page: 2 });
+      expect(first.status).toBe(200);
+      expect(first.body).toMatchObject({ total: 20, page: 1, pageSize: 10, hasMore: true });
+      expect(first.body.items.map((key: { label: string }) => key.label))
+        .toEqual(Array.from({ length: 10 }, (_, i) => String(i + 1)));
+      expect(second.body).toMatchObject({ total: 20, page: 2, pageSize: 10, hasMore: false });
+      expect(second.body.items.map((key: { label: string }) => key.label))
+        .toEqual(Array.from({ length: 10 }, (_, i) => String(i + 11)));
+      const all = await admin('get', '/admin/lockers').query({ pageSize: 100 });
+      expect(all.body.items).toHaveLength(20);
+      expect(all.body.hasMore).toBe(false);
+      const pastEnd = await admin('get', '/admin/lockers').query({ page: 3 });
+      expect(pastEnd.body).toMatchObject({ items: [], total: 20, page: 3, pageSize: 10, hasMore: false });
+    });
+
+    it('searches key numbers and labels with normalized q/search and literal LIKE characters', async () => {
+      for (const label of ['2', '12', '20', 'Locker 2', 'Locker 10', 'Locker 50%_\\', 'Locker 500X', 'خزانة ٢']) {
+        await createKey(label);
+      }
+      const numbered = await admin('get', '/admin/lockers').query({ q: '  2  ' });
+      expect(numbered.status).toBe(200);
+      expect(numbered.body.total).toBe(4);
+      expect(numbered.body.items.map((key: { label: string }) => key.label)).toEqual(['2', '12', '20', 'Locker 2']);
+      const labels = await admin('get', '/admin/lockers').query({ search: '  lOcKeR\t  ' });
+      expect(labels.body.items.map((key: { label: string }) => key.label)).toEqual(['Locker 2', 'Locker 10', 'Locker 50%_\\', 'Locker 500X']);
+      const literal = await admin('get', '/admin/lockers').query({ q: '50%_\\' });
+      expect(literal.body.items.map((key: { label: string }) => key.label)).toEqual(['Locker 50%_\\']);
+      const arabic = await admin('get', '/admin/lockers').query({ q: '  خزانة\t ٢  ' });
+      expect(arabic.body.items.map((key: { label: string }) => key.label)).toEqual(['خزانة ٢']);
+      const cleared = await admin('get', '/admin/lockers').query({ q: ' \t ' });
+      expect(cleared.body.total).toBe(8);
+      const none = await admin('get', '/admin/lockers').query({ q: 'missing' });
+      expect(none.body).toMatchObject({ items: [], total: 0, page: 1, pageSize: 10, hasMore: false });
+    });
+
+    it('combines search and derived status before paging and refreshes after key mutations', async () => {
+      for (let label = 20; label >= 1; label--) await createKey(String(label));
+      const keys = (await admin('get', '/admin/lockers').query({ pageSize: 100 })).body.items;
+      const memberId = await createMember('+96171111111');
+      const visit = await checkIn({ memberId });
+      const held = keys.find((key: { label: string }) => key.label === '12');
+      const withdrawn = keys.find((key: { label: string }) => key.label === '20');
+      expect((await admin('post', `/admin/lockers/${held.id}/assign`).send({ attendanceId: visit.body.id })).status).toBe(200);
+      expect((await admin('patch', `/admin/lockers/${withdrawn.id}/state`).send({ state: 'OUT_OF_SERVICE' })).status).toBe(200);
+      const available = await admin('get', '/admin/lockers').query({ status: 'AVAILABLE', page: 2 });
+      expect(available.body).toMatchObject({ total: 18, page: 2, pageSize: 10, hasMore: false });
+      expect(available.body.items.map((key: { label: string }) => key.label)).toEqual(['11', '13', '14', '15', '16', '17', '18', '19']);
+      for (const status of ['IN_USE', 'OCCUPIED']) {
+        const occupied = await admin('get', '/admin/lockers').query({ status, q: '  2  ' });
+        expect(occupied.status).toBe(200);
+        expect(occupied.body.total).toBe(1);
+        expect(occupied.body.items[0]).toMatchObject({ id: held.id, status: 'IN_USE', holder: { id: memberId } });
+      }
+      const out = await admin('get', '/admin/lockers').query({ status: 'OUT_OF_SERVICE' });
+      expect(out.body.total).toBe(1);
+      expect(out.body.items[0].id).toBe(withdrawn.id);
+      expect((await admin('post', `/admin/lockers/${held.id}/release`)).status).toBe(200);
+      expect((await admin('get', '/admin/lockers').query({ status: 'IN_USE' })).body.total).toBe(0);
+      expect((await admin('patch', `/admin/lockers/${withdrawn.id}/state`).send({ state: 'AVAILABLE' })).status).toBe(200);
+      expect((await admin('get', '/admin/lockers').query({ status: 'AVAILABLE' })).body.total).toBe(20);
+      expect((await admin('patch', `/admin/lockers/${held.id}`).send({ label: 'Key 12' })).status).toBe(200);
+      expect((await admin('get', '/admin/lockers').query({ q: 'key 12' })).body.total).toBe(1);
+      expect((await admin('post', '/admin/lockers').send({ label: '21' })).status).toBe(201);
+      expect((await admin('get', '/admin/lockers')).body.total).toBe(21);
+    });
+
+    it('rejects invalid locker filters and pagination at the HTTP boundary', async () => {
+      for (const query of [{ status: 'UNKNOWN' }, { page: 0 }, { pageSize: 101 }, { q: 'x'.repeat(121) }, { search: 'x'.repeat(121) }]) {
+        expect((await admin('get', '/admin/lockers').query(query)).status).toBe(422);
+      }
+    });
+
     it('derives IN_USE from the open assignment, and refuses to withdraw it', async () => {
       const memberId = await createMember('+96171111111');
       const key = await createKey('5');
       await checkIn({ memberId, lockerKeyId: key.id });
 
       const board = await admin('get', '/admin/lockers');
-      expect(board.body[0].status).toBe('IN_USE');
-      expect(board.body[0].holder.id).toBe(memberId);
+      expect(board.body.items[0].status).toBe('IN_USE');
+      expect(board.body.items[0].holder.id).toBe(memberId);
       // There is no IN_USE to store: the row still says AVAILABLE, and the state
       // is what the open assignment means.
       expect(
@@ -649,7 +724,7 @@ describe('attendance & lockers (integration)', () => {
       const closed = await checkOut(opened.body.id, { checkedOutAt });
       expect(closed.status).toBe(200);
       expect(closed.body.checkedOutAt).toBe(checkedOutAt);
-      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('AVAILABLE');
+      expect((await admin('get', '/admin/lockers')).body.items[0].status).toBe('AVAILABLE');
     });
 
     it('swaps keys and changes plans atomically, rolling back when the new key is occupied', async () => {
@@ -667,12 +742,12 @@ describe('attendance & lockers (integration)', () => {
       expect(failed.status).toBe(409);
       const unchanged = await ctx.prisma.orm.public.Attendance.first({ id: opened.body.id });
       expect(unchanged!.planId).toBe(planId);
-      expect((await admin('get', '/admin/lockers')).body.find((key: { id: string }) => key.id === first.id).status).toBe('IN_USE');
+      expect((await admin('get', '/admin/lockers')).body.items.find((key: { id: string }) => key.id === first.id).status).toBe('IN_USE');
 
       const edited = await admin('patch', `/admin/attendance/${opened.body.id}`).send({ lockerKeyId: second.id, checkedInAt: earlier, subscriptionId: subscription.id });
       expect(edited.status).toBe(200);
       expect(edited.body).toMatchObject({ checkedInAt: earlier, planId: secondPlan.id, planNameSnapshot: { en: 'Pilates', ar: 'Pilates' }, locker: { id: second.id } });
-      const board = (await admin('get', '/admin/lockers')).body;
+      const board = (await admin('get', '/admin/lockers')).body.items;
       expect(board.find((key: { id: string }) => key.id === first.id).status).toBe('AVAILABLE');
       expect(board.find((key: { id: string }) => key.id === second.id).status).toBe('IN_USE');
       expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedInAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
@@ -688,7 +763,7 @@ describe('attendance & lockers (integration)', () => {
       expect((await admin('delete', `/admin/attendance/${opened.body.id}`)).status).toBe(204);
       expect(await ctx.prisma.orm.public.Attendance.first({ id: opened.body.id })).toBeNull();
       expect((await ctx.prisma.orm.public.LockerAssignments.where({ attendanceId: opened.body.id }).aggregate((a) => ({ n: a.count() }))).n).toBe(0);
-      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('AVAILABLE');
+      expect((await admin('get', '/admin/lockers')).body.items[0].status).toBe('AVAILABLE');
       expect((await checkIn({ memberId, lockerKeyId: key.id })).status).toBe(201);
     });
 
@@ -707,11 +782,11 @@ describe('attendance & lockers (integration)', () => {
       const edited = await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedInAt, checkedOutAt, subscriptionId: subscription.id, lockerKeyLabel: 'Old key' });
       expect(edited.status).toBe(200);
       expect(edited.body).toMatchObject({ checkedInAt, checkedOutAt, planId: plan.id, locker: { label: 'Old key' } });
-      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('IN_USE');
+      expect((await admin('get', '/admin/lockers')).body.items[0].status).toBe('IN_USE');
       expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedOutAt: new Date(Date.parse(checkedInAt) - 1).toISOString() })).status).toBe(422);
       expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedOutAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
       expect((await admin('delete', `/admin/attendance/${opened.body.id}`)).status).toBe(204);
-      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('IN_USE');
+      expect((await admin('get', '/admin/lockers')).body.items[0].status).toBe('IN_USE');
     });
 
     it('filters completed history in PostgreSQL by Beirut day, dates, literal member search and plan with ten rows per page', async () => {
