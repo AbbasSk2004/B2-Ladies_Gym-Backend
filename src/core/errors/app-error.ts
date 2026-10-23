@@ -66,6 +66,7 @@ function defaultStatus(code: ErrorCode): number {
 
     case ErrorCode.CONFLICT:
     case ErrorCode.INVALID_STATE:
+    case ErrorCode.MEMBER_NAME_ALREADY_USED:
     case ErrorCode.PHONE_ALREADY_USED:
     case ErrorCode.EMAIL_ALREADY_USED:
     case ErrorCode.CONTACT_TAKEN:

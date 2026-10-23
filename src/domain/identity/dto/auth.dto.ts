@@ -1,3 +1,4 @@
+import { MEMBER_NAME, normalizeName } from '../../../core/util/normalize';
 import { Transform } from 'class-transformer';
 import {
   IsEmail,
@@ -8,13 +9,14 @@ import {
   Matches,
   MaxLength,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 const trim = ({ value }: { value: unknown }): unknown =>
-  typeof value === 'string' ? value.trim() : value;
+  typeof value === 'string' ? normalizeName(value) : value;
 
 /** Unicode-aware: "Al-Sayed" is a name, "12345" is not. Mirrors the portal. */
-const NAME = /^\p{L}[\p{L}\p{M}'’\-. ]*$/u;
+const NAME = MEMBER_NAME;
 
 export class SignUpDto {
   @Transform(trim)
@@ -25,7 +27,8 @@ export class SignUpDto {
 
   @Transform(trim)
   @IsString()
-  @MaxLength(80)
+  @Length(1, 80)
+  @Matches(NAME, { message: 'isName' })
   fatherName!: string;
 
   @Transform(trim)
@@ -123,6 +126,12 @@ export class UpdateProfileDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
+  @Matches(/^[+]?[\d\s()\-.]{6,20}$/, { message: 'isPhone' })
+  phone?: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
   @Length(2, 80)
   @Matches(NAME, { message: 'isName' })
   firstName?: string;
@@ -130,7 +139,8 @@ export class UpdateProfileDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
-  @MaxLength(80)
+  @Length(1, 80)
+  @Matches(NAME, { message: 'isName' })
   fatherName?: string;
 
   @IsOptional()
@@ -145,6 +155,7 @@ export class UpdateProfileDto {
   @Transform(trim)
   @IsString()
   @MaxLength(254)
+  @ValidateIf((_, value) => value !== '')
   @IsEmail({}, { message: 'isEmail' })
   email?: string;
 

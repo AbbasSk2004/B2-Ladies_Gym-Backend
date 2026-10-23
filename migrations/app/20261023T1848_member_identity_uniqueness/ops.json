@@ -1,0 +1,41 @@
+[
+  {
+    "id": "index.users.users_member_name_key",
+    "label": "Create index \"users_member_name_key\" on \"users\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "users_member_name_key",
+        "table": "users"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"users_member_name_key\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"users_member_name_key\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"users_member_name_key\"",
+        "sql": "CREATE UNIQUE INDEX \"users_member_name_key\" ON \"public\".\"users\" (lower(btrim(regexp_replace(first_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(father_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(family_name::text, '\\s+'::text, ' '::text, 'g'::text)))) WHERE ((role = 'MEMBER'::\"UserRole\"))",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"users_member_name_key\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"users_member_name_key\""
+        ]
+      }
+    ]
+  }
+]

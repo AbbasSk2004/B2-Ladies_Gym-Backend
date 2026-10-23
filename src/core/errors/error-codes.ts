@@ -42,6 +42,7 @@ export const ErrorCode = {
   /** A legal transition attempted from an illegal state. */
   INVALID_STATE: 'INVALID_STATE',
   PHONE_ALREADY_USED: 'PHONE_ALREADY_USED',
+  MEMBER_NAME_ALREADY_USED: 'MEMBER_NAME_ALREADY_USED',
   EMAIL_ALREADY_USED: 'EMAIL_ALREADY_USED',
   /** The frontend's legacy generic duplicate-contact code. Retained so its
    *  existing copy still resolves; new code should prefer the two above. */

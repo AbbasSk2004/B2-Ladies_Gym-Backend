@@ -84,7 +84,7 @@ function searchHarness() {
   const prisma = new PrismaService();
   return {
     plans,
-    members: new MembersService(prisma, {} as never),
+    members: new MembersService(prisma, {} as never, {} as never),
     memberships: new MembershipsService(prisma, {} as never, {} as never, {} as never, {} as never, {} as never),
     payments: new PaymentsService(prisma, new AuditService(prisma), new PaymentEvents()),
     lockers: new LockersService(prisma, {} as never, new AuditService(prisma)),

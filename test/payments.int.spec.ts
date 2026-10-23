@@ -71,7 +71,7 @@ describe('payments (integration)', () => {
       .set(CSRF_HEADERS)
       .send({
         firstName: 'Rita',
-        fatherName: 'Elias',
+        fatherName: `Elias ${phone.replace(/\D/g, '').replace(/\d/g, digit => String.fromCharCode(65 + Number(digit)))}`,
         familyName: 'Khoury',
         phone,
         password: 'Str0ngPass!23',

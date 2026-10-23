@@ -5,7 +5,7 @@ import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import { normalizePhone } from '../../core/util/normalize';
+import { MemberAccountsService, type MemberAccountInput } from '../identity/member-accounts.service';
 import { matchingMemberIds } from './member-search';
 import type { AdminMemberQueryDto } from './dto/member.dto';
 import { toIso } from '../../core/util/dates';
@@ -90,24 +90,10 @@ export interface MemberSummary {
   phone: string;
 }
 
-export interface CreateMemberInput {
-  /** The desk's exact name string, when it was not split into parts. */
-  displayName?: string;
-  firstName: string;
-  fatherName?: string;
-  familyName: string;
-  phone: string;
-  email?: string;
-  emergencyContact?: string;
-  note?: string;
-  goalWeightKg?: number;
-  birthDate?: string;
-}
+export type CreateMemberInput = MemberAccountInput;
 
 /** A desk correction. Omitted fields are left exactly as they are. */
 export interface UpdateMemberInput {
-  /** The desk's exact name string, when it was not split into parts. */
-  displayName?: string;
   firstName?: string;
   fatherName?: string;
   familyName?: string;
@@ -115,14 +101,16 @@ export interface UpdateMemberInput {
   email?: string;
   emergencyContact?: string;
   note?: string;
-  goalWeightKg?: number;
-  birthYear?: number;
+  goalWeightKg?: number | null;
+  birthYear?: number | null;
+  birthDate?: string | null;
 }
 
 @Injectable()
 export class MembersService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly accounts: MemberAccountsService,
     private readonly audit: AuditService,
   ) {}
 
@@ -200,80 +188,15 @@ export class MembersService {
     };
   }
 
-  /**
-   * Creates a walk-in member.
-   *
-   * The users row is created WITHOUT a credential — that absence is exactly
-   * what "she has not signed up online yet" means, and it is why `members`
-   * needs no nullable userId. When she signs up with this phone, the credential
-   * attaches to this same user row rather than creating a second identity.
-   */
-  async create(input: CreateMemberInput, actor: { userId: string; role: 'ADMIN' }): Promise<MemberView> {
-    const phoneNormalized = normalizePhone(input.phone);
-    if (phoneNormalized === null) {
-      throw errors.validation({ phone: ['isPhone'] });
-    }
-
-    const created = await this.prisma.runInTransaction(async (tx) => {
-      const clash = await tx.orm.public.Users
-        .where((user) => user.phoneNormalized.eq(asVarchar<20>(phoneNormalized)))
-        .select('id')
-        .first();
-      if (clash) throw new AppError(ErrorCode.PHONE_ALREADY_USED);
-
-      const user = await tx.orm.public.Users.create({
-        role: 'MEMBER',
-        firstName: asVarchar<80>(input.firstName),
-        fatherName: asVarchar<80>(input.fatherName ?? ''),
-        familyName: asVarchar<80>(input.familyName),
-        displayName: asVarchar<160>(
-          input.displayName?.trim() || `${input.firstName} ${input.familyName}`.trim(),
-        ),
-        phone: asVarchar<32>(input.phone.trim()),
-        phoneNormalized: asVarchar<20>(phoneNormalized),
-        email: input.email === undefined ? null : asVarchar<254>(input.email.trim()),
-        emailNormalized:
-          input.email === undefined ? null : asVarchar<254>(input.email.trim().toLowerCase()),
-        updatedAt: touchNow(),
-      });
-
-      const member = await tx.orm.public.Members
-        .include('user', (owner) => owner.include('credentials', (credential) => credential.select('userId')))
-        .create({
-          userId: user.id,
-          emergencyContact:
-            input.emergencyContact === undefined ? null : asVarchar<32>(input.emergencyContact),
-          note: input.note ?? null,
-          goalWeightKg:
-            input.goalWeightKg === undefined ? null : asNumeric<5, 2>(String(input.goalWeightKg)),
-          // Stored as PostgreSQL date text; the desk's `birthDate` is already `YYYY-MM-DD`.
-          birthDate: input.birthDate ? input.birthDate : null,
-          updatedAt: touchNow(),
-        });
-
-      await this.audit.record(
-        {
-          action: 'MEMBER_CREATED',
-          entity: 'MEMBER',
-          entityId: member.id,
-          subject: `${input.firstName} ${input.familyName}`,
-          actorId: actor.userId,
-          actorRole: actor.role,
-        },
-        tx,
-      );
-
-      return member;
-    });
-
-    return this.toView(created, created.user!);
+  async create(input: CreateMemberInput, actor: { userId: string; role: 'ADMIN'; ip?: string; userAgent?: string }): Promise<MemberView> {
+    const { member } = await this.accounts.create(input, actor);
+    return this.getById(member.id);
   }
 
   /**
    * A correction to a member's record, from the desk.
    *
-   * Name parts are stored as three columns, so the desk's single "full name"
-   * field is split before it arrives here — this method takes the parts.
+   * The display name is always derived from the three normalized name parts.
    *
    * A phone change is treated as an identity change rather than a text edit: it
    * is re-normalised, refused if another account already holds it, and written
@@ -296,25 +219,6 @@ export class MembersService {
 
     const userData: UserPatch = {};
     const memberData: MemberPatch = {};
-
-    for (const field of ['firstName', 'fatherName', 'familyName'] as const) {
-      if (input[field] !== undefined) userData[field] = asVarchar<80>(input[field]);
-    }
-
-    if (input.phone !== undefined) {
-      const phoneNormalized = normalizePhone(input.phone);
-      if (phoneNormalized === null) throw errors.validation({ phone: ['isPhone'] });
-
-      const clash = await this.prisma.orm.public.Users
-        .where((user) => user.phoneNormalized.eq(asVarchar<20>(phoneNormalized)))
-        .where((user) => user.id.neq(member.userId))
-        .select('id')
-        .first();
-      if (clash) throw new AppError(ErrorCode.PHONE_ALREADY_USED);
-
-      userData.phone = asVarchar<32>(input.phone.trim());
-      userData.phoneNormalized = asVarchar<20>(phoneNormalized);
-    }
 
     if (input.email !== undefined) {
       const email = input.email.trim();
@@ -345,32 +249,18 @@ export class MembersService {
       memberData.note = input.note.trim() === '' ? null : input.note;
     }
     if (input.goalWeightKg !== undefined) {
-      memberData.goalWeightKg = asNumeric<5, 2>(String(input.goalWeightKg));
+      memberData.goalWeightKg = input.goalWeightKg === null ? null : asNumeric<5, 2>(String(input.goalWeightKg));
     }
-    if (input.birthYear !== undefined) {
+    if (input.birthDate !== undefined) {
+      memberData.birthDate = input.birthDate;
+      memberData.birthYear = null;
+    } else if (input.birthYear !== undefined) {
       memberData.birthYear = input.birthYear;
       memberData.birthDate = null;
     }
 
     const updated = await this.prisma.runInTransaction(async (tx) => {
-      // The display name is what a board and a visit show. It is recomposed from
-      // whichever parts this edit supplied, so a corrected surname is reflected
-      // everywhere rather than only on the detail screen.
-      const nameFields = ['firstName', 'fatherName', 'familyName'] as const;
-      // An explicit display name wins: re-splitting a corrected name would undo
-      // the correction for a name whose parts are not separated by spaces.
-      if (input.displayName !== undefined) {
-        const displayName = input.displayName.trim();
-        userData.displayName = displayName ? asVarchar<160>(displayName) : null;
-      } else if (nameFields.some((field) => userData[field] !== undefined)) {
-        const current = await tx.orm.public.Users
-          .select('firstName', 'fatherName', 'familyName')
-          .first({ id: member.userId });
-        if (!current) throw errors.notFound('member');
-        const parts = nameFields.map((field) => (userData[field] ?? current[field]) as string);
-        const composed = parts.filter(Boolean).join(' ').trim();
-        userData.displayName = composed ? asVarchar<160>(composed) : null;
-      }
+      Object.assign(userData, await this.accounts.edit(tx, member.userId, input));
 
       // `updatedAt` is set here rather than in the audit-visible patch, so the
       // recorded field list stays exactly what the desk changed.

@@ -9,6 +9,7 @@ import { hashPassword, needsRehash, verifyPassword } from '../../core/auth/passw
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { asNumeric, asVarchar, type JsonValue, type Member, type User } from '../../core/prisma/types';
 import { classifyContact, normalizeEmail, normalizePhone } from '../../core/util/normalize';
+import { MemberAccountsService } from './member-accounts.service';
 import { toIso } from '../../core/util/dates';
 import type {
   ConfirmPasswordResetDto,
@@ -48,6 +49,7 @@ export class IdentityService {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly accounts: MemberAccountsService,
     private readonly audit: AuditService,
     private readonly mail: MailService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
@@ -57,117 +59,9 @@ export class IdentityService {
   /* Sign up                                                             */
   /* ------------------------------------------------------------------ */
 
-  /**
-   * Creates a member account.
-   *
-   * Auto-links to a desk-created member record when the phone matches. See the
-   * README: this is an accepted risk for members who have never signed up, and
-   * the link is audited and reversible so the desk can correct a bad claim.
-   */
   async signUp(input: SignUpDto, meta: RequestMeta): Promise<AuthedUser> {
-    if (input.password !== input.confirmPassword) {
-      throw errors.validation({ confirmPassword: ['passwordMismatch'] });
-    }
-
-    const phoneNormalized = normalizePhone(input.phone);
-    if (phoneNormalized === null) {
-      throw errors.validation({ phone: ['isPhone'] });
-    }
-
-    const { hash, params } = await hashPassword(input.password, this.argonParams());
-
-    const result = await this.prisma.runInTransaction(async (tx) => {
-      const existing = await tx.orm.public.Users
-        .where((user) => user.phoneNormalized.eq(asVarchar<20>(phoneNormalized)))
-        .include('credentials', (branch) => branch.select('userId'))
-        .include('members', (branch) => branch.select('id'))
-        .first();
-
-      if (existing) {
-        // Already has a login, or the phone belongs to a non-member account.
-        // Both answer identically so the response says nothing about who exists.
-        if (existing.credentials || existing.role !== 'MEMBER') {
-          throw new AppError(ErrorCode.PHONE_ALREADY_USED);
-        }
-
-        // Linked (not created): the desk already registered this member.
-        await tx.orm.public.Users.where((row) => row.id.eq(existing.id)).update({
-          firstName: asVarchar<80>(input.firstName),
-          fatherName: asVarchar<80>(input.fatherName),
-          familyName: asVarchar<80>(input.familyName),
-          email: null,
-          updatedAt: asTimestamp(new Date()),
-        });
-
-        await tx.orm.public.Credentials.create({
-          userId: existing.id,
-          passwordHash: asVarchar<255>(hash),
-          params: params as unknown as JsonValue,
-          passwordChangedAt: asTimestamp(new Date()),
-          updatedAt: asTimestamp(new Date()),
-        });
-
-        // A desk-created member normally has a profile already; create one only
-        // if the record predates it, so we never end up with two.
-        if (!existing.members) {
-          await tx.orm.public.Members.create({ userId: existing.id, updatedAt: asTimestamp(new Date()) });
-        }
-
-        await this.audit.record(
-          {
-            action: 'MEMBER_ACCOUNT_LINKED',
-            entity: 'MEMBER',
-            entityId: existing.id,
-            subject: `${input.firstName} ${input.familyName}`,
-            actorId: existing.id,
-            actorRole: 'MEMBER',
-            ip: meta.ip ?? null,
-            userAgent: meta.userAgent ?? null,
-          },
-          tx,
-        );
-
-        return { id: existing.id, role: 'MEMBER' as const };
-      }
-
-      const user = await tx.orm.public.Users.create({
-        role: 'MEMBER',
-        firstName: asVarchar<80>(input.firstName),
-        fatherName: asVarchar<80>(input.fatherName),
-        familyName: asVarchar<80>(input.familyName),
-        phone: asVarchar<32>(input.phone.trim()),
-        phoneNormalized: asVarchar<20>(phoneNormalized),
-        email: null,
-        updatedAt: asTimestamp(new Date()),
-      });
-
-      await tx.orm.public.Members.create({ userId: user.id, updatedAt: asTimestamp(new Date()) });
-      await tx.orm.public.Credentials.create({
-        userId: user.id,
-        passwordHash: asVarchar<255>(hash),
-        params: params as unknown as JsonValue,
-        passwordChangedAt: asTimestamp(new Date()),
-        updatedAt: asTimestamp(new Date()),
-      });
-
-      await this.audit.record(
-        {
-          action: 'MEMBER_CREATED',
-          entity: 'MEMBER',
-          entityId: user.id,
-          subject: `${input.firstName} ${input.familyName}`,
-          actorId: user.id,
-          actorRole: 'MEMBER',
-          ip: meta.ip ?? null,
-          userAgent: meta.userAgent ?? null,
-        },
-        tx,
-      );
-
-      return { id: user.id, role: 'MEMBER' as const };
-    });
-
-    return result;
+    const { user } = await this.accounts.create(input, undefined, meta);
+    return { id: user.id, role: 'MEMBER' };
   }
 
   /* ------------------------------------------------------------------ */
@@ -588,28 +482,27 @@ export class IdentityService {
   }
 
   async updateProfile(userId: string, input: UpdateProfileDto, meta: RequestMeta): Promise<MemberProfileView> {
-    const data: Partial<Pick<User, 'firstName' | 'fatherName' | 'familyName' | 'email' | 'emailNormalized'>> = {};
-    if (input.firstName !== undefined) data.firstName = asVarchar<80>(input.firstName);
-    if (input.fatherName !== undefined) data.fatherName = asVarchar<80>(input.fatherName);
-    if (input.familyName !== undefined) data.familyName = asVarchar<80>(input.familyName);
+    const data: Partial<Pick<User, 'firstName' | 'fatherName' | 'familyName' | 'displayName' | 'phone' | 'phoneNormalized' | 'email' | 'emailNormalized'>> = {};
 
     if (input.email !== undefined) {
-      const emailNormalized = normalizeEmail(input.email);
-      const clash = await this.prisma.orm.public.Users
+      const email = input.email?.trim() || '';
+      const emailNormalized = normalizeEmail(email);
+      const clash = emailNormalized ? await this.prisma.orm.public.Users
         .where((row) => row.emailNormalized.eq(asVarchar<254>(emailNormalized)))
         .where((row) => row.id.neq(userId))
         .select('id')
-        .first();
+        .first() : null;
       if (clash) throw new AppError(ErrorCode.EMAIL_ALREADY_USED);
-      data.email = asVarchar<254>(input.email.trim());
-      data.emailNormalized = asVarchar<254>(emailNormalized);
+      data.email = email ? asVarchar<254>(email) : null;
+      data.emailNormalized = emailNormalized ? asVarchar<254>(emailNormalized) : null;
     }
 
-    const memberData: Partial<Pick<Member, 'birthDate' | 'goalWeightKg'>> = {};
-    if (input.birthDate !== undefined) memberData.birthDate = input.birthDate;
+    const memberData: Partial<Pick<Member, 'birthDate' | 'birthYear' | 'goalWeightKg'>> = {};
+    if (input.birthDate !== undefined) { memberData.birthDate = input.birthDate; memberData.birthYear = null; }
     if (input.goalWeightKg !== undefined) memberData.goalWeightKg = asNumeric<5, 2>(String(input.goalWeightKg));
 
     await this.prisma.runInTransaction(async (tx) => {
+      Object.assign(data, await this.accounts.edit(tx, userId, input));
       if (Object.keys(data).length > 0) {
         await tx.orm.public.Users.where((row) => row.id.eq(userId)).update({
           ...data,

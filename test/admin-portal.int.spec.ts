@@ -83,16 +83,81 @@ describe('admin portal endpoints (integration)', () => {
   /** A member, created the way the desk creates one. */
   async function createMember(overrides: Record<string, unknown> = {}) {
     const response = await asAdmin('post', '/admin/members').send({
-      displayName: 'Layla Haddad',
       firstName: 'Layla',
-      fatherName: '',
+      fatherName: 'Ahmad',
       familyName: 'Haddad',
       phone: '+96170123456',
+      password: 'MemberPass!23',
+      confirmPassword: 'MemberPass!23',
       ...overrides,
     });
     expect(response.status).toBe(201);
     return response.body as { id: string; userId: string };
   }
+
+  it('creates a working login while preserving the administrator session', async () => {
+    const before = await asAdmin('get', '/admin/profile').expect(200);
+    const created = await asAdmin('post', '/admin/members').send({
+      firstName: 'Abbas', fatherName: 'Hassan', familyName: 'Skaiki', phone: '71 234 567',
+      password: 'MemberPass!23', confirmPassword: 'MemberPass!23',
+    }).expect(201);
+    expect(created.body).toMatchObject({ hasLogin: true, displayName: 'Abbas Hassan Skaiki', phone: '+96171234567', email: null });
+    expect(created.headers['set-cookie']).toBeUndefined();
+    const after = await asAdmin('get', '/admin/profile').expect(200);
+    expect(after.body.id).toBe(before.body.id);
+    const login = await request(ctx.app.getHttpServer()).post(API + '/auth/login').set(CSRF_HEADERS)
+      .send({ identifier: '+961 71 234 567', password: 'MemberPass!23' }).expect(200);
+    const profile = await request(ctx.app.getHttpServer()).get(API + '/me').set('Cookie', login.headers['set-cookie'] as unknown as string[]).expect(200);
+    expect(profile.body.phone).toBe('+96171234567');
+  });
+
+  it('rejects normalized duplicate names across signup and admin creation, but permits different name parts', async () => {
+    await createMember({ firstName: 'Abbas', fatherName: 'Al Hassan', familyName: 'Skaiki' });
+    const input = { firstName: ' abbas ', fatherName: ' al   HASSAN ', familyName: 'SKAIKI', phone: '71 888 777', password: 'MemberPass!23', confirmPassword: 'MemberPass!23' };
+    for (const endpoint of ['/admin/members', '/auth/signup']) {
+      const conflict = await asAdmin('post', endpoint).send(input).expect(409);
+      expect(conflict.body.error.code).toBe('MEMBER_NAME_ALREADY_USED');
+    }
+    await createMember({ firstName: 'Abbas', fatherName: 'Alex', familyName: 'Skaiki', phone: '71 888 778' });
+    await createMember({ firstName: 'Abbas', fatherName: 'Al Hassan', familyName: 'Johnson', phone: '71 888 779' });
+  });
+
+  it('rejects differently formatted duplicate phones in both creation flows', async () => {
+    await createMember({ phone: '71 234 567' });
+    for (const endpoint of ['/admin/members', '/auth/signup']) {
+      const conflict = await asAdmin('post', endpoint).send({ firstName: 'Sara', fatherName: 'Ali', familyName: 'Salem', phone: '+961 (71) 234-567', password: 'MemberPass!23', confirmPassword: 'MemberPass!23' }).expect(409);
+      expect(conflict.body.error.code).toBe('PHONE_ALREADY_USED');
+    }
+  });
+
+  it('checks uniqueness on edits, excludes the current member and derives the updated name', async () => {
+    const first = await createMember();
+    const second = await createMember({ firstName: 'Sara', fatherName: 'Ali', familyName: 'Salem', phone: '71 888 777' });
+    await asAdmin('patch', '/admin/members/' + first.id).send({ firstName: ' Layla ', fatherName: 'Ahmad', familyName: 'Haddad', phone: '+961 70 123 456' }).expect(200);
+    const nameConflict = await asAdmin('patch', '/admin/members/' + second.id).send({ firstName: 'layla', fatherName: 'AHMAD', familyName: 'haddad' }).expect(409);
+    expect(nameConflict.body.error.code).toBe('MEMBER_NAME_ALREADY_USED');
+    const phoneConflict = await asAdmin('patch', '/admin/members/' + second.id).send({ phone: '70 123 456' }).expect(409);
+    expect(phoneConflict.body.error.code).toBe('PHONE_ALREADY_USED');
+    const changed = await asAdmin('patch', '/admin/members/' + second.id).send({ fatherName: 'Omar' }).expect(200);
+    expect(changed.body.displayName).toBe('Sara Omar Salem');
+  });
+
+  it('applies the same identity rules to member profile changes', async () => {
+    await createMember();
+    await createMember({ firstName: 'Sara', fatherName: 'Ali', familyName: 'Salem', phone: '71 888 777' });
+    const login = await request(ctx.app.getHttpServer()).post(API + '/auth/login').set(CSRF_HEADERS).send({ identifier: '71 888 777', password: 'MemberPass!23' }).expect(200);
+    const edit = (input: object) => request(ctx.app.getHttpServer()).post(API + '/me/profile').set(CSRF_HEADERS).set('Cookie', login.headers['set-cookie'] as unknown as string[]).send(input);
+    expect((await edit({ firstName: 'Layla', fatherName: 'Ahmad', familyName: 'Haddad' }).expect(409)).body.error.code).toBe('MEMBER_NAME_ALREADY_USED');
+    expect((await edit({ phone: '70 123 456' }).expect(409)).body.error.code).toBe('PHONE_ALREADY_USED');
+    await edit({ phone: '71 888 777', fatherName: 'Omar', email: '' }).expect(201);
+  });
+
+  it('enforces name uniqueness in the database under concurrent creation', async () => {
+    const input = { firstName: 'Sara', fatherName: 'Ali', familyName: 'Salem', password: 'MemberPass!23', confirmPassword: 'MemberPass!23' };
+    const responses = await Promise.all(['71 111 222', '71 333 444'].map(phone => asAdmin('post', '/admin/members').send({ ...input, phone })));
+    expect(responses.map(r => r.status).sort()).toEqual([201, 409]);
+    expect(responses.find(r => r.status === 409)?.body.error.code).toBe('MEMBER_NAME_ALREADY_USED');
+  });
 
   /* ====================================================================== */
   /* Admin sign-in                                                           */
@@ -242,10 +307,10 @@ describe('admin portal endpoints (integration)', () => {
   it('pages member account statuses and normalized names/phones without truncating the total', async () => {
     const ids: string[] = [];
     for (let index = 0; index < 13; index += 1) {
-      ids.push((await createMember({ displayName: `Sara ${index}`, firstName: 'Sara', familyName: `Family${index}`, phone: `+96171000${String(index).padStart(3, '0')}` })).id);
+      ids.push((await createMember({ firstName: 'Sara', familyName: `Family${String.fromCharCode(65 + index)}`, phone: `+96171000${String(index).padStart(3, '0')}` })).id);
     }
     await asAdmin('patch', `/admin/members/${ids[12]}/status`).send({ status: 'SUSPENDED' }).expect(204);
-    const archived = await createMember({ displayName: 'سارة أحمد', firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد', phone: '+96172000111' });
+    const archived = await createMember({ firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد', phone: '+96172000111' });
     await asAdmin('patch', `/admin/members/${archived.id}/status`).send({ status: 'ARCHIVED' }).expect(204);
     const first = await asAdmin('get', '/admin/members').query({ status: 'active', q: '  sArA\t ' }).expect(200);
     const second = await asAdmin('get', '/admin/members').query({ status: 'ACTIVE', q: 'Sara', page: 2 }).expect(200);
@@ -268,7 +333,7 @@ describe('admin portal endpoints (integration)', () => {
     const ids: string[] = [];
     let firstMemberId = '';
     for (let index = 0; index < 13; index += 1) {
-      const member = await createMember({ displayName: `Sara ${index}`, phone: `+96173000${String(index).padStart(3, '0')}` });
+      const member = await createMember({ firstName: 'Sara', familyName: `Family${String.fromCharCode(65 + index)}`, phone: `+96173000${String(index).padStart(3, '0')}` });
       if (index === 0) firstMemberId = member.id;
       const bought = await asAdmin('post', '/admin/subscriptions').send({ memberId: member.id, planId, method: 'CASH' }).expect(201);
       ids.push(bought.body.id);
@@ -295,8 +360,10 @@ describe('admin portal endpoints (integration)', () => {
   });
 
   it.each(['%', '_', '\\'])('searches literal %s in member and membership names without wildcard matches', async (literal) => {
-    const match = await createMember({ displayName: `Sara ${literal} Club`, phone: '+96174000111' });
-    const other = await createMember({ displayName: 'Sara Other Club', phone: '+96174000222' });
+    const match = await createMember({ firstName: 'Sara', familyName: 'Club', phone: '+96174000111' });
+    const other = await createMember({ firstName: 'Sara', fatherName: 'Other', familyName: 'Club', phone: '+96174000222' });
+    // Artificial legacy data proves wildcard escaping independently of name validation.
+    await ctx.prisma.orm.public.Users.where({ id: match.userId }).update({ displayName: asVarchar<160>(`Sara ${literal} Club`) });
     await asAdmin('post', '/admin/subscriptions').send({ memberId: match.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
     await asAdmin('post', '/admin/subscriptions').send({ memberId: other.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
     for (const endpoint of ['members', 'subscriptions']) {
@@ -308,7 +375,7 @@ describe('admin portal endpoints (integration)', () => {
   });
 
   it('matches membership names stored as separate Arabic name parts and validates list filters', async () => {
-    const member = await createMember({ displayName: undefined, firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد' });
+    const member = await createMember({ firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد' });
     await asAdmin('post', '/admin/subscriptions').send({ memberId: member.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
     const response = await asAdmin('get', '/admin/subscriptions').query({ q: ' سارة\t أحمد ' }).expect(200);
     expect(response.body.total).toBe(1);
@@ -336,7 +403,7 @@ describe('admin portal endpoints (integration)', () => {
     const row = (list.body.items as { memberName: string; priceAtPurchaseMinor: string; currencyExponent: number }[])[0]!;
     // The member's name travels with the row, so the list needs no second
     // request per line.
-    expect(row.memberName).toBe('Layla Haddad');
+    expect(row.memberName).toBe('Layla Ahmad Haddad');
     // 400,000 LBP, in pounds, at the exponent the response itself carries.
     expect(row.priceAtPurchaseMinor).toBe('400000');
     expect(row.currencyExponent).toBe(0);
@@ -416,16 +483,15 @@ describe('admin portal endpoints (integration)', () => {
     const member = await createMember();
 
     const updated = await asAdmin('patch', `/admin/members/${member.id}`).send({
-      displayName: 'Layla Haddad',
       firstName: 'Layla',
-      fatherName: '',
+      fatherName: 'Ahmad',
       familyName: 'Haddad',
       phone: '+961 71 999 888',
     });
     expect(updated.status).toBe(200);
 
     const user = (await ctx.prisma.orm.public.Users.first({ id: member.userId }))!;
-    expect(user.phone).toBe('+961 71 999 888');
+    expect(user.phone).toBe('+96171999888');
     // The normalised column is what sign-in looks an account up by. A change
     // that updated only `phone` would strand her.
     expect(user.phoneNormalized).not.toBe('+96170123456');
@@ -434,7 +500,7 @@ describe('admin portal endpoints (integration)', () => {
 
   it('refuses a phone another account already holds', async () => {
     await createMember();
-    const second = await createMember({ phone: '+96170333444', displayName: 'Nadia Salem' });
+    const second = await createMember({ phone: '+96170333444', firstName: 'Nadia', familyName: 'Salem' });
 
     const clash = await asAdmin('patch', `/admin/members/${second.id}`).send({
       phone: '+96170123456',
@@ -463,13 +529,12 @@ describe('admin portal endpoints (integration)', () => {
     expect(row.birthDate).toBeNull();
   });
 
-  it('keeps the exact name string the desk typed, including a one-word name', async () => {
+  it('derives the display name from all three stored name parts', async () => {
     // The columns hold parts, but the desk types one string. A name that does
     // not split must not come back mangled.
     const created = await createMember({
-      displayName: 'Madonna',
       firstName: 'Madonna',
-      fatherName: '',
+      fatherName: 'Ahmad',
       familyName: 'Madonna',
       phone: '+96170555666',
     });
@@ -478,7 +543,7 @@ describe('admin portal endpoints (integration)', () => {
     const row = (list.body.items as { id: string; displayName: string }[]).find(
       (item) => item.id === created.id,
     );
-    expect(row?.displayName).toBe('Madonna');
+    expect(row?.displayName).toBe('Madonna Ahmad Madonna');
   });
 
   it('leaves the fields a partial correction did not mention', async () => {

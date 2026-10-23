@@ -24,7 +24,7 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'c727b0c7586bef387e5a596d7ce8266d5c2a8a87f21fa11b2718c6c51aae0e5f'>;
+  StorageHashBase<'086e080b8c774514bfa32dc85dbf48b05350fd61418037d77b711887c3d21ca7'>;
 export type ExecutionHash =
   ExecutionHashBase<'40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd'>;
 export type ProfileHash =
@@ -6052,6 +6052,12 @@ type ContractBase = Omit<
                   readonly name: 'users_family_name_first_name_idx';
                   readonly columns: readonly ['family_name', 'first_name'];
                   readonly unique: false;
+                },
+                {
+                  readonly name: 'users_member_name_key';
+                  readonly expression: "lower(btrim(regexp_replace(first_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(father_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(family_name::text, '\\s+'::text, ' '::text, 'g'::text)))";
+                  readonly where: '(role = \'MEMBER\'::"UserRole")';
+                  readonly unique: true;
                 },
                 {
                   readonly name: 'users_name_trgm_idx';

@@ -8,8 +8,22 @@ const PHONE_STRICT = /^\+?\d{7,15}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export function normalizePhone(raw: string): string | null {
-  const stripped = raw.replace(/[\s()\-.]/g, '');
-  return PHONE_STRICT.test(stripped) ? stripped : null;
+  let stripped = raw.replace(/[\s()\-.]/g, '');
+  if (stripped.startsWith('00')) stripped = `+${stripped.slice(2)}`;
+  if (!PHONE_STRICT.test(stripped)) return null;
+  // Lebanese local numbers (including the landline's trunk zero) have one
+  // international spelling. Other international numbers retain their country code.
+  if (/^0\d{8}$/.test(stripped)) return `+961${stripped.slice(1)}`;
+  if (/^\d{7,8}$/.test(stripped)) return `+961${stripped.replace(/^0/, '')}`;
+  if (/^961\d{7,8}$/.test(stripped)) stripped = `+${stripped}`;
+  if (/^\+9610\d{7}$/.test(stripped)) stripped = `+961${stripped.slice(5)}`;
+  return stripped.startsWith('+') ? stripped : `+${stripped}`;
+}
+
+export const MEMBER_NAME = /^\p{L}[\p{L}\p{M}'’\-. ]*$/u;
+
+export function normalizeName(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ');
 }
 
 export function normalizeEmail(raw: string): string {

@@ -9902,6 +9902,12 @@
                   "unique": false
                 },
                 {
+                  "expression": "lower(btrim(regexp_replace(first_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(father_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(family_name::text, '\\s+'::text, ' '::text, 'g'::text)))",
+                  "name": "users_member_name_key",
+                  "unique": true,
+                  "where": "(role = 'MEMBER'::\"UserRole\")"
+                },
+                {
                   "expression": "lower((((first_name::text || ' '::text) || father_name::text) || ' '::text) || family_name::text)",
                   "name": "users_name_trgm_idx",
                   "type": "gin",
@@ -10506,7 +10512,7 @@
         "kind": "postgres-schema"
       }
     },
-    "storageHash": "c727b0c7586bef387e5a596d7ce8266d5c2a8a87f21fa11b2718c6c51aae0e5f"
+    "storageHash": "086e080b8c774514bfa32dc85dbf48b05350fd61418037d77b711887c3d21ca7"
   },
   "execution": {
     "executionHash": "40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd",

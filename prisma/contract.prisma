@@ -81,6 +81,7 @@ namespace public {
     @@index([familyName, firstName], map: "users_family_name_first_name_idx")
     @@index(expression: "lower((((first_name::text || ' '::text) || father_name::text) || ' '::text) || family_name::text)", map: "users_name_trgm_idx", type: "gin")
     @@index([phoneNormalized], map: "users_phone_normalized_key", unique: true)
+    @@index(expression: "lower(btrim(regexp_replace(first_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(father_name::text, '\\s+'::text, ' '::text, 'g'::text))), lower(btrim(regexp_replace(family_name::text, '\\s+'::text, ' '::text, 'g'::text)))", map: "users_member_name_key", where: "(role = 'MEMBER'::\"UserRole\")", unique: true)
     @@index([phoneNormalized], map: "users_phone_normalized_prefix_idx")
     @@index([role, status], map: "users_role_status_idx")
     @@map("users")

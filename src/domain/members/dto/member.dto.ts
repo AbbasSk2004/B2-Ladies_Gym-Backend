@@ -1,6 +1,9 @@
+import { SignUpDto } from '../../identity/dto/auth.dto';
+import { MEMBER_NAME } from '../../../core/util/normalize';
 import { Transform } from 'class-transformer';
 import {
   IsIn,
+  IsEmail,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -11,6 +14,7 @@ import {
   MaxLength,
   Min,
   Max,
+  ValidateIf,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaginationQuery } from '../../../core/http/pagination';
@@ -28,49 +32,19 @@ export class AdminMemberQueryDto extends PaginationQuery {
   status?: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
 }
 
-export class CreateMemberDto {
-  /**
-   * How the desk writes her name, in one string.
-   *
-   * The columns hold three parts, because a member's family name is something
-   * the gym actually uses. The desk's form types one name, and splitting it here
-   * would lose the difference between "Layla Haddad" and "Layla Al Haddad". So
-   * the exact string is stored as the display name — which is what every screen
-   * shows — and the parts are a best-effort index built from it.
-   *
-   * Optional: a caller that knows the parts may send them and leave this out.
-   */
+export class CreateMemberDto extends SignUpDto {
   @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(160)
-  displayName?: string;
-
-  @Transform(trim)
-  @IsString()
-  @Length(2, 80)
-  firstName!: string;
-
-  @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(80)
-  fatherName?: string;
-
-  @Transform(trim)
-  @IsString()
-  @Length(2, 80)
-  familyName!: string;
-
-  @Transform(trim)
-  @IsString()
-  @Matches(/^[+]?[\d\s()\-.]{6,20}$/, { message: 'isPhone' })
-  phone!: string;
-
+  @Type(() => Number)
+  @IsInt()
+  @Min(1900)
+  @Max(2100)
+  birthYear?: number;
   @IsOptional()
   @Transform(trim)
   @IsString()
   @MaxLength(254)
+  @ValidateIf((_, value) => value !== '')
+  @IsEmail({}, { message: 'isEmail' })
   email?: string;
 
   @IsOptional()
@@ -116,18 +90,6 @@ export class SetMemberStatusDto {
  * writing a year clears any date that was there.
  */
 export class UpdateMemberDto {
-  /**
-   * The desk's exact name string. See `CreateMemberDto.displayName`.
-   *
-   * When this is sent the parts below are ignored for DISPLAY and kept only as a
-   * search index, so correcting a name never re-splits it.
-   */
-  @IsOptional()
-  @Transform(trim)
-  @IsString()
-  @MaxLength(160)
-  displayName?: string;
-
   @IsOptional()
   @Transform(trim)
   @IsString()
@@ -137,7 +99,8 @@ export class UpdateMemberDto {
   @IsOptional()
   @Transform(trim)
   @IsString()
-  @MaxLength(80)
+  @Length(1, 80)
+  @Matches(MEMBER_NAME, { message: 'isName' })
   fatherName?: string;
 
   @IsOptional()
@@ -161,6 +124,8 @@ export class UpdateMemberDto {
   @Transform(trim)
   @IsString()
   @MaxLength(254)
+  @ValidateIf((_, value) => value !== '')
+  @IsEmail({}, { message: 'isEmail' })
   email?: string;
 
   @IsOptional()
@@ -186,7 +151,13 @@ export class UpdateMemberDto {
   @IsInt()
   @Min(1900)
   @Max(2100)
-  birthYear?: number;
+  birthYear?: number | null;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'isDate' })
+  birthDate?: string | null;
 }
 
 export class RequestMembershipDto {

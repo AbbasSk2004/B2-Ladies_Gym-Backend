@@ -223,34 +223,35 @@ carried over. There is no role matrix and no staff management.
 The audit found two disjoint member models. This schema makes `users` the anchor
 for every person and `members` a strict 1:1 extension of a `MEMBER` user.
 
-A desk-created walk-in gets a `users` row and a `members` row but **no
-`credentials` row**. That absence is precisely what "she has not signed up online
-yet" means. When she signs up, the credential is created against the existing
-user row.
+A member created by the desk gets a `users` row, a `members` row and an Argon2id
+`credentials` row in one transaction, through the same account service as portal
+signup. The desk supplies the password; creation never issues a member session
+or changes the administrator's session. `hasLogin: false` identifies legacy
+records only.
 
 The brief asked whether a nullable `userId` is needed during the transition. It
 is not, and a nullable FK is exactly what would permit the duplicate identities
 the brief forbids. This is a deliberate deviation, recorded here.
 
-### Auto-link on phone match — accepted risk
+### Member identity uniqueness
 
-**As instructed**, a signup whose phone matches an existing credential-less
-member links to that member rather than creating a second identity.
+Signup, admin creation, admin edits and member profile edits share normalization
+and uniqueness checks. Name parts are trimmed, internal whitespace is collapsed,
+and the display name is derived from all three parts. `users_member_name_key`
+enforces the case-insensitive three-part tuple for all MEMBER accounts, including
+archived accounts. `users_phone_normalized_key` enforces canonical phone identity;
+`71 234 567`, `0096171234567` and `+96171234567` identify the same number.
 
-The consequence, stated plainly: for any desk-created member who has not yet
-created an online account, **knowledge of her phone number is sufficient to claim
-her record** and see her weight history, payments and attendance. The unique
-index on `phone_normalized` makes the claim one-shot, so the window is limited to
-members who have never signed up.
+Conflicts return HTTP 409 with `MEMBER_NAME_ALREADY_USED` or `PHONE_ALREADY_USED`.
+Signup never claims an existing account by phone, including legacy records.
 
-Three mitigations are implemented, none of which change the decision:
-
-1. The link writes an `MEMBER_ACCOUNT_LINKED` audit entry.
-2. The admin member view shows that an online account has claimed the record.
-3. `MEMBER_ACCOUNT_UNLINKED` exists, so the desk can reverse a claim and restore
-   the pre-link state.
-
-Phone verification (OTP) would close this properly. It was declined for now.
+`npx tsx scripts/member-identity-maintenance.ts` audits local duplicates.
+`--production` audits production read-only. `--apply` is restricted to the local
+`ladies_gym` database: it saves an ignored backup under `.member-backups/`, merges
+duplicates and relinks history in one transaction. Conflicting history constraints
+abort the transaction. The retained account keeps its password and phone, and the
+former phone is recorded in its staff note. Unknown name parts are reported for
+staff correction. Apply the Prisma contract migration after cleanup.
 
 ### Account status lives on `users` only
 

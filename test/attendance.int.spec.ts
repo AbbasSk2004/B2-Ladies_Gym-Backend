@@ -87,7 +87,7 @@ describe('attendance & lockers (integration)', () => {
       role: 'MEMBER',
       status,
       firstName: asVarchar<80>('Rita'),
-      fatherName: asVarchar<80>('Elias'),
+      fatherName: asVarchar<80>(`Elias ${phone.replace(/\D/g, '').replace(/\d/g, digit => String.fromCharCode(65 + Number(digit)))}`),
       familyName: asVarchar<80>('Khoury'),
       displayName: asVarchar<160>('Rita Khoury'),
       phone: asVarchar<32>(phone),

@@ -14,6 +14,7 @@ import { ErrorCode } from './error-codes';
 export const DbConstraint = {
   /* ---- users ---- */
   USERS_PHONE_NORMALIZED_KEY: 'users_phone_normalized_key',
+  USERS_MEMBER_NAME_KEY: 'users_member_name_key',
   USERS_EMAIL_NORMALIZED_KEY: 'users_email_normalized_key',
 
   /* ---- lockers ---- */
@@ -64,6 +65,7 @@ export type DbConstraint = (typeof DbConstraint)[keyof typeof DbConstraint];
  */
 export const CONSTRAINT_TO_ERROR: Record<string, ErrorCode> = {
   [DbConstraint.USERS_PHONE_NORMALIZED_KEY]: ErrorCode.PHONE_ALREADY_USED,
+  [DbConstraint.USERS_MEMBER_NAME_KEY]: ErrorCode.MEMBER_NAME_ALREADY_USED,
   [DbConstraint.USERS_EMAIL_NORMALIZED_KEY]: ErrorCode.EMAIL_ALREADY_USED,
   [DbConstraint.LOCKERS_LABEL_KEY]: ErrorCode.CONFLICT,
   [DbConstraint.LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY]: ErrorCode.LOCKER_NOT_AVAILABLE,
@@ -89,6 +91,7 @@ export const CONSTRAINT_TO_ERROR: Record<string, ErrorCode> = {
  */
 export const CONSTRAINT_MESSAGE: Partial<Record<DbConstraint, string>> = {
   [DbConstraint.USERS_PHONE_NORMALIZED_KEY]: 'That phone number is already registered',
+  [DbConstraint.USERS_MEMBER_NAME_KEY]: 'That first name, father’s name and family name are already registered',
   [DbConstraint.USERS_EMAIL_NORMALIZED_KEY]: 'That email address is already registered',
   [DbConstraint.LOCKER_ASSIGNMENTS_ONE_OPEN_PER_KEY]: 'That locker key is already with a member',
   [DbConstraint.LOCKERS_LABEL_KEY]: 'That locker key label is already in use',
