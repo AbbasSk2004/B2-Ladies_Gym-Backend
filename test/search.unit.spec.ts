@@ -6,6 +6,8 @@ import { normalizeSearch } from '../src/core/util/normalize';
 import { db } from '../src/core/prisma/db';
 import { PrismaService } from '../src/core/prisma/prisma.service';
 import { MembersService } from '../src/domain/members/members.service';
+import { MembershipsService } from '../src/domain/memberships/memberships.service';
+import { AdminMemberQueryDto, AdminSubscriptionQueryDto } from '../src/domain/members/dto/member.dto';
 import { PaymentsService } from '../src/domain/payments/payments.service';
 import { AuditService } from '../src/core/audit/audit.service';
 import { PaymentEvents } from '../src/domain/payments/payment-events';
@@ -17,6 +19,17 @@ afterEach(() => {
 });
 
 describe('search normalization and bounds', () => {
+  it('normalizes member and subscription filters and rejects unsupported statuses and plans', async () => {
+    for (const Dto of [AdminMemberQueryDto, AdminSubscriptionQueryDto]) {
+      const query = plainToInstance<PaginationQuery, object>(Dto, { status: ' active ', q: '  سارة\t أحمد ', page: '2' });
+      expect(query).toMatchObject({ status: 'ACTIVE', q: 'سارة أحمد', page: 2 });
+      expect(await validate(query)).toHaveLength(0);
+      for (const input of [{ status: 'UNKNOWN' }, { page: 0 }, { pageSize: 101 }, { q: 'x'.repeat(121) }]) {
+        expect(await validate(plainToInstance<PaginationQuery, object>(Dto, input))).not.toHaveLength(0);
+      }
+    }
+    expect(await validate(plainToInstance(AdminSubscriptionQueryDto, { planId: 'invalid' }))).not.toHaveLength(0);
+  });
   it.each([undefined, null, '', ' \t\n '])('omits empty search %s', (value) => {
     expect(normalizeSearch(value)).toBeUndefined();
   });
@@ -72,6 +85,7 @@ function searchHarness() {
   return {
     plans,
     members: new MembersService(prisma, {} as never),
+    memberships: new MembershipsService(prisma, {} as never, {} as never, {} as never, {} as never, {} as never),
     payments: new PaymentsService(prisma, new AuditService(prisma), new PaymentEvents()),
     lockers: new LockersService(prisma, {} as never, new AuditService(prisma)),
   };
@@ -114,19 +128,40 @@ describe('database search filters', () => {
 
   it('keeps member candidates in PostgreSQL and counts beyond 500 matches', async () => {
     const harness = searchHarness();
-    const page = await harness.members.list({ page: 7, pageSize: 1000, skip: 0, q: '  Sara\t 50%_  ' });
+    const page = await harness.members.list({ page: 7, pageSize: 1000, q: '  Sara\t 50%_  ' });
     expect(page).toMatchObject({ page: 7, pageSize: 100, total: 601, hasMore: true });
     expect(harness.plans).toHaveLength(2);
     expect(harness.plans.find((plan) => plan.ast.limit)?.ast).toMatchObject({ limit: 100, offset: 600 });
     for (const plan of harness.plans) {
       const ast = JSON.stringify(plan.ast);
       expect(ast).toContain('phone_normalized');
-      expect(ast).toContain('SELECT u.id');
+      expect(ast).toContain('SELECT m.id');
       expect(ast).not.toContain('LIMIT 500');
       expect(plan.sql).toContain('IN (');
-      expect(plan.sql).toContain('SELECT u.id');
+      expect(plan.sql).toContain('SELECT m.id');
       expect(plan.sql).not.toContain('LIMIT 500');
       expect(plan.params).toContain('Sara 50\\%\\_');
+    }
+  });
+
+  it('defaults members to ten rows and applies account status to both the page and count', async () => {
+    const harness = searchHarness();
+    expect(await harness.members.list({ status: 'ACTIVE', page: 2 })).toMatchObject({ page: 2, pageSize: 10, total: 601 });
+    expect(harness.plans.find((plan) => plan.ast.limit)?.ast).toMatchObject({ limit: 10, offset: 10 });
+    for (const plan of harness.plans) expect(plan.params).toContain('ACTIVE');
+  });
+
+  it('combines subscription name, status and plan before paging and counting', async () => {
+    const harness = searchHarness();
+    const planId = '00000000-0000-4000-8000-000000000001';
+    await harness.memberships.listAll({ page: 2, pageSize: 10, skip: 10, status: 'ACTIVE', planId, q: ' Sara\t 50%_\\ ' });
+    expect(harness.plans.find((plan) => plan.ast.limit)?.ast).toMatchObject({ limit: 10, offset: 10 });
+    for (const plan of harness.plans) {
+      expect(plan.params).toContain('ACTIVE');
+      expect(plan.params).toContain(planId);
+      expect(plan.params).toContain('Sara 50\\%\\_\\\\');
+      expect(plan.params).toContain(false); // Phone matching is disabled on memberships.
+      expect(plan.sql).toContain('IN (');
     }
   });
 

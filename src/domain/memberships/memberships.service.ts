@@ -12,6 +12,7 @@ import type { InputJsonValue, MembershipStatus, PaymentMethod } from '../../core
 import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import { toIso } from '../../core/util/dates';
 import { CatalogService } from '../catalog/catalog.service';
+import { matchingMemberIds } from '../members/member-search';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
 import { PaymentsService } from '../payments/payments.service';
@@ -318,6 +319,8 @@ export class MembershipsService implements OnModuleInit {
     skip: number;
     status?: MembershipStatus;
     memberId?: string;
+    planId?: string;
+    q?: string;
   }): Promise<Page<AdminSubscriptionView>> {
     const status = query.status;
     const memberId = query.memberId;
@@ -328,6 +331,16 @@ export class MembershipsService implements OnModuleInit {
     }
     if (memberId) {
       scoped = scoped.where((subscription) => subscription.memberId.eq(memberId));
+    }
+    if (query.planId) {
+      scoped = scoped.where((subscription) => subscription.planId.eq(query.planId!));
+    }
+    const matching = matchingMemberIds(this.prisma, query.q);
+    if (matching) {
+      scoped = scoped.where((subscription) =>
+        this.prisma.raw.sql`${subscription.memberId} IN (${matching})`
+          .returns('pg/bool@1').buildAst(),
+      );
     }
 
     const [rows, counted] = await Promise.all([
@@ -341,7 +354,7 @@ export class MembershipsService implements OnModuleInit {
             user.select('displayName', 'firstName', 'fatherName', 'familyName'),
           ),
         )
-        .orderBy((subscription) => subscription.requestedAt.desc())
+        .orderBy([(subscription) => subscription.requestedAt.desc(), (subscription) => subscription.id.asc()])
         .offset(query.skip)
         .limit(query.pageSize)
         .all(),

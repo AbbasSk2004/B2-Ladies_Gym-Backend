@@ -18,6 +18,16 @@ import { PaginationQuery } from '../../../core/http/pagination';
 const trim = ({ value }: { value: unknown }): unknown =>
   typeof value === 'string' ? value.trim() : value;
 
+const uppercase = ({ value }: { value: unknown }): unknown =>
+  typeof value === 'string' ? value.trim().toUpperCase() : value;
+
+export class AdminMemberQueryDto extends PaginationQuery {
+  @IsOptional()
+  @Transform(uppercase)
+  @IsIn(['ACTIVE', 'SUSPENDED', 'ARCHIVED'], { message: 'isIn' })
+  status?: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
+}
+
 export class CreateMemberDto {
   /**
    * How the desk writes her name, in one string.
@@ -204,6 +214,7 @@ export class AdminCreateMembershipDto extends RequestMembershipDto {
  */
 export class AdminSubscriptionQueryDto extends PaginationQuery {
   @IsOptional()
+  @Transform(uppercase)
   @IsIn(['PENDING_PAYMENT', 'PENDING_APPROVAL', 'ACTIVE', 'EXPIRED', 'CANCELLED'], {
     message: 'isIn',
   })
@@ -212,4 +223,8 @@ export class AdminSubscriptionQueryDto extends PaginationQuery {
   @IsOptional()
   @IsUUID()
   memberId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  planId?: string;
 }

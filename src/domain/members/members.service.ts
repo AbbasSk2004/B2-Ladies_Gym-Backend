@@ -5,8 +5,9 @@ import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import { normalizePhone, normalizeSearch } from '../../core/util/normalize';
-import { escapeLikePattern } from '../../core/util/sql';
+import { normalizePhone } from '../../core/util/normalize';
+import { matchingMemberIds } from './member-search';
+import type { AdminMemberQueryDto } from './dto/member.dto';
 import { toIso } from '../../core/util/dates';
 import { resolvePage, type Page } from '../../core/http/pagination';
 import type { DbClient } from '../../core/prisma/db';
@@ -133,40 +134,19 @@ export class MembersService {
    * "Haddad"). Phone is matched on the normalised column by prefix — never
    * fuzzily, because a partial digit match returns the wrong member.
    */
-  async list(query: {
-    page: number;
-    pageSize: number;
-    skip: number;
-    q?: string;
-  }): Promise<Page<MemberView>> {
-    const { page, pageSize, skip } = resolvePage(query);
-    const term = normalizeSearch(query.q);
+  async list(query: AdminMemberQueryDto): Promise<Page<MemberView>> {
+    const { page, pageSize, skip } = resolvePage({ ...query, pageSize: query.pageSize ?? 10 });
     let members = this.prisma.orm.public.Members;
-
-    if (term) {
-      const digits = normalizePhone(term);
-      // Raw SQL, deliberately: the phone-prefix `LIKE` and the trigram name
-      // match are backed by hand-written indexes the contract cannot express, so
-      // the predicates must stay exactly as they are. The raw lane refuses a
-      // null interpolation, so the `IS NOT NULL` guard becomes a bound boolean.
-      //
-      // The term is escaped before interpolation: a literal `%`, `_`, or `\` in
-      // the search input must match that character, not act as a wildcard. The
-      // phone-normalized digits are numeric only, so they need no escaping.
-      const escapedTerm = escapeLikePattern(term);
-      const matchingUsers = this.prisma.raw.sql`
-        SELECT u.id
-        FROM users u
-        WHERE
-          lower(u.first_name || ' ' || u.father_name || ' ' || u.family_name)
-            LIKE '%' || lower(${escapedTerm}) || '%' ESCAPE '\'
-          OR (u.display_name IS NOT NULL AND lower(u.display_name) LIKE '%' || lower(${escapedTerm}) || '%' ESCAPE '\')
-          OR (${digits !== null} AND u.phone_normalized LIKE ${digits ?? ''} || '%')
-      `.returnsRow({ id: 'pg/uuid@1' });
-      // Keep matching IDs in PostgreSQL. The page and count share this scope,
-      // so results are not truncated by an intermediate candidate limit.
+    if (query.status) {
       members = members.where((member) =>
-        this.prisma.raw.sql`${member.userId} IN (${matchingUsers})`
+        this.prisma.raw.sql`${member.userId} IN (SELECT id FROM users WHERE status = ${query.status!})`
+          .returns('pg/bool@1').buildAst(),
+      );
+    }
+    const matching = matchingMemberIds(this.prisma, query.q, true);
+    if (matching) {
+      members = members.where((member) =>
+        this.prisma.raw.sql`${member.id} IN (${matching})`
           .returns('pg/bool@1')
           .buildAst(),
       );

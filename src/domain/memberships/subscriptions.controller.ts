@@ -122,13 +122,15 @@ export class AdminMembershipsController {
    */
   @Get('subscriptions')
   async list(@Query() query: AdminSubscriptionQueryDto): Promise<Page<AdminSubscriptionView>> {
-    const { page, pageSize, skip } = resolvePage(query);
+    const { page, pageSize, skip } = resolvePage({ ...query, pageSize: query.pageSize ?? 10 });
     return this.memberships.listAll({
       page,
       pageSize,
       skip,
       ...(query.status ? { status: query.status } : {}),
       ...(query.memberId ? { memberId: query.memberId } : {}),
+      ...(query.planId ? { planId: query.planId } : {}),
+      ...(query.q ? { q: query.q } : {}),
     });
   }
 

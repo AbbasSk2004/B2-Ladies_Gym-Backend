@@ -239,6 +239,87 @@ describe('admin portal endpoints (integration)', () => {
   /* Memberships                                                             */
   /* ====================================================================== */
 
+  it('pages member account statuses and normalized names/phones without truncating the total', async () => {
+    const ids: string[] = [];
+    for (let index = 0; index < 13; index += 1) {
+      ids.push((await createMember({ displayName: `Sara ${index}`, firstName: 'Sara', familyName: `Family${index}`, phone: `+96171000${String(index).padStart(3, '0')}` })).id);
+    }
+    await asAdmin('patch', `/admin/members/${ids[12]}/status`).send({ status: 'SUSPENDED' }).expect(204);
+    const archived = await createMember({ displayName: 'سارة أحمد', firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد', phone: '+96172000111' });
+    await asAdmin('patch', `/admin/members/${archived.id}/status`).send({ status: 'ARCHIVED' }).expect(204);
+    const first = await asAdmin('get', '/admin/members').query({ status: 'active', q: '  sArA\t ' }).expect(200);
+    const second = await asAdmin('get', '/admin/members').query({ status: 'ACTIVE', q: 'Sara', page: 2 }).expect(200);
+    expect(first.body).toMatchObject({ page: 1, pageSize: 10, total: 12, hasMore: true });
+    expect(first.body.items).toHaveLength(10);
+    expect(second.body.items).toHaveLength(2);
+    expect(new Set([...first.body.items, ...second.body.items].map((row: { id: string }) => row.id)).size).toBe(12);
+    const all = await asAdmin('get', '/admin/members').query({ pageSize: 100 }).expect(200);
+    expect(all.body.items).toHaveLength(14);
+    const suspended = await asAdmin('get', '/admin/members').query({ status: 'SUSPENDED' }).expect(200);
+    expect(suspended.body.items.map((row: { id: string }) => row.id)).toEqual([ids[12]]);
+    const arabic = await asAdmin('get', '/admin/members').query({ q: ' سارة\t أحمد ', status: 'ARCHIVED' }).expect(200);
+    expect(arabic.body.items.map((row: { id: string }) => row.id)).toEqual([archived.id]);
+    const phone = await asAdmin('get', '/admin/members').query({ q: '+961 (72) 000-111' }).expect(200);
+    expect(phone.body.items.map((row: { id: string }) => row.id)).toEqual([archived.id]);
+  });
+
+  it('combines membership name, status, plan and member filters before ten-row pagination', async () => {
+    const planId = CANONICAL_PLANS[0]!.id;
+    const ids: string[] = [];
+    let firstMemberId = '';
+    for (let index = 0; index < 13; index += 1) {
+      const member = await createMember({ displayName: `Sara ${index}`, phone: `+96173000${String(index).padStart(3, '0')}` });
+      if (index === 0) firstMemberId = member.id;
+      const bought = await asAdmin('post', '/admin/subscriptions').send({ memberId: member.id, planId, method: 'CASH' }).expect(201);
+      ids.push(bought.body.id);
+    }
+    const first = await asAdmin('get', '/admin/subscriptions').query({ status: 'pending_approval', planId, q: ' sArA\t ' }).expect(200);
+    const second = await asAdmin('get', '/admin/subscriptions').query({ status: 'PENDING_APPROVAL', planId, q: 'Sara', page: 2 }).expect(200);
+    expect(first.body).toMatchObject({ page: 1, pageSize: 10, total: 13, hasMore: true });
+    expect(first.body.items).toHaveLength(10);
+    expect(second.body.items).toHaveLength(3);
+    expect(new Set([...first.body.items, ...second.body.items].map((row: { id: string }) => row.id)).size).toBe(13);
+    const memberOnly = await asAdmin('get', '/admin/subscriptions').query({ memberId: firstMemberId }).expect(200);
+    expect(memberOnly.body.items.map((row: { id: string }) => row.id)).toEqual([ids[0]]);
+    const otherPlan = await asAdmin('get', '/admin/subscriptions').query({ planId: CANONICAL_PLANS[1]!.id }).expect(200);
+    expect(otherPlan.body.total).toBe(0);
+    const payment = first.body.items[0].paymentId;
+    await asAdmin('post', `/admin/payments/${payment}/cash-confirm`).expect(204);
+    const active = await asAdmin('get', '/admin/subscriptions').query({ status: 'ACTIVE', q: 'Sara', planId }).expect(200);
+    expect(active.body.total).toBe(1);
+    await asAdmin('post', `/admin/subscriptions/${active.body.items[0].id}/cancel`).expect(204);
+    const cancelled = await asAdmin('get', '/admin/subscriptions').query({ status: 'CANCELLED', q: 'Sara', planId }).expect(200);
+    expect(cancelled.body.total).toBe(1);
+    const pending = await asAdmin('get', '/admin/subscriptions').query({ status: 'PENDING_APPROVAL', q: 'Sara', page: 2 }).expect(200);
+    expect(pending.body).toMatchObject({ total: 12, pageSize: 10 });
+  });
+
+  it.each(['%', '_', '\\'])('searches literal %s in member and membership names without wildcard matches', async (literal) => {
+    const match = await createMember({ displayName: `Sara ${literal} Club`, phone: '+96174000111' });
+    const other = await createMember({ displayName: 'Sara Other Club', phone: '+96174000222' });
+    await asAdmin('post', '/admin/subscriptions').send({ memberId: match.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
+    await asAdmin('post', '/admin/subscriptions').send({ memberId: other.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
+    for (const endpoint of ['members', 'subscriptions']) {
+      const response = await asAdmin('get', `/admin/${endpoint}`).query({ q: literal }).expect(200);
+      expect(response.body.total).toBe(1);
+    }
+    const phoneOnly = await asAdmin('get', '/admin/subscriptions').query({ q: '+96174000111' }).expect(200);
+    expect(phoneOnly.body.total).toBe(0);
+  });
+
+  it('matches membership names stored as separate Arabic name parts and validates list filters', async () => {
+    const member = await createMember({ displayName: undefined, firstName: 'سارة', fatherName: 'أحمد', familyName: 'حداد' });
+    await asAdmin('post', '/admin/subscriptions').send({ memberId: member.id, planId: CANONICAL_PLANS[0]!.id, method: 'CASH' }).expect(201);
+    const response = await asAdmin('get', '/admin/subscriptions').query({ q: ' سارة\t أحمد ' }).expect(200);
+    expect(response.body.total).toBe(1);
+    for (const endpoint of ['members', 'subscriptions']) {
+      for (const query of [{ status: 'UNKNOWN' }, { page: 0 }, { pageSize: 101 }, { q: 'x'.repeat(121) }]) {
+        await asAdmin('get', `/admin/${endpoint}`).query(query).expect(422);
+      }
+    }
+    await asAdmin('get', '/admin/subscriptions').query({ planId: 'invalid' }).expect(422);
+  });
+
   it('lists every subscription with whose it is, and filters by status', async () => {
     const member = await createMember();
     const bought = await asAdmin('post', '/admin/subscriptions').send({

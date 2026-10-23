@@ -2,10 +2,9 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Patc
 import type { Request } from 'express';
 import { Audience, CurrentUser, Roles } from '../../core/auth/auth.decorators';
 import type { SessionUser } from '../../core/auth/session.service';
-import { resolvePage, type Page } from '../../core/http/pagination';
-import { PaginationQuery } from '../../core/http/pagination';
+import type { Page } from '../../core/http/pagination';
 import { MembersService, type MemberDetailView, type MemberView } from './members.service';
-import { CreateMemberDto, SetMemberStatusDto, UpdateMemberDto } from './dto/member.dto';
+import { AdminMemberQueryDto, CreateMemberDto, SetMemberStatusDto, UpdateMemberDto } from './dto/member.dto';
 
 function actorFrom(user: SessionUser, req: Request) {
   return {
@@ -23,9 +22,8 @@ export class MembersController {
   constructor(private readonly members: MembersService) {}
 
   @Get()
-  async list(@Query() query: PaginationQuery): Promise<Page<MemberView>> {
-    const { page, pageSize, skip } = resolvePage(query);
-    return this.members.list({ page, pageSize, skip, ...(query.q ? { q: query.q } : {}) });
+  async list(@Query() query: AdminMemberQueryDto): Promise<Page<MemberView>> {
+    return this.members.list(query);
   }
 
   @Get(':id')
