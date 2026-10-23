@@ -180,6 +180,16 @@
                   "kind": "scalar"
                 }
               },
+              "lockerKeyLabelSnapshot": {
+                "nullable": true,
+                "type": {
+                  "codecId": "sql/varchar@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "length": 32
+                  }
+                }
+              },
               "memberId": {
                 "nullable": false,
                 "type": {
@@ -187,7 +197,28 @@
                   "kind": "scalar"
                 }
               },
+              "planId": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "planNameSnapshot": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/jsonb@1",
+                  "kind": "scalar"
+                }
+              },
               "recordedById": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "subscriptionId": {
                 "nullable": true,
                 "type": {
                   "codecId": "pg/uuid@1",
@@ -243,6 +274,22 @@
                   "namespace": "public"
                 }
               },
+              "plan": {
+                "cardinality": "N:1",
+                "nullable": true,
+                "on": {
+                  "localFields": [
+                    "planId"
+                  ],
+                  "targetFields": [
+                    "id"
+                  ]
+                },
+                "to": {
+                  "model": "MembershipPlans",
+                  "namespace": "public"
+                }
+              },
               "recordedBy": {
                 "cardinality": "N:1",
                 "nullable": true,
@@ -256,6 +303,22 @@
                 },
                 "to": {
                   "model": "Users",
+                  "namespace": "public"
+                }
+              },
+              "subscription": {
+                "cardinality": "N:1",
+                "nullable": true,
+                "on": {
+                  "localFields": [
+                    "subscriptionId"
+                  ],
+                  "targetFields": [
+                    "id"
+                  ]
+                },
+                "to": {
+                  "model": "Subscriptions",
                   "namespace": "public"
                 }
               }
@@ -277,11 +340,23 @@
                 "id": {
                   "column": "id"
                 },
+                "lockerKeyLabelSnapshot": {
+                  "column": "locker_key_label_snapshot"
+                },
                 "memberId": {
                   "column": "member_id"
                 },
+                "planId": {
+                  "column": "plan_id"
+                },
+                "planNameSnapshot": {
+                  "column": "plan_name_snapshot"
+                },
                 "recordedById": {
                   "column": "recorded_by_id"
+                },
+                "subscriptionId": {
+                  "column": "subscription_id"
                 }
               },
               "namespaceId": "public",
@@ -2271,6 +2346,21 @@
               }
             },
             "relations": {
+              "attendances": {
+                "cardinality": "1:N",
+                "on": {
+                  "localFields": [
+                    "id"
+                  ],
+                  "targetFields": [
+                    "planId"
+                  ]
+                },
+                "to": {
+                  "model": "Attendance",
+                  "namespace": "public"
+                }
+              },
               "currencies": {
                 "cardinality": "N:1",
                 "nullable": false,
@@ -4145,6 +4235,21 @@
                   "namespace": "public"
                 }
               },
+              "attendances": {
+                "cardinality": "1:N",
+                "on": {
+                  "localFields": [
+                    "id"
+                  ],
+                  "targetFields": [
+                    "subscriptionId"
+                  ]
+                },
+                "to": {
+                  "model": "Attendance",
+                  "namespace": "public"
+                }
+              },
               "currencies": {
                 "cardinality": "N:1",
                 "nullable": false,
@@ -5305,7 +5410,9 @@
                 "EXERCISE_UPDATED",
                 "EXERCISE_REMOVED",
                 "WEIGHT_ENTRY_LOGGED",
-                "WEIGHT_ENTRY_REMOVED"
+                "WEIGHT_ENTRY_REMOVED",
+                "ATTENDANCE_UPDATED",
+                "ATTENDANCE_DELETED"
               ],
               "typeName": "AuditAction"
             },
@@ -5677,12 +5784,35 @@
                   "dataType": "pg/uuid",
                   "nullable": false
                 },
+                "locker_key_label_snapshot": {
+                  "codecId": "sql/varchar@1",
+                  "dataType": "pg/varchar",
+                  "nullable": true,
+                  "typeParams": {
+                    "length": 32
+                  }
+                },
                 "member_id": {
                   "codecId": "pg/uuid@1",
                   "dataType": "pg/uuid",
                   "nullable": false
                 },
+                "plan_id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": true
+                },
+                "plan_name_snapshot": {
+                  "codecId": "pg/jsonb@1",
+                  "dataType": "pg/jsonb",
+                  "nullable": true
+                },
                 "recorded_by_id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": true
+                },
+                "subscription_id": {
                   "codecId": "pg/uuid@1",
                   "dataType": "pg/uuid",
                   "nullable": true
@@ -5751,6 +5881,44 @@
                     "namespaceId": "public",
                     "tableName": "users"
                   }
+                },
+                {
+                  "name": "attendance_subscription_id_fkey",
+                  "onDelete": "setNull",
+                  "onUpdate": "cascade",
+                  "source": {
+                    "columns": [
+                      "subscription_id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "attendance"
+                  },
+                  "target": {
+                    "columns": [
+                      "id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "subscriptions"
+                  }
+                },
+                {
+                  "name": "attendance_plan_id_fkey",
+                  "onDelete": "setNull",
+                  "onUpdate": "cascade",
+                  "source": {
+                    "columns": [
+                      "plan_id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "attendance"
+                  },
+                  "target": {
+                    "columns": [
+                      "id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "membership_plans"
+                  }
                 }
               ],
               "indexes": [
@@ -5771,6 +5939,15 @@
                 },
                 {
                   "columns": [
+                    "checked_in_at",
+                    "id"
+                  ],
+                  "name": "attendance_completed_checked_in_at_id_idx",
+                  "unique": false,
+                  "where": "(checked_out_at IS NOT NULL)"
+                },
+                {
+                  "columns": [
                     "member_id",
                     "checked_in_at"
                   ],
@@ -5784,6 +5961,23 @@
                   "name": "attendance_one_open_per_member",
                   "unique": true,
                   "where": "(checked_out_at IS NULL)"
+                },
+                {
+                  "columns": [
+                    "plan_id",
+                    "checked_in_at",
+                    "id"
+                  ],
+                  "name": "attendance_plan_id_checked_in_at_id_idx",
+                  "unique": false
+                },
+                {
+                  "columns": [
+                    "subscription_id",
+                    "checked_in_at"
+                  ],
+                  "name": "attendance_subscription_id_checked_in_at_idx",
+                  "unique": false
                 }
               ],
               "primaryKey": {
@@ -9199,9 +9393,10 @@
                 },
                 {
                   "columns": [
-                    "member_id"
+                    "member_id",
+                    "plan_id"
                   ],
-                  "name": "subscriptions_one_active_per_member",
+                  "name": "subscriptions_one_active_per_member_plan",
                   "unique": true,
                   "where": "(status = 'ACTIVE'::\"MembershipStatus\")"
                 },
@@ -10069,7 +10264,9 @@
                 "EXERCISE_UPDATED",
                 "EXERCISE_REMOVED",
                 "WEIGHT_ENTRY_LOGGED",
-                "WEIGHT_ENTRY_REMOVED"
+                "WEIGHT_ENTRY_REMOVED",
+                "ATTENDANCE_UPDATED",
+                "ATTENDANCE_DELETED"
               ]
             },
             "AuditEntity": {
@@ -10309,7 +10506,7 @@
         "kind": "postgres-schema"
       }
     },
-    "storageHash": "8e723b7bd88a82b5f2bdc86a4d53cc86615342120a30c162818e2f860ac4254f"
+    "storageHash": "c727b0c7586bef387e5a596d7ce8266d5c2a8a87f21fa11b2718c6c51aae0e5f"
   },
   "execution": {
     "executionHash": "40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd",

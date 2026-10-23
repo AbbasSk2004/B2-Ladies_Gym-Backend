@@ -38,8 +38,8 @@ export const DbConstraint = {
   PAYMENTS_ONE_PER_ENROLLMENT: 'payments_one_obligation_per_enrollment',
 
   /* ---- subscriptions ---- */
-  /** [INVARIANT] (member_id) WHERE status = 'ACTIVE' */
-  SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER: 'subscriptions_one_active_per_member',
+  /** [INVARIANT] (member_id, plan_id) WHERE status = 'ACTIVE' */
+  SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER_PLAN: 'subscriptions_one_active_per_member_plan',
   /** [INVARIANT] (member_id) WHERE status IN ('PENDING_PAYMENT','PENDING_APPROVAL') */
   SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER: 'subscriptions_one_pending_per_member',
 
@@ -74,7 +74,7 @@ export const CONSTRAINT_TO_ERROR: Record<string, ErrorCode> = {
   [DbConstraint.PAYMENT_EVENTS_PROVIDER_EVENT_KEY]: ErrorCode.CONFLICT,
   [DbConstraint.PAYMENT_ATTEMPTS_PROVIDER_REFERENCE_KEY]: ErrorCode.CONFLICT,
   [DbConstraint.PAYMENTS_ONE_PER_ENROLLMENT]: ErrorCode.CONFLICT,
-  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER]: ErrorCode.CONFLICT,
+  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER_PLAN]: ErrorCode.CONFLICT,
   [DbConstraint.SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER]: ErrorCode.CONFLICT,
   [DbConstraint.WEIGHT_ENTRIES_MEMBER_DATE_KEY]: ErrorCode.CONFLICT,
   [DbConstraint.NOTIFICATIONS_DEDUPE_KEY]: ErrorCode.CONFLICT,
@@ -97,8 +97,8 @@ export const CONSTRAINT_MESSAGE: Partial<Record<DbConstraint, string>> = {
     'That member already has a place in this class',
   [DbConstraint.PAYMENTS_ONE_PER_ENROLLMENT]:
     'That place already has a payment obligation',
-  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER]:
-    'That member already has an active membership',
+  [DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER_PLAN]:
+    'That member already has an active membership for this plan',
   [DbConstraint.SUBSCRIPTIONS_ONE_PENDING_PER_MEMBER]:
     'That member already has a membership request in progress',
   [DbConstraint.OPENING_SCHEDULES_SINGLE_ACTIVE]:

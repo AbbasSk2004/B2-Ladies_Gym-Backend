@@ -4,10 +4,13 @@ import {
   asTimestamp,
   asVarchar,
   type ClassEnrollment,
+  type Attendance,
   type ClassSession,
   type InputJsonValue,
   type Payment,
+  type Subscription,
 } from '../src/core/prisma/types';
+import { visitDateRange } from '../src/domain/attendance/attendance-time';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
@@ -31,6 +34,8 @@ function mustExist<T>(row: T | null, label: string): T {
 describe('attendance & lockers (integration)', () => {
   let ctx: TestContext;
   let adminCookies: string[];
+  let planId: string;
+  const subscriptionFor = new Map<string, string>();
 
   beforeAll(async () => {
     ctx = await createTestApp();
@@ -42,6 +47,9 @@ describe('attendance & lockers (integration)', () => {
 
   beforeEach(async () => {
     await resetDatabase(ctx.prisma);
+    subscriptionFor.clear();
+    const plan = await createPlan('Gym');
+    planId = plan.id;
 
     const { hash, params } = await hashPassword('AdminPass!2345678');
     const admin = await ctx.prisma.orm.public.Users.create({
@@ -90,7 +98,27 @@ describe('attendance & lockers (integration)', () => {
       userId: user.id,
       updatedAt: asTimestamp(new Date()),
     });
+    const subscription = await createSubscription(member.id, planId);
+    subscriptionFor.set(member.id, subscription.id);
     return member.id;
+  }
+
+  function createPlan(name: string) {
+    return ctx.prisma.orm.public.MembershipPlans.create({
+      name: { en: name, ar: name }, description: { en: '', ar: '' }, period: 'MONTHLY',
+      durationDays: 30, priceMinor: 5500n, currencyCode: asVarchar<3>('USD'),
+      entitlementMode: 'NONE', benefits: [], limitations: [], status: 'PUBLISHED', updatedAt: asTimestamp(new Date()),
+    });
+  }
+
+  function createSubscription(memberId: string, selectedPlanId: string, status: Subscription['status'] = 'ACTIVE', name = 'Gym') {
+    return ctx.prisma.orm.public.Subscriptions.create({
+      memberId, planId: selectedPlanId, planNameSnapshot: { en: name, ar: name },
+      priceAtPurchaseMinor: 5500n, currencyAtPurchaseCode: asVarchar<3>('USD'), durationDaysAtPurchase: 30,
+      entitlementSnapshot: { mode: 'NONE' }, status,
+      startsAt: asTimestamp<NonNullable<Subscription['startsAt']>>(new Date(Date.now() - DAY)), endsAt: asTimestamp<NonNullable<Subscription['endsAt']>>(new Date(Date.now() + 30 * DAY)),
+      updatedAt: asTimestamp(new Date()),
+    });
   }
 
   function createKey(label: string, state: 'AVAILABLE' | 'OUT_OF_SERVICE' = 'AVAILABLE') {
@@ -101,12 +129,14 @@ describe('attendance & lockers (integration)', () => {
     });
   }
 
-  const admin = (method: 'get' | 'post' | 'patch', url: string) =>
+  const admin = (method: 'get' | 'post' | 'patch' | 'delete', url: string) =>
     request(ctx.app.getHttpServer())[method](`${API}${url}`)
       .set(CSRF_HEADERS)
       .set('Cookie', adminCookies);
 
-  const checkIn = (body: Record<string, unknown>) => admin('post', '/admin/attendance/check-in').send(body);
+  const checkIn = (body: Record<string, unknown>) => admin('post', '/admin/attendance/check-in').send({
+    subscriptionId: subscriptionFor.get(String(body.memberId)), ...body,
+  });
   const checkOut = (id: string, body: Record<string, unknown> = {}) =>
     admin('post', `/admin/attendance/${id}/check-out`).send(body);
 
@@ -148,15 +178,17 @@ describe('attendance & lockers (integration)', () => {
   /* ================================================================== */
 
   describe('check-in', () => {
-    it('opens a visit, and reports the membership without gating on it', async () => {
+    it('opens a visit against the selected active subscription and snapshots its plan', async () => {
       const memberId = await createMember('+96171111111');
 
       const response = await checkIn({ memberId });
       expect(response.status).toBe(201);
       expect(response.body.isInside).toBe(true);
       expect(response.body.member.displayName).toBe('Rita Khoury');
-      // No subscription at all — reported, and it did not refuse the visit.
-      expect(response.body.membership.status).toBe('NONE');
+      expect(response.body.membership.status).toBe('ACTIVE');
+      expect(response.body.subscriptionId).toBe(subscriptionFor.get(memberId));
+      expect(response.body.planId).toBe(planId);
+      expect(response.body.planNameSnapshot).toEqual({ en: 'Gym', ar: 'Gym' });
     });
 
     it('turns away a member whose account is suspended', async () => {
@@ -290,18 +322,19 @@ describe('attendance & lockers (integration)', () => {
       expect(row.checkedOutAt).not.toBeNull();
     });
 
-    it('records a forced check-out as a column, not a label', async () => {
+    it('rejects the removed force check-out field', async () => {
       const memberId = await createMember('+96171111111');
       const opened = await checkIn({ memberId });
 
       const closed = await checkOut(opened.body.id, { force: true });
-      expect(closed.body.forcedCheckout).toBe(true);
+      expect(closed.status).toBe(422);
 
       const row = mustExist(
         await ctx.prisma.orm.public.Attendance.where((visit) => visit.id.eq(opened.body.id)).first(),
         'visit',
       );
-      expect(row.forcedCheckout).toBe(true);
+      expect(row.forcedCheckout).toBe(false);
+      expect(row.checkedOutAt).toBeNull();
     });
   });
 
@@ -590,6 +623,131 @@ describe('attendance & lockers (integration)', () => {
   /* ================================================================== */
   /* The desk's list                                                     */
   /* ================================================================== */
+
+  describe('attendance corrections and history', () => {
+    it('requires the member’s active subscription and rejects future check-ins', async () => {
+      const memberId = await createMember('+96171111111');
+      const otherMember = await createMember('+96172222222');
+      expect((await checkIn({ memberId, subscriptionId: subscriptionFor.get(otherMember) })).status).toBe(409);
+      expect((await checkIn({ memberId, subscriptionId: null })).status).toBe(422);
+      expect((await checkIn({ memberId, checkedInAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: subscriptionFor.get(memberId)! }).update({ status: 'EXPIRED' });
+      expect((await checkIn({ memberId })).body.error.code).toBe('MEMBERSHIP_NOT_ACTIVE');
+      expect((await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }))).n).toBe(0);
+    });
+
+    it('allows a backdated visit and check-out, rejecting future or reversed check-outs', async () => {
+      const memberId = await createMember('+96171111111');
+      const key = await createKey('21');
+      const checkedInAt = new Date(Date.now() - 3_600_000).toISOString();
+      const opened = await checkIn({ memberId, lockerKeyId: key.id, checkedInAt });
+      expect(opened.status).toBe(201);
+      expect(opened.body.checkedInAt).toBe(checkedInAt);
+      expect((await checkOut(opened.body.id, { checkedOutAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
+      expect((await checkOut(opened.body.id, { checkedOutAt: new Date(Date.parse(checkedInAt) - 1).toISOString() })).status).toBe(422);
+      const checkedOutAt = new Date(Date.now() - 1_800_000).toISOString();
+      const closed = await checkOut(opened.body.id, { checkedOutAt });
+      expect(closed.status).toBe(200);
+      expect(closed.body.checkedOutAt).toBe(checkedOutAt);
+      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('AVAILABLE');
+    });
+
+    it('swaps keys and changes plans atomically, rolling back when the new key is occupied', async () => {
+      const memberId = await createMember('+96171111111');
+      const secondMember = await createMember('+96172222222');
+      const secondPlan = await createPlan('Pilates');
+      const subscription = await createSubscription(memberId, secondPlan.id, 'ACTIVE', 'Pilates');
+      const first = await createKey('1');
+      const second = await createKey('2');
+      const occupied = await createKey('3');
+      const opened = await checkIn({ memberId, lockerKeyId: first.id });
+      await checkIn({ memberId: secondMember, lockerKeyId: occupied.id });
+      const earlier = new Date(Date.now() - 3_600_000).toISOString();
+      const failed = await admin('patch', `/admin/attendance/${opened.body.id}`).send({ lockerKeyId: occupied.id, checkedInAt: earlier, subscriptionId: subscription.id });
+      expect(failed.status).toBe(409);
+      const unchanged = await ctx.prisma.orm.public.Attendance.first({ id: opened.body.id });
+      expect(unchanged!.planId).toBe(planId);
+      expect((await admin('get', '/admin/lockers')).body.find((key: { id: string }) => key.id === first.id).status).toBe('IN_USE');
+
+      const edited = await admin('patch', `/admin/attendance/${opened.body.id}`).send({ lockerKeyId: second.id, checkedInAt: earlier, subscriptionId: subscription.id });
+      expect(edited.status).toBe(200);
+      expect(edited.body).toMatchObject({ checkedInAt: earlier, planId: secondPlan.id, planNameSnapshot: { en: 'Pilates', ar: 'Pilates' }, locker: { id: second.id } });
+      const board = (await admin('get', '/admin/lockers')).body;
+      expect(board.find((key: { id: string }) => key.id === first.id).status).toBe('AVAILABLE');
+      expect(board.find((key: { id: string }) => key.id === second.id).status).toBe('IN_USE');
+      expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedInAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
+      expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ lockerKeyId: second.id })).status).toBe(200);
+      expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ lockerKeyId: null })).body.locker).toBeNull();
+      expect((await ctx.prisma.orm.public.LockerAssignments.where({ attendanceId: opened.body.id }).where((row) => row.releasedAt.isNull()).aggregate((a) => ({ n: a.count() }))).n).toBe(0);
+    });
+
+    it('permanently deletes a mistaken active visit and releases its key', async () => {
+      const memberId = await createMember('+96171111111');
+      const key = await createKey('9');
+      const opened = await checkIn({ memberId, lockerKeyId: key.id });
+      expect((await admin('delete', `/admin/attendance/${opened.body.id}`)).status).toBe(204);
+      expect(await ctx.prisma.orm.public.Attendance.first({ id: opened.body.id })).toBeNull();
+      expect((await ctx.prisma.orm.public.LockerAssignments.where({ attendanceId: opened.body.id }).aggregate((a) => ({ n: a.count() }))).n).toBe(0);
+      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('AVAILABLE');
+      expect((await checkIn({ memberId, lockerKeyId: key.id })).status).toBe(201);
+    });
+
+    it('edits historical times, an expired plan and a key label without changing the locker board', async () => {
+      const memberId = await createMember('+96171111111');
+      const key = await createKey('8');
+      const originalIn = new Date(Date.now() - 3_600_000).toISOString();
+      const opened = await checkIn({ memberId, lockerKeyId: key.id, checkedInAt: originalIn });
+      await checkOut(opened.body.id);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: subscriptionFor.get(memberId)! }).update({ status: 'EXPIRED' });
+      const plan = await createPlan('Historical');
+      const subscription = await createSubscription(memberId, plan.id, 'EXPIRED', 'Historical');
+      await checkIn({ memberId, subscriptionId: (await createSubscription(memberId, planId)).id, lockerKeyId: key.id });
+      const checkedInAt = new Date(Date.now() - 7_200_000).toISOString();
+      const checkedOutAt = new Date(Date.now() - 1_800_000).toISOString();
+      const edited = await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedInAt, checkedOutAt, subscriptionId: subscription.id, lockerKeyLabel: 'Old key' });
+      expect(edited.status).toBe(200);
+      expect(edited.body).toMatchObject({ checkedInAt, checkedOutAt, planId: plan.id, locker: { label: 'Old key' } });
+      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('IN_USE');
+      expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedOutAt: new Date(Date.parse(checkedInAt) - 1).toISOString() })).status).toBe(422);
+      expect((await admin('patch', `/admin/attendance/${opened.body.id}`).send({ checkedOutAt: new Date(Date.now() + 120_000).toISOString() })).status).toBe(422);
+      expect((await admin('delete', `/admin/attendance/${opened.body.id}`)).status).toBe(204);
+      expect((await admin('get', '/admin/lockers')).body[0].status).toBe('IN_USE');
+    });
+
+    it('filters completed history in PostgreSQL by Beirut day, dates, literal member search and plan with ten rows per page', async () => {
+      const memberId = await createMember('+96171111111');
+      const otherMember = await createMember('+96172222222');
+      const member = await ctx.prisma.orm.public.Members.select('userId').first({ id: memberId });
+      const other = await ctx.prisma.orm.public.Members.select('userId').first({ id: otherMember });
+      await ctx.prisma.orm.public.Users.where({ id: member!.userId }).update({ displayName: asVarchar<160>('Rita 100%') });
+      await ctx.prisma.orm.public.Users.where({ id: other!.userId }).update({ displayName: asVarchar<160>('Nadia') });
+      const range = visitDateRange({ history: 'recent' })!;
+      const timestamp = asTimestamp<Attendance['checkedInAt']>(range.from.toISOString());
+      for (let index = 0; index < 12; index++) {
+        await ctx.prisma.orm.public.Attendance.create({ memberId, planId, subscriptionId: subscriptionFor.get(memberId)!,
+          planNameSnapshot: { en: 'Gym', ar: 'Gym' }, checkedInAt: timestamp, checkedOutAt: timestamp });
+      }
+      await ctx.prisma.orm.public.Attendance.create({ memberId, planId,
+        checkedInAt: asTimestamp<Attendance['checkedInAt']>(new Date(range.from.getTime() - DAY)), checkedOutAt: asTimestamp<NonNullable<Attendance['checkedOutAt']>>(new Date(range.from.getTime() - DAY)) });
+      await ctx.prisma.orm.public.Attendance.create({ memberId: otherMember, checkedInAt: timestamp, checkedOutAt: timestamp });
+      await ctx.prisma.orm.public.Attendance.create({ memberId: otherMember, checkedInAt: timestamp });
+      const recent = await admin('get', `/admin/attendance?history=recent&q=Rita&planId=${planId}&pageSize=100`);
+      expect(recent.status).toBe(200);
+      expect(recent.body).toMatchObject({ total: 12, page: 1, pageSize: 10, hasMore: true });
+      expect(recent.body.items).toHaveLength(10);
+      const second = await admin('get', `/admin/attendance?history=recent&q=Rita&planId=${planId}&page=2`);
+      expect(second.body.items).toHaveLength(2);
+      expect(new Set([...recent.body.items, ...second.body.items].map((row: { id: string }) => row.id)).size).toBe(12);
+      expect((await admin('get', '/admin/attendance?history=recent&q=%25')).body.total).toBe(12);
+      expect((await admin('get', '/admin/attendance?history=recent&q=Unknown')).body.total).toBe(0);
+      const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Beirut', year: 'numeric', month: '2-digit', day: '2-digit' }).format(range.from);
+      const record = await admin('get', `/admin/attendance?history=record&from=${day}&to=${day}&q=Rita&planId=${planId}`);
+      expect(record.status).toBe(200);
+      expect(record.body.total).toBe(12);
+      expect((await admin('get', '/admin/attendance?history=record&from=2026-10-24&to=2026-10-23')).status).toBe(422);
+      expect((await admin('get', '/admin/attendance?history=record&from=2026-02-30')).status).toBe(422);
+    });
+  });
 
   it('filters the desk list to who is inside, and carries the member', async () => {
     const rita = await createMember('+96171111111');

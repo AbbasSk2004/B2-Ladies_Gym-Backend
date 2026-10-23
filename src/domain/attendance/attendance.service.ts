@@ -7,7 +7,7 @@ import type {
   Member,
   User,
 } from '../../core/prisma/types';
-import { asTimestamp } from '../../core/prisma/types';
+import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import type { TxContext } from '../../core/prisma/db';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
@@ -15,10 +15,13 @@ import { ErrorCode } from '../../core/errors/error-codes';
 import type { Page } from '../../core/http/pagination';
 import { PrismaService } from '../../core/prisma/prisma.service';
 import { toIso } from '../../core/util/dates';
+import { normalizeSearch } from '../../core/util/normalize';
+import { escapeLikePattern } from '../../core/util/sql';
 import { LockersService } from '../lockers/lockers.service';
 import { MembersService } from '../members/members.service';
 import { MembershipsService } from '../memberships/memberships.service';
-import type { CheckInDto } from './dto/attendance.dto';
+import type { CheckInDto, CheckOutDto, UpdateAttendanceDto } from './dto/attendance.dto';
+import { validateVisitOrder, validateVisitTime, visitDateRange } from './attendance-time';
 import type {
   AdminAttendanceView,
   AttendanceMemberView,
@@ -53,6 +56,10 @@ type VisitRow = Pick<
   | 'classSessionId'
   | 'forcedCheckout'
   | 'recordedById'
+  | 'subscriptionId'
+  | 'planId'
+  | 'planNameSnapshot'
+  | 'lockerKeyLabelSnapshot'
 > & {
   classSession: Pick<ClassSession, 'title'> | null;
   lockerAssignments: VisitAssignment[];
@@ -85,18 +92,27 @@ export class AttendanceService {
    */
   async checkOut(
     attendanceId: string,
-    options: { force: boolean },
+    options: CheckOutDto,
     actor: AttendanceActor,
   ): Promise<AdminAttendanceView> {
     const now = new Date();
+    const checkedOutAt = validateVisitTime(options.checkedOutAt ?? now, 'checkedOutAt', now);
 
     await this.prisma.runInTransaction(async (tx) => {
+      const visit = await this.lockVisit(tx, attendanceId);
+      if (visit.checkedOutAt !== null) {
+        throw new AppError(ErrorCode.INVALID_STATE, { message: 'That visit is already closed' });
+      }
+      validateVisitOrder(new Date(visit.checkedInAt), checkedOutAt);
+      const assignment = await tx.orm.public.LockerAssignments
+        .where({ attendanceId }).where((row) => row.releasedAt.isNull())
+        .include('lockerKey', (key) => key.select('label')).first();
       const count = await tx.orm.public.Attendance
         .where((attendance) => attendance.id.eq(attendanceId))
         .where((attendance) => attendance.checkedOutAt.isNull())
         .updateAndCount({
-          checkedOutAt: asTimestamp<NonNullable<Attendance['checkedOutAt']>>(now),
-          ...(options.force ? { forcedCheckout: true } : {}),
+          checkedOutAt: asTimestamp<NonNullable<Attendance['checkedOutAt']>>(checkedOutAt),
+          ...(assignment ? { lockerKeyLabelSnapshot: assignment.lockerKey!.label } : {}),
         });
 
       if (count === 0) {
@@ -126,13 +142,100 @@ export class AttendanceService {
           actorRole: actor.role,
           ip: actor.ip ?? null,
           userAgent: actor.userAgent ?? null,
-          metadata: { forced: options.force },
+          metadata: { checkedOutAt: checkedOutAt.toISOString() },
         },
         tx,
       );
     });
 
     return this.getForAdmin(attendanceId);
+  }
+
+  /** Lock the visit first, so all floor mutations use the same lock order. */
+  private async lockVisit(tx: TxContext, attendanceId: string) {
+    const visit = await tx.orm.public.Attendance.where({ id: attendanceId }).forUpdate().first();
+    if (!visit) throw errors.notFound('visit');
+    return visit;
+  }
+
+  private async requireSubscription(tx: TxContext, subscriptionId: string, memberId: string, active: boolean) {
+    const subscription = await tx.orm.public.Subscriptions
+      .where({ id: subscriptionId })
+      .select('id', 'memberId', 'planId', 'planNameSnapshot', 'status')
+      .forUpdate()
+      .first();
+    if (!subscription || subscription.memberId !== memberId || (active && subscription.status !== 'ACTIVE')) {
+      throw new AppError(ErrorCode.MEMBERSHIP_NOT_ACTIVE, {
+        message: 'Choose an active membership belonging to this member',
+        details: { subscriptionId: ['activeMembership'] },
+      });
+    }
+    return subscription;
+  }
+
+  async update(attendanceId: string, input: UpdateAttendanceDto, actor: AttendanceActor): Promise<AdminAttendanceView> {
+    const now = new Date();
+    await this.prisma.runInTransaction(async (tx) => {
+      const visit = await this.lockVisit(tx, attendanceId);
+      const active = visit.checkedOutAt === null;
+      if ((active && (input.checkedOutAt !== undefined || input.lockerKeyLabel !== undefined)) ||
+          (!active && input.lockerKeyId !== undefined)) {
+        throw new AppError(ErrorCode.INVALID_STATE, { message: 'That visit state changed; reopen the edit form' });
+      }
+      const checkedInAt = validateVisitTime(input.checkedInAt ?? visit.checkedInAt, 'checkedInAt', now);
+      const checkedOutAt = active ? null : validateVisitTime(input.checkedOutAt ?? visit.checkedOutAt!, 'checkedOutAt', now);
+      if (checkedOutAt) validateVisitOrder(checkedInAt, checkedOutAt);
+      const subscription = input.subscriptionId === undefined ? null :
+        await this.requireSubscription(tx, input.subscriptionId, visit.memberId, active);
+
+      let keySnapshot: string | undefined;
+      if (active && input.lockerKeyId !== undefined) {
+        const current = await tx.orm.public.LockerAssignments
+          .where({ attendanceId }).where((row) => row.releasedAt.isNull())
+          .select('lockerKeyId').first();
+        if ((current?.lockerKeyId ?? null) !== input.lockerKeyId) {
+          const nextKey = input.lockerKeyId ? await this.lockers.lockAssignableKey(tx, input.lockerKeyId) : null;
+          await this.lockers.releaseForVisit(tx, { attendanceId, actor });
+          if (nextKey) {
+            await this.lockers.attachKeyToVisit(tx, { lockerKeyId: nextKey.id, attendanceId, memberId: visit.memberId, actor });
+          }
+          keySnapshot = nextKey?.label ?? '';
+        }
+      } else if (!active && input.lockerKeyLabel !== undefined) {
+        keySnapshot = input.lockerKeyLabel?.trim() ?? '';
+      }
+
+      await tx.orm.public.Attendance.where({ id: attendanceId }).update({
+        checkedInAt: asTimestamp<Attendance['checkedInAt']>(checkedInAt),
+        ...(checkedOutAt ? { checkedOutAt: asTimestamp<NonNullable<Attendance['checkedOutAt']>>(checkedOutAt) } : {}),
+        ...(subscription ? { subscriptionId: subscription.id, planId: subscription.planId, planNameSnapshot: subscription.planNameSnapshot } : {}),
+        ...(keySnapshot === undefined ? {} : { lockerKeyLabelSnapshot: asVarchar<32>(keySnapshot) }),
+      });
+      await this.audit.record({
+        action: 'ATTENDANCE_UPDATED', entity: 'ATTENDANCE', entityId: attendanceId,
+        actorId: actor.userId, actorRole: actor.role, ip: actor.ip ?? null, userAgent: actor.userAgent ?? null,
+        metadata: { memberId: visit.memberId, checkedInAt: checkedInAt.toISOString(), checkedOutAt: checkedOutAt?.toISOString() ?? null,
+          subscriptionId: subscription?.id ?? visit.subscriptionId, lockerKeyLabel: keySnapshot ?? visit.lockerKeyLabelSnapshot },
+      }, tx);
+    });
+    return this.getForAdmin(attendanceId);
+  }
+
+  async delete(attendanceId: string, actor: AttendanceActor): Promise<void> {
+    await this.prisma.runInTransaction(async (tx) => {
+      const visit = await this.lockVisit(tx, attendanceId);
+      await this.lockers.releaseForVisit(tx, { attendanceId, actor });
+      // Assignment rows depend on this visit. Remove only its rows, leaving
+      // every other visit and the physical locker keys untouched.
+      await tx.orm.public.LockerAssignments.where({ attendanceId }).deleteAndCount();
+      await tx.orm.public.Attendance.where({ id: attendanceId }).deleteAndCount();
+      await this.audit.record({
+        action: 'ATTENDANCE_DELETED', entity: 'ATTENDANCE', entityId: attendanceId,
+        actorId: actor.userId, actorRole: actor.role, ip: actor.ip ?? null, userAgent: actor.userAgent ?? null,
+        metadata: { memberId: visit.memberId, checkedInAt: toIso(visit.checkedInAt), checkedOutAt: toIso(visit.checkedOutAt),
+          subscriptionId: visit.subscriptionId, planId: visit.planId, planNameSnapshot: visit.planNameSnapshot },
+      }, tx);
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -152,14 +255,47 @@ export class AttendanceService {
     skip: number;
     currentlyInside?: boolean;
     memberId?: string;
+    planId?: string;
+    subscriptionId?: string;
+    history?: 'recent' | 'record';
+    from?: string;
+    to?: string;
+    q?: string;
   }): Promise<Page<AdminAttendanceView>> {
     const memberId = query.memberId;
     let visits = this.prisma.orm.public.Attendance;
     if (query.currentlyInside) {
       visits = visits.where((attendance) => attendance.checkedOutAt.isNull());
+    } else if (query.history || query.currentlyInside === false) {
+      visits = visits.where((attendance) => attendance.checkedOutAt.isNotNull());
     }
     if (memberId) {
       visits = visits.where((attendance) => attendance.memberId.eq(memberId));
+    }
+    if (query.planId) {
+      const planId = query.planId;
+      visits = visits.where((attendance) => attendance.planId.eq(planId));
+    }
+    if (query.subscriptionId) {
+      const subscriptionId = query.subscriptionId;
+      visits = visits.where((attendance) => attendance.subscriptionId.eq(subscriptionId));
+    }
+    const range = visitDateRange(query);
+    if (range) {
+      visits = visits.where((attendance) => attendance.checkedInAt.gte(asTimestamp<Attendance['checkedInAt']>(range.from)))
+        .where((attendance) => attendance.checkedInAt.lt(asTimestamp<Attendance['checkedInAt']>(range.to)));
+    }
+    const term = normalizeSearch(query.q);
+    if (term) {
+      const escaped = escapeLikePattern(term);
+      const matchingMembers = this.prisma.raw.sql`
+        SELECT m.id FROM members m JOIN users u ON u.id = m.user_id
+        WHERE lower(u.first_name || ' ' || u.father_name || ' ' || u.family_name)
+          LIKE '%' || lower(${escaped}) || '%' ESCAPE '\\'
+        OR lower(u.display_name) LIKE '%' || lower(${escaped}) || '%' ESCAPE '\\'
+      `.returnsRow({ id: 'pg/uuid@1' });
+      visits = visits.where((attendance) => this.prisma.raw.sql`${attendance.memberId} IN (${matchingMembers})`
+        .returns('pg/bool@1').buildAst());
     }
 
     const [rows, counted] = await Promise.all([
@@ -172,6 +308,10 @@ export class AttendanceService {
           'classSessionId',
           'forcedCheckout',
           'recordedById',
+          'subscriptionId',
+          'planId',
+          'planNameSnapshot',
+          'lockerKeyLabelSnapshot',
         )
         .include('member', (member) =>
           member
@@ -232,6 +372,10 @@ export class AttendanceService {
           'classSessionId',
           'forcedCheckout',
           'recordedById',
+          'subscriptionId',
+          'planId',
+          'planNameSnapshot',
+          'lockerKeyLabelSnapshot',
         )
         .include('classSession', (session) => session.select('title'))
         .include('lockerAssignments', (assignment) =>
@@ -270,6 +414,10 @@ export class AttendanceService {
         'classSessionId',
         'forcedCheckout',
         'recordedById',
+        'subscriptionId',
+        'planId',
+        'planNameSnapshot',
+        'lockerKeyLabelSnapshot',
       )
       .include('member', (member) =>
         member
@@ -341,15 +489,27 @@ export class AttendanceService {
    */
   async checkIn(input: CheckInDto, actor: AttendanceActor): Promise<AdminAttendanceView> {
     const now = new Date();
+    const checkedInAt = validateVisitTime(input.checkedInAt ?? now, 'checkedInAt', now);
 
     const attendanceId = await this.prisma.runInTransaction(async (tx) => {
       /**
        * A member whose account is not active is refused inside the transaction,
        * so a suspension landing mid-request cannot slip a visit through. Her
-       * *membership* state is read for the response and never consulted for the
-       * decision.
+       * selected subscription must also be ACTIVE and belong to her.
        */
-      const member = await this.members.requireActiveMember(input.memberId);
+      const member = await this.members.requireActiveMember(input.memberId, tx);
+      const open = await tx.orm.public.Attendance
+        .where((attendance) => attendance.memberId.eq(member.id))
+        .where((attendance) => attendance.checkedOutAt.isNull())
+        .select('id', 'classSessionId')
+        .forUpdate()
+        .first();
+      if (open && !input.classSessionId) {
+        throw new AppError(ErrorCode.CONFLICT, {
+          message: 'That member is already checked in', context: { attendanceId: open.id },
+        });
+      }
+      const subscription = await this.requireSubscription(tx, input.subscriptionId, member.id, true);
 
       let classSessionId: string | null = null;
 
@@ -375,19 +535,6 @@ export class AttendanceService {
        * told she is already in rather than shown a screen that silently did
        * nothing, and the partial unique index would refuse it regardless.
        */
-      const open = await tx.orm.public.Attendance
-        .where((attendance) => attendance.memberId.eq(member.id))
-        .where((attendance) => attendance.checkedOutAt.isNull())
-        .select('id', 'classSessionId')
-        .first();
-
-      if (open && classSessionId === null) {
-        throw new AppError(ErrorCode.CONFLICT, {
-          message: 'That member is already checked in',
-          context: { attendanceId: open.id },
-        });
-      }
-
       const attendance = open
         ? open.classSessionId === null
           ? // The first class she came for labels the visit; a later one does
@@ -403,7 +550,11 @@ export class AttendanceService {
             open
         : await tx.orm.public.Attendance.select('id').create({
             memberId: member.id,
-            checkedInAt: asTimestamp<Attendance['checkedInAt']>(now),
+            checkedInAt: asTimestamp<Attendance['checkedInAt']>(checkedInAt),
+            subscriptionId: subscription.id,
+            planId: subscription.planId,
+            planNameSnapshot: subscription.planNameSnapshot,
+            lockerKeyLabelSnapshot: asVarchar<32>(''),
             classSessionId,
             recordedById: actor.userId,
           });
@@ -429,6 +580,9 @@ export class AttendanceService {
           userAgent: actor.userAgent ?? null,
           metadata: {
             memberId: member.id,
+            subscriptionId: subscription.id,
+            planId: subscription.planId,
+            checkedInAt: checkedInAt.toISOString(),
             classSessionId,
             lockerKeyId: input.lockerKeyId ?? null,
             reusedOpenVisit: open !== null,
@@ -542,7 +696,12 @@ export class AttendanceService {
      * it survives the release, which is what the frontend's nulled fields could
      * not do.
      */
-    const assignment = row.lockerAssignments[0] ?? null;
+    const assignment = row.checkedOutAt === null
+      ? row.lockerAssignments.find((item) => item.releasedAt === null) ?? null
+      : row.lockerAssignments[0] ?? null;
+    const label = row.checkedOutAt === null
+      ? assignment?.lockerKey?.label ?? null
+      : row.lockerKeyLabelSnapshot ?? assignment?.lockerKey?.label ?? null;
 
     return {
       id: row.id,
@@ -550,13 +709,16 @@ export class AttendanceService {
       checkedInAt: toIso(row.checkedInAt),
       checkedOutAt: toIso(row.checkedOutAt),
       isInside: row.checkedOutAt === null,
+      subscriptionId: row.subscriptionId,
+      planId: row.planId,
+      planNameSnapshot: row.planNameSnapshot,
       classSessionId: row.classSessionId,
       classTitle: row.classSession?.title ?? null,
-      locker: assignment
+      locker: label
         ? {
-            id: assignment.lockerKey!.id,
-            label: assignment.lockerKey!.label,
-            releasedAt: toIso(assignment.releasedAt),
+            id: assignment?.lockerKey?.id ?? null,
+            label,
+            releasedAt: assignment ? toIso(assignment.releasedAt) : toIso(row.checkedOutAt),
           }
         : null,
       forcedCheckout: row.forcedCheckout,

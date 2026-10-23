@@ -424,6 +424,8 @@ enum AuditAction {
   EXERCISE_REMOVED
   WEIGHT_ENTRY_LOGGED
   WEIGHT_ENTRY_REMOVED
+  ATTENDANCE_UPDATED
+  ATTENDANCE_DELETED
 }
 
 enum AuditEntity {
@@ -686,6 +688,7 @@ model MembershipPlan {
   publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
 
   subscriptions Subscription[]
+  attendance    Attendance[]
 
   @@index([status, position])
   @@map("membership_plans")
@@ -767,9 +770,10 @@ model Subscription {
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   payments Payment[]
+  attendance Attendance[]
 
-  // [INVARIANT] two partial uniques: at most one ACTIVE and at most one pending
-  // per member — see the invariants migration for why renewals need both.
+  // [INVARIANT] at most one ACTIVE subscription per member and plan, and one
+  // pending request per member. Different plans may be active together.
   @@index([memberId, requestedAt(sort: Desc)])
   /// The expiry job's index. Runs every 15 minutes forever; must not scan.
   @@index([status, endsAt])
@@ -997,6 +1001,14 @@ model Attendance {
 
   checkedInAt    DateTime      @default(now()) @map("checked_in_at") @db.Timestamptz(6)
   checkedOutAt   DateTime?     @map("checked_out_at") @db.Timestamptz(6)
+  subscriptionId String?      @map("subscription_id") @db.Uuid
+  subscription   Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  planId         String?      @map("plan_id") @db.Uuid
+  plan           MembershipPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
+  /// Frozen when reception selects the subscription. Null for legacy visits.
+  planNameSnapshot Json?      @map("plan_name_snapshot")
+  /// Empty means no key; null lets legacy visits read their assignment history.
+  lockerKeyLabelSnapshot String? @map("locker_key_label_snapshot") @db.VarChar(32)
   /// Set when the visit was for a class rather than an open-gym session.
   classSessionId String?       @map("class_session_id") @db.Uuid
   classSession   ClassSession? @relation(fields: [classSessionId], references: [id], onDelete: SetNull)
@@ -1014,6 +1026,8 @@ model Attendance {
   // one open visit per member, enforced by the database.
   @@index([checkedInAt(sort: Desc), id(sort: Desc)])
   @@index([memberId, checkedInAt(sort: Desc)])
+  @@index([planId, checkedInAt(sort: Desc), id(sort: Desc)])
+  @@index([subscriptionId, checkedInAt(sort: Desc)])
   @@index([classSessionId])
   @@map("attendance")
 }

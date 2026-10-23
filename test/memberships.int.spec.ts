@@ -207,6 +207,31 @@ describe('memberships (integration)', () => {
   /* ================================================================== */
 
   describe('renewal', () => {
+    it('activates a second plan without expiring or chaining from the first plan', async () => {
+      const member = await signUpMember('+96171111999');
+      const first = await requestMembership(member.cookies);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const firstActive = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
+      const secondPlan = await ctx.prisma.orm.public.MembershipPlans.create({
+        name: { en: 'Pilates', ar: 'Pilates' }, description: { en: '', ar: '' }, period: 'MONTHLY',
+        durationDays: 30, priceMinor: 5500n, currencyCode: asVarchar<3>('USD'), entitlementMode: 'NONE',
+        benefits: [], limitations: [], status: 'PUBLISHED', updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
+      const second = await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies)
+        .send({ memberId: member.memberId, planId: secondPlan.id, method: 'CASH' }).expect(201);
+      expect(second.body.isRenewal).toBe(false);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${second.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const active = await ctx.prisma.orm.public.Subscriptions.where({ memberId: member.memberId })
+        .where((row) => row.status.eq('ACTIVE')).all();
+      expect(active).toHaveLength(2);
+      const secondActive = active.find((row) => row.id === second.body.id)!;
+      expect(new Date(secondActive.startsAt!).getTime()).toBeLessThan(new Date(firstActive!.endsAt!).getTime());
+      expect(new Date(active.find((row) => row.id === first.body.id)!.endsAt!).getTime()).toBe(new Date(firstActive!.endsAt!).getTime());
+    });
+
     it('chains a renewal from the end of the current period, and supersedes it', async () => {
       const member = await signUpMember('+96171111121');
 

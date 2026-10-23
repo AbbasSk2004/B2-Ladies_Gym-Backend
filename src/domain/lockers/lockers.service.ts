@@ -304,8 +304,6 @@ export class LockersService {
     actor: LockerActor,
   ): Promise<LockerView> {
     await this.prisma.runInTransaction(async (tx) => {
-      const key = await this.lockAssignableKey(tx, lockerKeyId);
-
       /**
        * The visit has to be open, and it has to be locked.
        *
@@ -322,6 +320,9 @@ export class LockersService {
           context: { attendanceId: input.attendanceId },
         });
       }
+
+      // Visit before key, matching attendance edits and check-outs.
+      const key = await this.lockAssignableKey(tx, lockerKeyId);
 
       const already = await tx.orm.public.LockerAssignments
         .where((assignment) => assignment.attendanceId.eq(input.attendanceId))
@@ -409,6 +410,9 @@ export class LockersService {
       memberId: input.memberId,
       attendanceId: input.attendanceId,
       assignedById: input.actor.userId,
+    });
+    await tx.orm.public.Attendance.where({ id: input.attendanceId }).update({
+      lockerKeyLabelSnapshot: key.label,
     });
 
     await this.audit.record(

@@ -64,7 +64,7 @@ to `ACCEPTED` — the single fact all three shared. `CANCELLED`, `ATTENDED` and
 | `payments.unit.spec.ts` | Signature verification (constant-time, raw bytes, malformed input), amount comparison incl. large exponent-0 values, the mock provider's status mapping |
 | `classes.int.spec.ts` | The §33 flow end to end, price precedence, snapshot authority, allowance cycle, capacity race, duplicates, eligibility reasons, session lifecycle, online class payment, completion sweep |
 | `class-decision.unit.spec.ts` | The coach recommendation at every boundary, and that it recommends nothing unless the session is open |
-| `attendance.int.spec.ts` | The check-in transaction under a key race, the guarded check-out, derived `IN_USE`, one key per visit, the append-only history, class attendance on completion |
+| `attendance.int.spec.ts` | Active-plan admission, time validation, Beirut history filtering, atomic locker swaps/releases, visit edit/delete, and class admission |
 | `phase8.int.spec.ts` | The programme, the daily weigh-in and the notification feed: every write scoped to the caller, a foreign id indistinguishable from a missing one, and the two places the database — not the service — decides the outcome |
 
 ### Verified behaviours worth knowing
@@ -284,9 +284,10 @@ Renaming them would force edits to both dictionaries for no gain.
 
 Renewals are supported: a member may request a new period while the current one
 is running. A single "at most one open subscription" index would make that
-impossible, so there are two partial indexes — at most one `ACTIVE` and at most
-one pending. Activation must therefore expire the current row *before* setting
-the new one active, in one transaction. The index enforces the correct order.
+impossible, so there are two partial indexes: at most one `ACTIVE` subscription
+per member and plan, and at most one pending request per member. Activation
+expires the current row for the same plan before setting the renewal active, in
+one transaction. Different plans may remain active together.
 
 ### Documented assumptions — answers not yet provided
 
@@ -588,7 +589,7 @@ conditional update matches nothing on a second run.
 ```
 attendance          one row per visit; open while checked_out_at is null
 locker_keys         a physical key, holding only AVAILABLE | OUT_OF_SERVICE
-locker_assignments  append-only history; released_at closes a row, never a delete
+locker_assignments  assignment history; released_at closes a row
 ```
 
 ### Three states, one of them not stored
@@ -614,6 +615,8 @@ it back.
 
 ```
 member is active                 ← refused if suspended or archived
+selected subscription is ACTIVE  ← belongs to this member; its plan is snapshotted
+check-in time is not in future    ← 60-second clock tolerance
 class is OPEN or CONFIRMED       ← only when a class is named
 lock and reserve the key         ← before anything is written
 insert the visit
@@ -635,17 +638,22 @@ ever bypassed.
 
 `UPDATE … WHERE id = ? AND checked_out_at IS NULL`, so a double check-out affects
 zero rows and is reported as a `409` rather than closing the visit twice with two
-different timestamps. The key is released in the same transaction. `force` marks
-a check-out the desk performed without the member present — a column
-(`forced_checkout`), so "how many did we close administratively" is a query rather
-than a string match against an audit label.
+different timestamps. Reception may supply a check-out timestamp between the
+visit's check-in and now, with a 60-second clock tolerance. The key is released
+in the same transaction. The force-checkout action has been removed; the legacy
+`forced_checkout` column is retained so old records keep their original value.
 
 ### A visit holds one key, and a member has one open visit
 
 Both are checked inside the transaction, and both are also database constraints —
 `attendance_one_open_per_member` is the one that matters under concurrency. A
-second key on one visit is refused rather than silently replacing the first,
-which is what the frontend did while leaving the original key marked in use.
+second key through the locker-board assignment action is refused. Editing an
+open visit can swap keys: it reserves the replacement, releases the old
+assignment, and updates the visit in one transaction. Deleting a mistaken visit
+releases its key and removes only that visit and its dependent assignments.
+
+Completed visits can be edited or deleted. Historical locker labels are visit
+snapshots, so correcting a label never reserves or changes a physical key.
 
 ### Class attendance is written at the door
 
@@ -669,23 +677,29 @@ open visit; checking in for open gym a second time is still refused, because the
 desk needs to be told she is already in rather than shown a screen that silently
 did nothing.
 
-### The desk sees the membership, the door does not check it
+### Attendance requires an active subscription
 
 `AdminAttendanceView.membership` reports `status`, `isLapsed` and `endsAt`, so the
-desk can ask for a renewal. It never refuses a visit. Whether a lapsed membership
-should bar the door is **Q6**, which is still open; the frontend did not check
-either, and this deliberately does not decide it. It is derived through
-`MembershipsService`, not recomputed here — a second copy of "has her period
-ended" is exactly the kind of thing that drifts. The list path batches it into one
+desk can ask for a renewal. New check-ins require a selected subscription owned
+by the member with status `ACTIVE`. The visit stores the subscription, plan, and
+plan-name snapshot; legacy visits keep these columns nullable. The badge is
+derived through `MembershipsService`, and the list path batches it into one
 query rather than one per row.
+
+The history tabs use server-side member search and plan filtering. `history=recent`
+returns completed visits checked in today in `Asia/Beirut`; `history=record` uses
+inclusive `from` and `to` calendar dates, defaulting to the current month through
+today. Both history modes return ten visits per page.
 
 ### Endpoints
 
 | Method | Route | Notes |
 |---|---|---|
-| `GET` | `/admin/attendance` | Offset page. `?currentlyInside=true` is the filter the desk and the dashboard both use |
-| `POST` | `/admin/attendance/check-in` | Member + optional key + optional class, one transaction |
-| `POST` | `/admin/attendance/:id/check-out` | Closes the visit, releases its key; `{ force }` marks an administrative close |
+| `GET` | `/admin/attendance` | `{ items, total, page, pageSize }`; filters: `currentlyInside`, `history`, `memberId`, `q`, `planId`, `subscriptionId`, `from`, `to` |
+| `POST` | `/admin/attendance/check-in` | Required member and active `subscriptionId`; optional `checkedInAt`, key, or class |
+| `POST` | `/admin/attendance/:id/check-out` | Optional `checkedOutAt`; closes the visit and releases its key atomically |
+| `PATCH` | `/admin/attendance/:id` | Correct times and attended subscription; swap an open visit's key or correct a completed visit's key label |
+| `DELETE` | `/admin/attendance/:id` | Delete one visit and its assignments, releasing any held key atomically |
 | `GET` | `/me/attendance` | The member's own visits, resolved from the session |
 | `GET` | `/admin/lockers` | The whole board, numerically ordered, not paginated |
 | `POST` | `/admin/lockers` | Add a key |

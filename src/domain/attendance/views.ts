@@ -3,10 +3,8 @@ import type { MembershipStatus } from '../../core/prisma/types';
 /**
  * How a member's membership reads at the door.
  *
- * It is *reported*, never enforced. The desk admits a woman whose account is
- * active, and a lapsed membership is something they need to see in order to ask
- * for money — not a reason the door refuses to open. Returning it means the
- * check-in screen does not need a second request to show it.
+ * Reported alongside the attended plan. New visits require an ACTIVE
+ * subscription; legacy visits may have no subscription reference.
  */
 export interface MembershipBadgeView {
   /** `NONE` when she has never had a subscription. */
@@ -26,7 +24,7 @@ export interface AttendanceMemberView {
 
 /** The key a visit held, or holds. */
 export interface VisitLockerView {
-  id: string;
+  id: string | null;
   label: string;
   /** Null while she still has it; set once it is back on the board. */
   releasedAt: string | null;
@@ -44,6 +42,9 @@ export interface AttendanceView {
   checkedInAt: string;
   checkedOutAt: string | null;
   isInside: boolean;
+  subscriptionId: string | null;
+  planId: string | null;
+  planNameSnapshot: unknown;
 
   /** Set when the visit was for a class rather than open gym. */
   classSessionId: string | null;
@@ -69,6 +70,6 @@ export interface AttendanceView {
 
 export interface AdminAttendanceView extends AttendanceView {
   member: AttendanceMemberView | null;
-  /** Reported so the desk can ask for a renewal. Never a reason to refuse. */
+  /** Current membership badge, separate from the visit's historical plan. */
   membership: MembershipBadgeView;
 }

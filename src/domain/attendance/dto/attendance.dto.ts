@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsBoolean, IsOptional, IsUUID } from 'class-validator';
+import { IsBoolean, IsDateString, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, ValidateIf } from 'class-validator';
 import { PaginationQuery } from '../../../core/http/pagination';
 
 /**
@@ -13,6 +13,14 @@ export class CheckInDto {
   @IsUUID()
   memberId!: string;
 
+  @IsUUID()
+  subscriptionId!: string;
+
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsDateString({ strict: true })
+  @Matches(/T.*(?:Z|[+-]\d{2}:\d{2})$/)
+  checkedInAt?: string;
+
   @IsOptional()
   @IsUUID()
   lockerKeyId?: string;
@@ -23,17 +31,39 @@ export class CheckInDto {
   classSessionId?: string;
 }
 
-/**
- * Closes a visit.
- *
- * `force` is the frontend's `forceCheckOut`, which behaved identically to an
- * ordinary check-out apart from a " (forced)" suffix on its audit label. Here it
- * sets a real column, so the difference is queryable rather than textual.
- */
+/** Closes a visit at the supplied time, releasing its key atomically. */
 export class CheckOutDto {
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsDateString({ strict: true })
+  @Matches(/T.*(?:Z|[+-]\d{2}:\d{2})$/)
+  checkedOutAt?: string;
+}
+
+export class UpdateAttendanceDto {
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsDateString({ strict: true })
+  @Matches(/T.*(?:Z|[+-]\d{2}:\d{2})$/)
+  checkedInAt?: string;
+
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsDateString({ strict: true })
+  @Matches(/T.*(?:Z|[+-]\d{2}:\d{2})$/)
+  checkedOutAt?: string;
+
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsUUID()
+  subscriptionId?: string;
+
+  /** Open visits only. Null explicitly returns the current key. */
   @IsOptional()
-  @IsBoolean()
-  force?: boolean;
+  @IsUUID()
+  lockerKeyId?: string | null;
+
+  /** Completed visits only. Never reserves a physical key. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  lockerKeyLabel?: string | null;
 }
 
 /**
@@ -58,4 +88,26 @@ export class AttendanceQuery extends PaginationQuery {
   @IsOptional()
   @IsUUID()
   memberId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  planId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  subscriptionId?: string;
+
+  @IsOptional()
+  @IsIn(['recent', 'record'])
+  history?: 'recent' | 'record';
+
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  from?: string;
+
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  to?: string;
 }

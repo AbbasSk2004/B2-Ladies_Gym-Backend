@@ -121,6 +121,10 @@ namespace public {
     memberId          Uuid                  @map("member_id")
     checkedInAt       TimestamptzString(6)  @default(now()) @map("checked_in_at")
     checkedOutAt      TimestamptzString(6)? @map("checked_out_at")
+    subscriptionId    Uuid?                 @map("subscription_id")
+    planId            Uuid?                 @map("plan_id")
+    planNameSnapshot  Jsonb?                @map("plan_name_snapshot")
+    lockerKeyLabelSnapshot VarChar(32)?     @map("locker_key_label_snapshot")
     classSessionId    Uuid?                 @map("class_session_id")
     recordedById      Uuid?                 @map("recorded_by_id")
     forcedCheckout    Boolean               @default(false) @map("forced_checkout")
@@ -128,10 +132,15 @@ namespace public {
     classSession      ClassSessions?        @relation(fields: [classSessionId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_class_session_id_fkey")
     member            Members               @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "attendance_member_id_fkey", index: "attendance_member_id_checked_in_at_idx")
     recordedBy        Users?                @relation(fields: [recordedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_recorded_by_id_fkey", index: false)
+    subscription      Subscriptions?        @relation(fields: [subscriptionId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_subscription_id_fkey", index: false)
+    plan              MembershipPlans?      @relation(fields: [planId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "attendance_plan_id_fkey", index: false)
 
     @@index([checkedInAt, id], map: "attendance_checked_in_at_id_idx")
     @@index([classSessionId], map: "attendance_class_session_id_idx")
     @@index([memberId, checkedInAt], map: "attendance_member_id_checked_in_at_idx")
+    @@index([planId, checkedInAt, id], map: "attendance_plan_id_checked_in_at_id_idx")
+    @@index([subscriptionId, checkedInAt], map: "attendance_subscription_id_checked_in_at_idx")
+    @@index([checkedInAt, id], map: "attendance_completed_checked_in_at_id_idx", where: "(checked_out_at IS NOT NULL)")
     @@index([memberId], map: "attendance_one_open_per_member", where: "(checked_out_at IS NULL)", unique: true)
     @@map("attendance")
   }
@@ -335,6 +344,7 @@ namespace public {
     publishedAt          TimestamptzString(6)?     @map("published_at")
     billingPeriod        Jsonb                     @default(json`{}`) @map("billing_period")
     subscriptions        Subscriptions[]
+    attendances          Attendance[]
     currencies           Currencies                @relation(fields: [currencyCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "membership_plans_currency_code_fkey", index: false)
 
     @@index([status, position], map: "membership_plans_status_position_idx")
@@ -437,13 +447,14 @@ namespace public {
     createdAt              TimestamptzString(6)      @default(now()) @map("created_at")
     updatedAt              TimestamptzString(6)      @map("updated_at")
     payments               Payments[]
+    attendances            Attendance[]
     approvedBy             Users?                    @relation(fields: [approvedById], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "subscriptions_approved_by_id_fkey", index: false)
     currencies             Currencies                @relation(fields: [currencyAtPurchaseCode], references: [code], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_currency_at_purchase_code_fkey", index: false)
     member                 Members                   @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_member_id_fkey", index: "subscriptions_member_id_requested_at_idx")
     plan                   MembershipPlans           @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "subscriptions_plan_id_fkey")
 
     @@index([memberId, requestedAt], map: "subscriptions_member_id_requested_at_idx")
-    @@index([memberId], map: "subscriptions_one_active_per_member", where: "(status = 'ACTIVE'::\"MembershipStatus\")", unique: true)
+    @@index([memberId, planId], map: "subscriptions_one_active_per_member_plan", where: "(status = 'ACTIVE'::\"MembershipStatus\")", unique: true)
     @@index([memberId], map: "subscriptions_one_pending_per_member", where: "(status = ANY (ARRAY['PENDING_PAYMENT'::\"MembershipStatus\", 'PENDING_APPROVAL'::\"MembershipStatus\"]))", unique: true)
     @@index([planId], map: "subscriptions_plan_id_idx")
     @@index([status, endsAt], map: "subscriptions_status_ends_at_idx")
@@ -706,6 +717,8 @@ namespace public {
     EXERCISE_REMOVED = "EXERCISE_REMOVED"
     WEIGHT_ENTRY_LOGGED = "WEIGHT_ENTRY_LOGGED"
     WEIGHT_ENTRY_REMOVED = "WEIGHT_ENTRY_REMOVED"
+    ATTENDANCE_UPDATED = "ATTENDANCE_UPDATED"
+    ATTENDANCE_DELETED = "ATTENDANCE_DELETED"
   }
 
   native_enum AuditEntity {

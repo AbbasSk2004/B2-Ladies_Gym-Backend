@@ -24,7 +24,7 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'8e723b7bd88a82b5f2bdc86a4d53cc86615342120a30c162818e2f860ac4254f'>;
+  StorageHashBase<'c727b0c7586bef387e5a596d7ce8266d5c2a8a87f21fa11b2718c6c51aae0e5f'>;
 export type ExecutionHash =
   ExecutionHashBase<'40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd'>;
 export type ProfileHash =
@@ -246,8 +246,12 @@ export type FieldOutputTypes = {
       readonly classSessionId: CodecTypes['pg/uuid@1']['output'] | null;
       readonly forcedCheckout: CodecTypes['pg/bool@1']['output'];
       readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly lockerKeyLabelSnapshot: Varchar<32> | null;
       readonly memberId: CodecTypes['pg/uuid@1']['output'];
+      readonly planId: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly planNameSnapshot: CodecTypes['pg/jsonb@1']['output'] | null;
       readonly recordedById: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
     };
     readonly AuditLog: {
       readonly action:
@@ -301,7 +305,9 @@ export type FieldOutputTypes = {
         | 'EXERCISE_UPDATED'
         | 'EXERCISE_REMOVED'
         | 'WEIGHT_ENTRY_LOGGED'
-        | 'WEIGHT_ENTRY_REMOVED';
+        | 'WEIGHT_ENTRY_REMOVED'
+        | 'ATTENDANCE_UPDATED'
+        | 'ATTENDANCE_DELETED';
       readonly actorId: CodecTypes['pg/uuid@1']['output'] | null;
       readonly actorLabel: Varchar<254> | null;
       readonly actorRole: 'ADMIN' | 'MEMBER' | null;
@@ -719,8 +725,12 @@ export type FieldInputTypes = {
       readonly classSessionId: CodecTypes['pg/uuid@1']['input'] | null;
       readonly forcedCheckout: CodecTypes['pg/bool@1']['input'];
       readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly lockerKeyLabelSnapshot: CodecTypes['sql/varchar@1']['input'] | null;
       readonly memberId: CodecTypes['pg/uuid@1']['input'];
+      readonly planId: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly planNameSnapshot: CodecTypes['pg/jsonb@1']['input'] | null;
       readonly recordedById: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['input'] | null;
     };
     readonly AuditLog: {
       readonly action:
@@ -774,7 +784,9 @@ export type FieldInputTypes = {
         | 'EXERCISE_UPDATED'
         | 'EXERCISE_REMOVED'
         | 'WEIGHT_ENTRY_LOGGED'
-        | 'WEIGHT_ENTRY_REMOVED';
+        | 'WEIGHT_ENTRY_REMOVED'
+        | 'ATTENDANCE_UPDATED'
+        | 'ATTENDANCE_DELETED';
       readonly actorId: CodecTypes['pg/uuid@1']['input'] | null;
       readonly actorLabel: CodecTypes['sql/varchar@1']['input'] | null;
       readonly actorRole: 'ADMIN' | 'MEMBER' | null;
@@ -1202,8 +1214,12 @@ export type StorageColumnTypes = {
       readonly class_session_id: CodecTypes['pg/uuid@1']['output'] | null;
       readonly forced_checkout: CodecTypes['pg/bool@1']['output'];
       readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly locker_key_label_snapshot: Varchar<32> | null;
       readonly member_id: CodecTypes['pg/uuid@1']['output'];
+      readonly plan_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly plan_name_snapshot: CodecTypes['pg/jsonb@1']['output'] | null;
       readonly recorded_by_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly subscription_id: CodecTypes['pg/uuid@1']['output'] | null;
     };
     readonly audit_log: {
       readonly action:
@@ -1257,7 +1273,9 @@ export type StorageColumnTypes = {
         | 'EXERCISE_UPDATED'
         | 'EXERCISE_REMOVED'
         | 'WEIGHT_ENTRY_LOGGED'
-        | 'WEIGHT_ENTRY_REMOVED';
+        | 'WEIGHT_ENTRY_REMOVED'
+        | 'ATTENDANCE_UPDATED'
+        | 'ATTENDANCE_DELETED';
       readonly actor_id: CodecTypes['pg/uuid@1']['output'] | null;
       readonly actor_label: Varchar<254> | null;
       readonly actor_role: 'ADMIN' | 'MEMBER' | null;
@@ -1675,8 +1693,12 @@ export type StorageColumnInputTypes = {
       readonly class_session_id: CodecTypes['pg/uuid@1']['input'] | null;
       readonly forced_checkout: CodecTypes['pg/bool@1']['input'];
       readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly locker_key_label_snapshot: CodecTypes['sql/varchar@1']['input'] | null;
       readonly member_id: CodecTypes['pg/uuid@1']['input'];
+      readonly plan_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly plan_name_snapshot: CodecTypes['pg/jsonb@1']['input'] | null;
       readonly recorded_by_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly subscription_id: CodecTypes['pg/uuid@1']['input'] | null;
     };
     readonly audit_log: {
       readonly action:
@@ -1730,7 +1752,9 @@ export type StorageColumnInputTypes = {
         | 'EXERCISE_UPDATED'
         | 'EXERCISE_REMOVED'
         | 'WEIGHT_ENTRY_LOGGED'
-        | 'WEIGHT_ENTRY_REMOVED';
+        | 'WEIGHT_ENTRY_REMOVED'
+        | 'ATTENDANCE_UPDATED'
+        | 'ATTENDANCE_DELETED';
       readonly actor_id: CodecTypes['pg/uuid@1']['input'] | null;
       readonly actor_label: CodecTypes['sql/varchar@1']['input'] | null;
       readonly actor_role: 'ADMIN' | 'MEMBER' | null;
@@ -2138,13 +2162,20 @@ export namespace Models {
     classSessionId: CodecTypes['pg/uuid@1']['output'] | null;
     forcedCheckout: CodecTypes['pg/bool@1']['output'];
     id: CodecTypes['pg/uuid@1']['output'];
+    lockerKeyLabelSnapshot: Varchar<32> | null;
     memberId: CodecTypes['pg/uuid@1']['output'];
+    planId: CodecTypes['pg/uuid@1']['output'] | null;
+    planNameSnapshot: CodecTypes['pg/jsonb@1']['output'] | null;
     recordedById: CodecTypes['pg/uuid@1']['output'] | null;
+    subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
     classSession: public_ClassSessions | null;
     lockerAssignments: public_LockerAssignments[];
     member: public_Members;
+    plan: public_MembershipPlans | null;
     recordedBy: public_Users | null;
-    readonly [RelationKeys]?: 'classSession' | 'lockerAssignments' | 'member' | 'recordedBy';
+    subscription: public_Subscriptions | null;
+    readonly [RelationKeys]?:
+      'classSession' | 'lockerAssignments' | 'member' | 'plan' | 'recordedBy' | 'subscription';
   };
   export type public_AuditLog = {
     action:
@@ -2198,7 +2229,9 @@ export namespace Models {
       | 'EXERCISE_UPDATED'
       | 'EXERCISE_REMOVED'
       | 'WEIGHT_ENTRY_LOGGED'
-      | 'WEIGHT_ENTRY_REMOVED';
+      | 'WEIGHT_ENTRY_REMOVED'
+      | 'ATTENDANCE_UPDATED'
+      | 'ATTENDANCE_DELETED';
     actorId: CodecTypes['pg/uuid@1']['output'] | null;
     actorLabel: Varchar<254> | null;
     actorRole: 'ADMIN' | 'MEMBER' | null;
@@ -2426,9 +2459,10 @@ export namespace Models {
     status: 'DRAFT' | 'PUBLISHED' | 'HIDDEN' | 'ARCHIVED';
     updatedAt: TimestamptzString<6>;
     usdEquivalentDisplay: Numeric<12, 2> | null;
+    attendances: public_Attendance[];
     currencies: public_Currencies;
     subscriptions: public_Subscriptions[];
-    readonly [RelationKeys]?: 'currencies' | 'subscriptions';
+    readonly [RelationKeys]?: 'attendances' | 'currencies' | 'subscriptions';
   };
   export type public_Notifications = {
     _type:
@@ -2628,11 +2662,13 @@ export namespace Models {
     status: 'PENDING_PAYMENT' | 'PENDING_APPROVAL' | 'ACTIVE' | 'EXPIRED' | 'CANCELLED';
     updatedAt: TimestamptzString<6>;
     approvedBy: public_Users | null;
+    attendances: public_Attendance[];
     currencies: public_Currencies;
     member: public_Members;
     payments: public_Payments[];
     plan: public_MembershipPlans;
-    readonly [RelationKeys]?: 'approvedBy' | 'currencies' | 'member' | 'payments' | 'plan';
+    readonly [RelationKeys]?:
+      'approvedBy' | 'attendances' | 'currencies' | 'member' | 'payments' | 'plan';
   };
   export type public_Testimonials = {
     id: CodecTypes['pg/uuid@1']['output'];
@@ -2898,13 +2934,38 @@ type ContractBase = Omit<
                   readonly nullable: false;
                   readonly many: false;
                 };
+                readonly locker_key_label_snapshot: {
+                  readonly dataType: 'pg/varchar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly length: 32 };
+                  readonly many: false;
+                };
                 readonly member_id: {
                   readonly dataType: 'pg/uuid';
                   readonly codecId: 'pg/uuid@1';
                   readonly nullable: false;
                   readonly many: false;
                 };
+                readonly plan_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly plan_name_snapshot: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
                 readonly recorded_by_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly subscription_id: {
                   readonly dataType: 'pg/uuid';
                   readonly codecId: 'pg/uuid@1';
                   readonly nullable: true;
@@ -2925,6 +2986,12 @@ type ContractBase = Omit<
                   readonly unique: false;
                 },
                 {
+                  readonly name: 'attendance_completed_checked_in_at_id_idx';
+                  readonly columns: readonly ['checked_in_at', 'id'];
+                  readonly where: '(checked_out_at IS NOT NULL)';
+                  readonly unique: false;
+                },
+                {
                   readonly name: 'attendance_member_id_checked_in_at_idx';
                   readonly columns: readonly ['member_id', 'checked_in_at'];
                   readonly unique: false;
@@ -2934,6 +3001,16 @@ type ContractBase = Omit<
                   readonly columns: readonly ['member_id'];
                   readonly where: '(checked_out_at IS NULL)';
                   readonly unique: true;
+                },
+                {
+                  readonly name: 'attendance_plan_id_checked_in_at_id_idx';
+                  readonly columns: readonly ['plan_id', 'checked_in_at', 'id'];
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'attendance_subscription_id_checked_in_at_idx';
+                  readonly columns: readonly ['subscription_id', 'checked_in_at'];
+                  readonly unique: false;
                 },
               ];
               foreignKeys: readonly [
@@ -2975,6 +3052,32 @@ type ContractBase = Omit<
                     readonly columns: readonly ['id'];
                   };
                   readonly name: 'attendance_recorded_by_id_fkey';
+                },
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'attendance';
+                    readonly columns: readonly ['subscription_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'subscriptions';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'attendance_subscription_id_fkey';
+                },
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'attendance';
+                    readonly columns: readonly ['plan_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'membership_plans';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'attendance_plan_id_fkey';
                 },
               ];
             };
@@ -5516,8 +5619,8 @@ type ContractBase = Omit<
                   readonly unique: false;
                 },
                 {
-                  readonly name: 'subscriptions_one_active_per_member';
-                  readonly columns: readonly ['member_id'];
+                  readonly name: 'subscriptions_one_active_per_member_plan';
+                  readonly columns: readonly ['member_id', 'plan_id'];
                   readonly where: '(status = \'ACTIVE\'::"MembershipStatus")';
                   readonly unique: true;
                 },
@@ -6235,6 +6338,8 @@ type ContractBase = Omit<
                 'EXERCISE_REMOVED',
                 'WEIGHT_ENTRY_LOGGED',
                 'WEIGHT_ENTRY_REMOVED',
+                'ATTENDANCE_UPDATED',
+                'ATTENDANCE_DELETED',
               ];
             };
             readonly AuditEntity: {
@@ -6536,11 +6641,31 @@ type ContractBase = Omit<
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
               };
+              readonly lockerKeyLabelSnapshot: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly typeParams: { readonly length: 32 };
+                };
+              };
               readonly memberId: {
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
               };
+              readonly planId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly planNameSnapshot: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
               readonly recordedById: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly subscriptionId: {
                 readonly nullable: true;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
               };
@@ -6581,6 +6706,18 @@ type ContractBase = Omit<
                   readonly targetFields: readonly ['id'];
                 };
               };
+              readonly plan: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'MembershipPlans';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['planId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
               readonly recordedBy: {
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
@@ -6590,6 +6727,18 @@ type ContractBase = Omit<
                 readonly nullable: true;
                 readonly on: {
                   readonly localFields: readonly ['recordedById'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+              readonly subscription: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Subscriptions';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['subscriptionId'];
                   readonly targetFields: readonly ['id'];
                 };
               };
@@ -6603,8 +6752,12 @@ type ContractBase = Omit<
                 readonly classSessionId: { readonly column: 'class_session_id' };
                 readonly forcedCheckout: { readonly column: 'forced_checkout' };
                 readonly id: { readonly column: 'id' };
+                readonly lockerKeyLabelSnapshot: { readonly column: 'locker_key_label_snapshot' };
                 readonly memberId: { readonly column: 'member_id' };
+                readonly planId: { readonly column: 'plan_id' };
+                readonly planNameSnapshot: { readonly column: 'plan_name_snapshot' };
                 readonly recordedById: { readonly column: 'recorded_by_id' };
+                readonly subscriptionId: { readonly column: 'subscription_id' };
               };
             };
           };
@@ -7950,6 +8103,17 @@ type ContractBase = Omit<
               };
             };
             readonly relations: {
+              readonly attendances: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Attendance';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['planId'];
+                };
+              };
               readonly currencies: {
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
@@ -9207,6 +9371,17 @@ type ContractBase = Omit<
                 readonly on: {
                   readonly localFields: readonly ['approvedById'];
                   readonly targetFields: readonly ['id'];
+                };
+              };
+              readonly attendances: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Attendance';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['subscriptionId'];
                 };
               };
               readonly currencies: {

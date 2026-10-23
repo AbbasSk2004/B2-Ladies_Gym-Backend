@@ -104,6 +104,9 @@ export class ClassPricingService {
       .where((s) => s.memberId.eq(memberId))
       .where((s) => s.status.eq('ACTIVE'))
       .select('id', 'startsAt', 'endsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot')
+      // Several plans may now be active; keep the newest plan's pricing rule
+      // deterministic, matching the current-membership presentation.
+      .orderBy((subscription) => subscription.requestedAt.desc())
       .first();
 
     const sessionPrice = (

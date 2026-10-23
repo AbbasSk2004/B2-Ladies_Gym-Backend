@@ -1,10 +1,12 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
   ParseUUIDPipe,
   Post,
   Query,
@@ -16,7 +18,7 @@ import type { SessionUser } from '../../core/auth/session.service';
 import { resolvePage, type Page } from '../../core/http/pagination';
 import { MembersService } from '../members/members.service';
 import { AttendanceService, type AttendanceActor } from './attendance.service';
-import { AttendanceQuery, CheckInDto, CheckOutDto } from './dto/attendance.dto';
+import { AttendanceQuery, CheckInDto, CheckOutDto, UpdateAttendanceDto } from './dto/attendance.dto';
 import type { AdminAttendanceView, AttendanceView } from './views';
 
 function actorFrom(user: SessionUser, req: Request): AttendanceActor {
@@ -44,13 +46,19 @@ export class AdminAttendanceController {
   /** `?currentlyInside=true` is the filter the desk and the dashboard both use. */
   @Get()
   async list(@Query() query: AttendanceQuery): Promise<Page<AdminAttendanceView>> {
-    const { page, pageSize, skip } = resolvePage(query);
+    const { page, pageSize, skip } = resolvePage({ ...query, ...(query.history ? { pageSize: 10 } : {}) });
     return this.attendance.listAdmin({
       page,
       pageSize,
       skip,
       ...(query.currentlyInside === undefined ? {} : { currentlyInside: query.currentlyInside }),
       ...(query.memberId ? { memberId: query.memberId } : {}),
+      ...(query.planId ? { planId: query.planId } : {}),
+      ...(query.subscriptionId ? { subscriptionId: query.subscriptionId } : {}),
+      ...(query.history ? { history: query.history } : {}),
+      ...(query.from ? { from: query.from } : {}),
+      ...(query.to ? { to: query.to } : {}),
+      ...(query.q ? { q: query.q } : {}),
     });
   }
 
@@ -73,9 +81,7 @@ export class AdminAttendanceController {
   /**
    * Closes the visit and releases its key.
    *
-   * `force` marks a check-out the desk performed without the member present. It
-   * is a column, not a suffix on a label, so "how many visits did we close
-   * administratively" is a query rather than a string match.
+   * Reception may correct the time backward, but never before check-in.
    */
   @Post(':id/check-out')
   @HttpCode(HttpStatus.OK)
@@ -85,7 +91,27 @@ export class AdminAttendanceController {
     @CurrentUser() user: SessionUser,
     @Req() req: Request,
   ): Promise<AdminAttendanceView> {
-    return this.attendance.checkOut(id, { force: body.force ?? false }, actorFrom(user, req));
+    return this.attendance.checkOut(id, body, actorFrom(user, req));
+  }
+
+  @Patch(':id')
+  async update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: UpdateAttendanceDto,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<AdminAttendanceView> {
+    return this.attendance.update(id, body, actorFrom(user, req));
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async delete(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: SessionUser,
+    @Req() req: Request,
+  ): Promise<void> {
+    await this.attendance.delete(id, actorFrom(user, req));
   }
 }
 

@@ -186,7 +186,7 @@ export class MembershipsService implements OnModuleInit {
     return this.prisma.runInTransaction(async (tx) => {
       const currentActive = await tx.orm.public.Subscriptions
         .where((subscription) =>
-          and(subscription.memberId.eq(memberId), subscription.status.eq('ACTIVE')),
+          and(subscription.memberId.eq(memberId), subscription.planId.eq(planId), subscription.status.eq('ACTIVE')),
         )
         .select('id')
         .first();
@@ -426,10 +426,10 @@ export class MembershipsService implements OnModuleInit {
    * Two properties this must hold, both enforced by the database rather than by
    * care:
    *
-   *  1. At most one ACTIVE subscription per member. The current one is expired
+   *  1. At most one ACTIVE subscription per member and plan. The current one is expired
    *     BEFORE the new one is activated — the reverse order violates the partial
    *     unique index. That failure is a feature: it catches an activation that
-   *     would otherwise leave a member with two live memberships.
+   *     would otherwise leave two live subscriptions for the same plan.
    *
    *  2. The period is computed from `durationDaysAtPurchase`, never from the
    *     live plan. A catalogue edit cannot retroactively change the length of a
@@ -464,6 +464,7 @@ export class MembershipsService implements OnModuleInit {
       .where((row) =>
         and(
           row.memberId.eq(subscription.memberId),
+          row.planId.eq(subscription.planId),
           row.status.eq('ACTIVE'),
           row.id.neq(subscriptionId),
         ),

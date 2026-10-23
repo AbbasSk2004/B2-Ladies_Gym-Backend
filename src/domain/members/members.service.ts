@@ -9,6 +9,7 @@ import { normalizePhone, normalizeSearch } from '../../core/util/normalize';
 import { escapeLikePattern } from '../../core/util/sql';
 import { toIso } from '../../core/util/dates';
 import { resolvePage, type Page } from '../../core/http/pagination';
+import type { DbClient } from '../../core/prisma/db';
 
 /** The scalar columns a member view reads. */
 type MemberRow = Pick<
@@ -516,8 +517,8 @@ export class MembersService {
    * The refusal is the same one `requireMemberIdForUser` gives, so a suspended
    * member is turned away at the door exactly as she is at sign-in.
    */
-  async requireActiveMember(memberId: string): Promise<MemberSummary> {
-    const member = await this.prisma.orm.public.Members
+  async requireActiveMember(memberId: string, client: DbClient = this.prisma.client): Promise<MemberSummary> {
+    const member = await client.orm.public.Members
       .select('id')
       .include('user', (user) =>
         user.select('displayName', 'firstName', 'fatherName', 'familyName', 'phone', 'status'),

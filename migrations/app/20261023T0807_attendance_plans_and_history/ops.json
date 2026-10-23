@@ -1,0 +1,551 @@
+[
+  {
+    "id": "addNativeEnumValue.AuditAction.ATTENDANCE_UPDATED",
+    "label": "Add value \"ATTENDANCE_UPDATED\" to enum type \"AuditAction\"",
+    "summary": "Adds value \"ATTENDANCE_UPDATED\" to enum type \"AuditAction\". A newly added enum value cannot be used until the transaction that adds it commits, so a migration that both appends a value and uses it in the same step will fail at apply.",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "type",
+        "name": "AuditAction"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure enum type \"AuditAction\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_type\" AS \"t\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"t\".\"typtype\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "e"
+        ]
+      },
+      {
+        "description": "ensure value \"ATTENDANCE_UPDATED\" is absent from enum type \"AuditAction\"",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_enum\" AS \"e\" INNER JOIN \"pg_type\" AS \"t\" ON \"t\".\"oid\" = \"e\".\"enumtypid\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"e\".\"enumlabel\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "ATTENDANCE_UPDATED"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add value \"ATTENDANCE_UPDATED\" to enum type \"AuditAction\"",
+        "sql": "ALTER TYPE \"public\".\"AuditAction\" ADD VALUE 'ATTENDANCE_UPDATED'"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify value \"ATTENDANCE_UPDATED\" exists on enum type \"AuditAction\"",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_enum\" AS \"e\" INNER JOIN \"pg_type\" AS \"t\" ON \"t\".\"oid\" = \"e\".\"enumtypid\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"e\".\"enumlabel\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "ATTENDANCE_UPDATED"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "addNativeEnumValue.AuditAction.ATTENDANCE_DELETED",
+    "label": "Add value \"ATTENDANCE_DELETED\" to enum type \"AuditAction\"",
+    "summary": "Adds value \"ATTENDANCE_DELETED\" to enum type \"AuditAction\". A newly added enum value cannot be used until the transaction that adds it commits, so a migration that both appends a value and uses it in the same step will fail at apply.",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "type",
+        "name": "AuditAction"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure enum type \"AuditAction\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_type\" AS \"t\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"t\".\"typtype\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "e"
+        ]
+      },
+      {
+        "description": "ensure value \"ATTENDANCE_DELETED\" is absent from enum type \"AuditAction\"",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_enum\" AS \"e\" INNER JOIN \"pg_type\" AS \"t\" ON \"t\".\"oid\" = \"e\".\"enumtypid\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"e\".\"enumlabel\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "ATTENDANCE_DELETED"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add value \"ATTENDANCE_DELETED\" to enum type \"AuditAction\"",
+        "sql": "ALTER TYPE \"public\".\"AuditAction\" ADD VALUE 'ATTENDANCE_DELETED'"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify value \"ATTENDANCE_DELETED\" exists on enum type \"AuditAction\"",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_enum\" AS \"e\" INNER JOIN \"pg_type\" AS \"t\" ON \"t\".\"oid\" = \"e\".\"enumtypid\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"t\".\"typnamespace\" WHERE (\"n\".\"nspname\" = $1 AND \"t\".\"typname\" = $2 AND \"e\".\"enumlabel\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "AuditAction",
+          "ATTENDANCE_DELETED"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "dropIndex.subscriptions.subscriptions_one_active_per_member",
+    "label": "Drop index \"subscriptions_one_active_per_member\"",
+    "operationClass": "widening",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "subscriptions_one_active_per_member",
+        "table": "subscriptions"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"subscriptions_one_active_per_member\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"subscriptions_one_active_per_member\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "drop index \"subscriptions_one_active_per_member\"",
+        "sql": "DROP INDEX \"public\".\"subscriptions_one_active_per_member\"",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"subscriptions_one_active_per_member\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"subscriptions_one_active_per_member\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.attendance.locker_key_label_snapshot",
+    "label": "Add column \"locker_key_label_snapshot\" to \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "locker_key_label_snapshot",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"locker_key_label_snapshot\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "locker_key_label_snapshot"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"locker_key_label_snapshot\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\" ADD COLUMN \"locker_key_label_snapshot\" character varying(32)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"locker_key_label_snapshot\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "locker_key_label_snapshot"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.attendance.plan_id",
+    "label": "Add column \"plan_id\" to \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "plan_id",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"plan_id\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "plan_id"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"plan_id\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\" ADD COLUMN \"plan_id\" uuid"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"plan_id\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "plan_id"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.attendance.plan_name_snapshot",
+    "label": "Add column \"plan_name_snapshot\" to \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "plan_name_snapshot",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"plan_name_snapshot\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "plan_name_snapshot"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"plan_name_snapshot\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\" ADD COLUMN \"plan_name_snapshot\" jsonb"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"plan_name_snapshot\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "plan_name_snapshot"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.attendance.subscription_id",
+    "label": "Add column \"subscription_id\" to \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "subscription_id",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"subscription_id\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "subscription_id"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"subscription_id\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\" ADD COLUMN \"subscription_id\" uuid"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"subscription_id\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "attendance",
+          "subscription_id"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.attendance.attendance_completed_checked_in_at_id_idx",
+    "label": "Create index \"attendance_completed_checked_in_at_id_idx\" on \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "attendance_completed_checked_in_at_id_idx",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"attendance_completed_checked_in_at_id_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_completed_checked_in_at_id_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"attendance_completed_checked_in_at_id_idx\"",
+        "sql": "CREATE INDEX \"attendance_completed_checked_in_at_id_idx\" ON \"public\".\"attendance\" (\"checked_in_at\", \"id\") WHERE ((checked_out_at IS NOT NULL))",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"attendance_completed_checked_in_at_id_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_completed_checked_in_at_id_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.attendance.attendance_plan_id_checked_in_at_id_idx",
+    "label": "Create index \"attendance_plan_id_checked_in_at_id_idx\" on \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "attendance_plan_id_checked_in_at_id_idx",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"attendance_plan_id_checked_in_at_id_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_plan_id_checked_in_at_id_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"attendance_plan_id_checked_in_at_id_idx\"",
+        "sql": "CREATE INDEX \"attendance_plan_id_checked_in_at_id_idx\" ON \"public\".\"attendance\" (\"plan_id\", \"checked_in_at\", \"id\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"attendance_plan_id_checked_in_at_id_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_plan_id_checked_in_at_id_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.attendance.attendance_subscription_id_checked_in_at_idx",
+    "label": "Create index \"attendance_subscription_id_checked_in_at_idx\" on \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "attendance_subscription_id_checked_in_at_idx",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"attendance_subscription_id_checked_in_at_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_subscription_id_checked_in_at_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"attendance_subscription_id_checked_in_at_idx\"",
+        "sql": "CREATE INDEX \"attendance_subscription_id_checked_in_at_idx\" ON \"public\".\"attendance\" (\"subscription_id\", \"checked_in_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"attendance_subscription_id_checked_in_at_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"attendance_subscription_id_checked_in_at_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.subscriptions.subscriptions_one_active_per_member_plan",
+    "label": "Create index \"subscriptions_one_active_per_member_plan\" on \"subscriptions\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "subscriptions_one_active_per_member_plan",
+        "table": "subscriptions"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"subscriptions_one_active_per_member_plan\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"subscriptions_one_active_per_member_plan\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"subscriptions_one_active_per_member_plan\"",
+        "sql": "CREATE UNIQUE INDEX \"subscriptions_one_active_per_member_plan\" ON \"public\".\"subscriptions\" (\"member_id\", \"plan_id\") WHERE ((status = 'ACTIVE'::\"MembershipStatus\"))",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"subscriptions_one_active_per_member_plan\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"subscriptions_one_active_per_member_plan\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.attendance.attendance_plan_id_fkey",
+    "label": "Add foreign key \"attendance_plan_id_fkey\" on \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "attendance_plan_id_fkey",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"attendance_plan_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "attendance_plan_id_fkey",
+          "public",
+          "\"public\".\"attendance\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"attendance_plan_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\"\nADD CONSTRAINT \"attendance_plan_id_fkey\"\nFOREIGN KEY (\"plan_id\")\nREFERENCES \"public\".\"membership_plans\" (\"id\")\nON DELETE SET NULL\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"attendance_plan_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "attendance_plan_id_fkey",
+          "public",
+          "\"public\".\"attendance\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.attendance.attendance_subscription_id_fkey",
+    "label": "Add foreign key \"attendance_subscription_id_fkey\" on \"attendance\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "attendance_subscription_id_fkey",
+        "table": "attendance"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"attendance_subscription_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "attendance_subscription_id_fkey",
+          "public",
+          "\"public\".\"attendance\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"attendance_subscription_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"attendance\"\nADD CONSTRAINT \"attendance_subscription_id_fkey\"\nFOREIGN KEY (\"subscription_id\")\nREFERENCES \"public\".\"subscriptions\" (\"id\")\nON DELETE SET NULL\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"attendance_subscription_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "attendance_subscription_id_fkey",
+          "public",
+          "\"public\".\"attendance\""
+        ]
+      }
+    ]
+  }
+]

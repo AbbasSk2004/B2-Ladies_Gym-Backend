@@ -409,7 +409,7 @@ describeIfDatabase('database invariants', () => {
           updatedAt: ts(new Date()),
         }),
       );
-      expect(await indexExists(DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER)).toBe(true);
+      expect(await indexExists(DbConstraint.SUBSCRIPTIONS_ONE_ACTIVE_PER_MEMBER_PLAN)).toBe(true);
     });
 
     it('refuses two pending requests at once', async () => {
