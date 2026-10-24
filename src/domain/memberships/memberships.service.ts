@@ -456,21 +456,26 @@ export class MembershipsService implements OnModuleInit {
     subscriptionId: string,
     actorId: string | null,
   ): Promise<boolean> {
-    const subscription = await tx.orm.public.Subscriptions.where({ id: subscriptionId }).first();
-    if (!subscription) throw errors.notFound('subscription');
-    if (subscription.status === 'ACTIVE') return false;
-    if (subscription.status === 'CANCELLED') {
-      throw new AppError(ErrorCode.INVALID_STATE, { context: { status: 'CANCELLED' } });
-    }
+    const target = await tx.orm.public.Subscriptions.where({ id: subscriptionId }).select('memberId').first();
+    if (!target) throw errors.notFound('subscription');
 
     // Serialise concurrent activations for this member. Without this, two
     // simultaneous settlements both read the same old end date and produce
     // overlapping periods.
-    await tx.orm.public.Subscriptions
-      .where((row) => row.memberId.eq(subscription.memberId))
-      .select('id')
+    const subscriptions = await tx.orm.public.Subscriptions
+      .where((row) => row.memberId.eq(target.memberId))
       .forUpdate()
       .all();
+
+    // Read state after locking: a concurrent callback may have activated it
+    // while we waited. An expired period was already used and cannot be
+    // reactivated by a late callback after a newer renewal superseded it.
+    const subscription = subscriptions.find((row) => row.id === subscriptionId);
+    if (!subscription) throw errors.notFound('subscription');
+    if (subscription.status === 'ACTIVE' || subscription.status === 'EXPIRED') return false;
+    if (subscription.status === 'CANCELLED') {
+      throw new AppError(ErrorCode.INVALID_STATE, { context: { status: 'CANCELLED' } });
+    }
 
     const now = new Date();
     const current = await tx.orm.public.Subscriptions

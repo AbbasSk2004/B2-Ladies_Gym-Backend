@@ -126,6 +126,7 @@ describe('memberships (integration)', () => {
       const response = await requestMembership(member.cookies);
       expect(response.status).toBe(201);
 
+      expect(response.body.isRenewal).toBe(false);
       expect(response.body.priceAtPurchaseMinor).toBe(PLAN_PRICE_USD.toString());
       expect(response.body.currencyAtPurchase).toBe('USD');
       expect(response.body.durationDaysAtPurchase).toBe(PLAN_DAYS);
@@ -252,7 +253,10 @@ describe('memberships (integration)', () => {
       expect(firstActive!.status).toBe('ACTIVE');
 
       // Renew while the first is still running.
-      const renewal = await requestMembership(member.cookies);
+      const renewal = await request(ctx.app.getHttpServer())
+        .post(`${API}/admin/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies)
+        .send({ memberId: member.memberId, planId, method: 'CASH' });
       expect(renewal.status).toBe(201);
       expect(renewal.body.isRenewal).toBe(true);
 
@@ -281,6 +285,65 @@ describe('memberships (integration)', () => {
         .where((row) => and(row.memberId.eq(member.memberId), row.status.eq('ACTIVE')))
         .aggregate((aggregate) => ({ n: aggregate.count() }))).n;
       expect(activeCount).toBe(1);
+
+      // A delayed callback for the superseded period must not replace the
+      // current renewal or restart the old period.
+      expect(await ctx.prisma.runInTransaction((tx) =>
+        memberships.activate(tx, first.body.id as string, null),
+      )).toBe(false);
+      const currentAfterReplay = await ctx.prisma.orm.public.Subscriptions.first({ id: renewal.body.id });
+      const oldAfterReplay = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
+      expect(currentAfterReplay!.status).toBe('ACTIVE');
+      expect(currentAfterReplay!.startsAt).toBe(renewalActive!.startsAt);
+      expect(currentAfterReplay!.endsAt).toBe(renewalActive!.endsAt);
+      expect(oldAfterReplay!.status).toBe('EXPIRED');
+    });
+
+    it('starts a fresh period after an expired subscription and preserves its history', async () => {
+      const member = await signUpMember('+96171111125');
+      const first = await requestMembership(member.cookies);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const oldEnd = new Date(Date.now() - 86_400_000);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
+        status: 'EXPIRED',
+        startsAt: asTimestamp<TimestamptzString<6>>(new Date(oldEnd.getTime() - PLAN_DAYS * 86_400_000)),
+        endsAt: asTimestamp<TimestamptzString<6>>(oldEnd),
+      });
+
+      const next = await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies)
+        .send({ memberId: member.memberId, planId, method: 'CASH' }).expect(201);
+      expect(next.body.isRenewal).toBe(false);
+      const beforeApproval = Date.now();
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${next.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const current = await ctx.prisma.orm.public.Subscriptions.first({ id: next.body.id });
+      const previous = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
+      expect(current!.status).toBe('ACTIVE');
+      expect(new Date(current!.startsAt!).getTime()).toBeGreaterThanOrEqual(beforeApproval);
+      expect(new Date(current!.startsAt!).getTime()).toBeLessThanOrEqual(Date.now());
+      expect(new Date(current!.endsAt!).getTime() - new Date(current!.startsAt!).getTime())
+        .toBe(PLAN_DAYS * 86_400_000);
+      expect(previous!.status).toBe('EXPIRED');
+      expect(new Date(previous!.endsAt!).getTime()).toBe(oldEnd.getTime());
+    });
+
+    it('applies concurrent activation callbacks only once', async () => {
+      const member = await signUpMember('+96171111126');
+      const created = await requestMembership(member.cookies);
+      const applied = await Promise.all([
+        ctx.prisma.runInTransaction((tx) => memberships.activate(tx, created.body.id as string, null)),
+        ctx.prisma.runInTransaction((tx) => memberships.activate(tx, created.body.id as string, null)),
+      ]);
+      expect(applied.filter(Boolean)).toHaveLength(1);
+      const notifications = await ctx.prisma.orm.public.Notifications
+        .where((row) => and(row.memberId.eq(member.memberId), row._type.eq('MEMBERSHIP_APPROVED')))
+        .all();
+      expect(notifications).toHaveLength(1);
+      const approvals = await ctx.prisma.orm.public.AuditLog
+        .where({ entityId: created.body.id as string, action: 'MEMBERSHIP_APPROVED' }).all();
+      expect(approvals).toHaveLength(1);
     });
 
     it('allows one ACTIVE membership plus one pending request', async () => {
