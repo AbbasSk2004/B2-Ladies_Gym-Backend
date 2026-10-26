@@ -16,6 +16,7 @@ import { matchingMemberIds } from '../members/member-search';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
 import { PaymentsService } from '../payments/payments.service';
+import { activationPeriod, isSubscriptionUsable, type MembershipStartTiming } from './subscription-period';
 
 const EXPIRY_WARNING_DAYS = 5;
 const MS_PER_DAY = 86_400_000;
@@ -104,8 +105,8 @@ export class MembershipsService implements OnModuleInit {
    * This is the other half of the seam described in `payment-events.ts`:
    * `payments` announces, this module listens, and neither imports the other.
    *
-   * The handler is deliberately thin. All the rules — the one-ACTIVE-per-member
-   * index, the snapshotted duration, expiring the previous period first — already
+   * The handler is deliberately thin. All the rules — the one-ACTIVE-per-plan
+   * index, the snapshotted duration, carrying forward paid access — already
    * live in `activate`, and it is idempotent, so a replayed or duplicate
    * announcement is a no-op rather than a second period.
    *
@@ -149,9 +150,10 @@ export class MembershipsService implements OnModuleInit {
     method: PaymentMethod,
     actor: Actor,
     idempotencyKey?: string | null,
+    startTiming: MembershipStartTiming = 'IMMEDIATE',
   ): Promise<SubscriptionView> {
     try {
-      return await this.createRequest(memberId, planId, method, actor, idempotencyKey ?? null);
+      return await this.createRequest(memberId, planId, method, actor, idempotencyKey ?? null, startTiming);
     } catch (error) {
       /**
        * A repeated `Idempotency-Key` returns the ORIGINAL result.
@@ -181,18 +183,25 @@ export class MembershipsService implements OnModuleInit {
     method: PaymentMethod,
     actor: Actor,
     idempotencyKey: string | null,
+    startTiming: MembershipStartTiming,
   ): Promise<SubscriptionView> {
     const plan = await this.catalog.requireSellable(planId);
 
     return this.prisma.runInTransaction(async (tx) => {
-      const currentActive = await tx.orm.public.Subscriptions
-        .where((subscription) =>
-          and(subscription.memberId.eq(memberId), subscription.planId.eq(planId), subscription.status.eq('ACTIVE')),
-        )
-        .select('id')
-        .first();
-
       const now = new Date();
+      const active = await tx.orm.public.Subscriptions
+        .where((subscription) =>
+          and(subscription.memberId.eq(memberId), subscription.status.eq('ACTIVE'),
+            subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now))),
+        )
+        .orderBy((subscription) => subscription.endsAt.desc())
+        .all();
+      const currentActive = active.find((subscription) => subscription.planId === planId);
+      const latestCurrent = active.find((subscription) => isSubscriptionUsable(subscription, now));
+      // On a pending request, startsAt records the selected boundary. Activation
+      // rechecks the member's periods, since payment may settle days later.
+      const requestedStart = !currentActive && startTiming === 'AFTER_CURRENT' ? latestCurrent?.endsAt : null;
+
       const subscription = await tx.orm.public.Subscriptions.select('id').create({
         memberId,
         planId: plan.id,
@@ -209,7 +218,8 @@ export class MembershipsService implements OnModuleInit {
         // ---- state ----
         status: method === 'CASH' ? 'PENDING_APPROVAL' : 'PENDING_PAYMENT',
         requestedAt: asTimestamp<TimestamptzString<6>>(now),
-        isRenewal: currentActive !== null,
+        isRenewal: currentActive !== undefined,
+        ...(requestedStart ? { startsAt: asTimestamp<TimestamptzString<6>>(new Date(requestedStart)) } : {}),
         updatedAt: asTimestamp<TimestamptzString<6>>(now),
       });
 
@@ -240,6 +250,7 @@ export class MembershipsService implements OnModuleInit {
             method,
             amountMinor: plan.priceMinor.toString(),
             currency: plan.currencyCode,
+            startTiming: requestedStart ? 'AFTER_CURRENT' : currentActive ? 'RENEWAL' : 'IMMEDIATE',
           },
         },
         tx,
@@ -415,6 +426,13 @@ export class MembershipsService implements OnModuleInit {
       .all();
 
     const current = new Map<string, SubscriptionView>();
+    const now = new Date();
+    // A newly approved future plan must not hide the plan usable today.
+    for (const subscription of subscriptions) {
+      if (isSubscriptionUsable(subscription, now) && !current.has(subscription.memberId)) {
+        current.set(subscription.memberId, this.toView(subscription, subscription.payments[0]?.id ?? null));
+      }
+    }
     for (const status of CURRENT_PRIORITY) {
       for (const subscription of subscriptions) {
         if (subscription.status !== status) continue;
@@ -441,8 +459,8 @@ export class MembershipsService implements OnModuleInit {
    *
    *  1. At most one ACTIVE subscription per member and plan. The current one is expired
    *     BEFORE the new one is activated — the reverse order violates the partial
-   *     unique index. That failure is a feature: it catches an activation that
-   *     would otherwise leave two live subscriptions for the same plan.
+   *     unique index. The replacement inherits its start date and remaining
+   *     paid access; only the additional days chain from the previous end.
    *
    *  2. The period is computed from `durationDaysAtPurchase`, never from the
    *     live plan. A catalogue edit cannot retroactively change the length of a
@@ -464,6 +482,7 @@ export class MembershipsService implements OnModuleInit {
     // overlapping periods.
     const subscriptions = await tx.orm.public.Subscriptions
       .where((row) => row.memberId.eq(target.memberId))
+      .orderBy((row) => row.id.asc())
       .forUpdate()
       .all();
 
@@ -478,17 +497,14 @@ export class MembershipsService implements OnModuleInit {
     }
 
     const now = new Date();
-    const current = await tx.orm.public.Subscriptions
-      .where((row) =>
-        and(
-          row.memberId.eq(subscription.memberId),
-          row.planId.eq(subscription.planId),
-          row.status.eq('ACTIVE'),
-          row.id.neq(subscriptionId),
-        ),
-      )
-      .orderBy((row) => row.endsAt.desc())
-      .first();
+    const active = subscriptions.filter((row) => row.id !== subscriptionId && row.status === 'ACTIVE')
+      .sort((a, b) => Date.parse(b.endsAt ?? '') - Date.parse(a.endsAt ?? ''));
+    const current = active.find((row) => row.planId === subscription.planId) ?? null;
+    const latestCurrent = active.find((row) => isSubscriptionUsable(row, now));
+    const { startsAt: start, endsAt, paidPeriodStartsAt } = activationPeriod(
+      now, subscription.durationDaysAtPurchase, current,
+      subscription.startsAt ? latestCurrent?.endsAt ?? null : null,
+    );
 
     if (current) {
       await tx.orm.public.Subscriptions.where({ id: current.id }).update({
@@ -497,17 +513,13 @@ export class MembershipsService implements OnModuleInit {
       });
     }
 
-    const chainedEnd = current?.endsAt ?? null;
-    const start =
-      chainedEnd && new Date(chainedEnd).getTime() > now.getTime() ? new Date(chainedEnd) : now;
-    const endsAt = new Date(start.getTime() + subscription.durationDaysAtPurchase * MS_PER_DAY);
-
     await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
       status: 'ACTIVE',
       startsAt: asTimestamp<TimestamptzString<6>>(start),
       endsAt: asTimestamp<TimestamptzString<6>>(endsAt),
       approvedAt: asTimestamp<TimestamptzString<6>>(now),
       approvedById: actorId,
+      isRenewal: current !== null && current.endsAt !== null && Date.parse(current.endsAt) > now.getTime(),
       updatedAt: asTimestamp<TimestamptzString<6>>(now),
     });
 
@@ -521,8 +533,9 @@ export class MembershipsService implements OnModuleInit {
         metadata: {
           startsAt: start.toISOString(),
           endsAt: endsAt.toISOString(),
+          paidPeriodStartsAt: paidPeriodStartsAt.toISOString(),
           durationDays: subscription.durationDaysAtPurchase,
-          chainedFrom: current?.id ?? null,
+          chainedFrom: current?.id ?? (subscription.startsAt ? latestCurrent?.id ?? null : null),
         },
       },
       tx,
@@ -558,6 +571,7 @@ export class MembershipsService implements OnModuleInit {
       const subscriptions = await tx.orm.public.Subscriptions
         .where({ memberId: subscription.memberId })
         .select('id', 'status')
+        .orderBy((row) => row.id.asc())
         .forUpdate()
         .all();
       const current = subscriptions.find((row) => row.id === subscriptionId);
@@ -696,23 +710,25 @@ export class MembershipsService implements OnModuleInit {
   /**
    * Expires lapsed memberships.
    *
-   * Idempotent: it is a single conditional UPDATE, so running it twice changes
-   * nothing, and a missed run is harmless because the next one catches up. The
-   * advisory lock lives in the job wrapper.
+   * Rows are locked and rechecked inside the transaction, so cancellation or
+   * activation cannot race the expiry notifications. The advisory lock lives
+   * in the job wrapper; a missed run is caught by the next one.
    */
   async expireDue(now: Date = new Date()): Promise<number> {
-    const due = await this.prisma.orm.public.Subscriptions
-      .where((subscription) =>
-        and(
-          subscription.status.eq('ACTIVE'),
-          subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
-        ),
-      )
-      .select('id', 'memberId', 'planNameSnapshot')
-      .all();
-    if (due.length === 0) return 0;
+    const count = await this.prisma.runInTransaction(async (tx) => {
+      const due = await tx.orm.public.Subscriptions
+        .where((subscription) =>
+          and(
+            subscription.status.eq('ACTIVE'),
+            subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
+          ),
+        )
+        .select('id', 'memberId', 'planNameSnapshot')
+        .orderBy((subscription) => subscription.id.asc())
+        .forUpdate()
+        .all();
+      if (due.length === 0) return 0;
 
-    await this.prisma.runInTransaction(async (tx) => {
       await tx.orm.public.Subscriptions
         .where((subscription) => subscription.id.in(due.map((d) => d.id)))
         .updateAll({
@@ -731,29 +747,33 @@ export class MembershipsService implements OnModuleInit {
           },
         });
       }
+      return due.length;
     });
 
-    this.logger.log(`Expired ${due.length} membership(s)`);
-    return due.length;
+    if (count > 0) this.logger.log(`Expired ${count} membership(s)`);
+    return count;
   }
 
   /** Warns members whose membership ends within the warning window. */
   async remindExpiring(now: Date = new Date()): Promise<number> {
     const horizon = new Date(now.getTime() + EXPIRY_WARNING_DAYS * MS_PER_DAY);
 
-    const expiring = await this.prisma.orm.public.Subscriptions
-      .where((subscription) =>
-        and(
-          subscription.status.eq('ACTIVE'),
-          subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now)),
-          subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(horizon)),
-        ),
-      )
-      .select('id', 'memberId', 'planNameSnapshot', 'endsAt')
-      .all();
-    if (expiring.length === 0) return 0;
-
-    await this.prisma.runInTransaction(async (tx) => {
+    return this.prisma.runInTransaction(async (tx) => {
+      // Select and lock inside the notification transaction, so a renewal
+      // committed before this read cannot leave a reminder for the old period.
+      const expiring = await tx.orm.public.Subscriptions
+        .where((subscription) =>
+          and(
+            subscription.status.eq('ACTIVE'),
+            subscription.startsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
+            subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now)),
+            subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(horizon)),
+          ),
+        )
+        .select('id', 'memberId', 'planNameSnapshot', 'endsAt')
+        .orderBy((subscription) => subscription.id.asc())
+        .forUpdate()
+        .all();
       for (const subscription of expiring) {
         await this.notifications.push(tx, {
           memberId: subscription.memberId,
@@ -765,9 +785,8 @@ export class MembershipsService implements OnModuleInit {
           },
         });
       }
+      return expiring.length;
     });
-
-    return expiring.length;
   }
 
   /* ------------------------------------------------------------------ */
@@ -819,7 +838,7 @@ export class MembershipsService implements OnModuleInit {
       paymentId,
       isLapsed: isActive && endsAt !== null && new Date(endsAt).getTime() <= now,
       isExpiringSoon:
-        isActive &&
+        isSubscriptionUsable(subscription) &&
         daysRemaining !== null &&
         daysRemaining >= 0 &&
         daysRemaining <= EXPIRY_WARNING_DAYS,

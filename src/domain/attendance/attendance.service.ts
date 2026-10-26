@@ -20,6 +20,7 @@ import { escapeLikePattern } from '../../core/util/sql';
 import { LockersService } from '../lockers/lockers.service';
 import { MembersService } from '../members/members.service';
 import { MembershipsService } from '../memberships/memberships.service';
+import { isSubscriptionUsable } from '../memberships/subscription-period';
 import type { CheckInDto, CheckOutDto, UpdateAttendanceDto } from './dto/attendance.dto';
 import { validateVisitOrder, validateVisitTime, visitDateRange } from './attendance-time';
 import type {
@@ -161,10 +162,10 @@ export class AttendanceService {
   private async requireSubscription(tx: TxContext, subscriptionId: string, memberId: string, active: boolean) {
     const subscription = await tx.orm.public.Subscriptions
       .where({ id: subscriptionId })
-      .select('id', 'memberId', 'planId', 'planNameSnapshot', 'status')
+      .select('id', 'memberId', 'planId', 'planNameSnapshot', 'status', 'startsAt', 'endsAt')
       .forUpdate()
       .first();
-    if (!subscription || subscription.memberId !== memberId || (active && subscription.status !== 'ACTIVE')) {
+    if (!subscription || subscription.memberId !== memberId || (active && !isSubscriptionUsable(subscription))) {
       throw new AppError(ErrorCode.MEMBERSHIP_NOT_ACTIVE, {
         message: 'Choose an active membership belonging to this member',
         details: { subscriptionId: ['activeMembership'] },

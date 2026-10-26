@@ -98,6 +98,7 @@ export class MySubscriptionsController {
       body.method,
       actorFrom(user, req),
       idempotencyKeyFrom(req),
+      body.startTiming,
     );
   }
 }
@@ -148,6 +149,7 @@ export class AdminMembershipsController {
       body.method,
       actorFrom(user, req),
       idempotencyKeyFrom(req),
+      body.startTiming,
     );
   }
 

@@ -5,6 +5,7 @@ import { and } from '@prisma/orm-postgres/orm-client';
 import { hashPassword } from '../src/core/auth/password';
 import { asTimestamp, asVarchar, type JsonValue } from '../src/core/prisma/types';
 import { MembershipsService } from '../src/domain/memberships/memberships.service';
+import { ClassPricingService } from '../src/domain/classes/class-pricing.service';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
@@ -115,6 +116,14 @@ describe('memberships (integration)', () => {
       .send({ planId, method });
   }
 
+  function additionalPlan(name = 'Pilates', durationDays = PLAN_DAYS) {
+    return ctx.prisma.orm.public.MembershipPlans.create({
+      name: { en: name, ar: name }, description: { en: '', ar: '' }, period: 'MONTHLY',
+      durationDays, priceMinor: 5500n, currencyCode: asVarchar<3>('USD'), entitlementMode: 'NONE',
+      benefits: [], limitations: [], status: 'PUBLISHED', updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+    });
+  }
+
   /* ================================================================== */
   /* Historical snapshots                                                */
   /* ================================================================== */
@@ -214,11 +223,7 @@ describe('memberships (integration)', () => {
       await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
       const firstActive = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
-      const secondPlan = await ctx.prisma.orm.public.MembershipPlans.create({
-        name: { en: 'Pilates', ar: 'Pilates' }, description: { en: '', ar: '' }, period: 'MONTHLY',
-        durationDays: 30, priceMinor: 5500n, currencyCode: asVarchar<3>('USD'), entitlementMode: 'NONE',
-        benefits: [], limitations: [], status: 'PUBLISHED', updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
-      });
+      const secondPlan = await additionalPlan();
       const second = await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies)
         .send({ memberId: member.memberId, planId: secondPlan.id, method: 'CASH' }).expect(201);
@@ -233,7 +238,7 @@ describe('memberships (integration)', () => {
       expect(new Date(active.find((row) => row.id === first.body.id)!.endsAt!).getTime()).toBe(new Date(firstActive!.endsAt!).getTime());
     });
 
-    it('chains a renewal from the end of the current period, and supersedes it', async () => {
+    it('extends an early same-plan renewal without losing today’s check-in eligibility', async () => {
       const member = await signUpMember('+96171111121');
 
       // First membership, paid at the desk.
@@ -248,6 +253,11 @@ describe('memberships (integration)', () => {
         .set('Cookie', adminCookies)
         .expect(204);
 
+      const fiveDaysLeft = new Date(Date.now() + 5 * 86_400_000);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
+        startsAt: asTimestamp<TimestamptzString<6>>(new Date(fiveDaysLeft.getTime() - PLAN_DAYS * 86_400_000)),
+        endsAt: asTimestamp<TimestamptzString<6>>(fiveDaysLeft),
+      });
       const firstActive = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
       expect(firstActive).not.toBeNull();
       expect(firstActive!.status).toBe('ACTIVE');
@@ -275,8 +285,9 @@ describe('memberships (integration)', () => {
       expect(renewalActive).not.toBeNull();
       expect(firstAfter).not.toBeNull();
 
-      // The renewal starts exactly where the previous period ended...
-      expect(new Date(renewalActive!.startsAt!).getTime()).toBe(new Date(firstActive!.endsAt!).getTime());
+      // The replacement carries current access; the purchased days extend the end.
+      expect(new Date(renewalActive!.startsAt!).getTime()).toBe(new Date(firstActive!.startsAt!).getTime());
+      expect(new Date(renewalActive!.endsAt!).getTime()).toBe(new Date(firstActive!.endsAt!).getTime() + PLAN_DAYS * 86_400_000);
       // ...and the previous one is no longer ACTIVE, so the partial unique
       // index holds and the member never has two live memberships.
       expect(firstAfter!.status).toBe('EXPIRED');
@@ -285,6 +296,9 @@ describe('memberships (integration)', () => {
         .where((row) => and(row.memberId.eq(member.memberId), row.status.eq('ACTIVE')))
         .aggregate((aggregate) => ({ n: aggregate.count() }))).n;
       expect(activeCount).toBe(1);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/attendance/check-in`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies)
+        .send({ memberId: member.memberId, subscriptionId: renewalActive!.id }).expect(201);
 
       // A delayed callback for the superseded period must not replace the
       // current renewal or restart the old period.
@@ -297,6 +311,130 @@ describe('memberships (integration)', () => {
       expect(currentAfterReplay!.startsAt).toBe(renewalActive!.startsAt);
       expect(currentAfterReplay!.endsAt).toBe(renewalActive!.endsAt);
       expect(oldAfterReplay!.status).toBe('EXPIRED');
+    });
+
+    it.each(['ADMIN', 'MEMBER'] as const)('schedules a different plan through %s and keeps the current plan usable', async (audience) => {
+      const member = await signUpMember('+96171111888');
+      const first = await requestMembership(member.cookies);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const firstActive = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
+      const secondPlan = await additionalPlan();
+      const second = await request(ctx.app.getHttpServer())
+        .post(`${API}/${audience === 'ADMIN' ? 'admin' : 'me'}/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', audience === 'ADMIN' ? adminCookies : member.cookies)
+        .send({ ...(audience === 'ADMIN' ? { memberId: member.memberId } : {}), planId: secondPlan.id, method: 'CASH', startTiming: 'AFTER_CURRENT' })
+        .expect(201);
+      expect(second.body.isRenewal).toBe(false);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${second.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const scheduled = await ctx.prisma.orm.public.Subscriptions.first({ id: second.body.id });
+      const previous = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
+      expect(previous!.status).toBe('ACTIVE');
+      expect(previous!.endsAt).toBe(firstActive!.endsAt);
+      expect(scheduled!.status).toBe('ACTIVE');
+      expect(new Date(scheduled!.startsAt!).getTime()).toBe(new Date(previous!.endsAt!).getTime());
+      expect(new Date(scheduled!.endsAt!).getTime() - new Date(scheduled!.startsAt!).getTime()).toBe(PLAN_DAYS * 86_400_000);
+      expect((await memberships.currentForMember(member.memberId))!.id).toBe(previous!.id);
+      const pricing = ctx.app.get(ClassPricingService);
+      expect((await pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' })).access.mode).toBe('INCLUDED');
+      const checkIn = (subscriptionId: string) => request(ctx.app.getHttpServer()).post(`${API}/admin/attendance/check-in`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).send({ memberId: member.memberId, subscriptionId });
+      const premature = await checkIn(scheduled!.id);
+      expect(premature.status).toBe(409);
+      expect(premature.body.error.code).toBe('MEMBERSHIP_NOT_ACTIVE');
+      const visit = await checkIn(previous!.id).expect(201);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/attendance/${visit.body.id}/check-out`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).send({}).expect(200);
+      expect(await memberships.expireDue()).toBe(0);
+
+      // Advance the stored boundary to today: access switches without needing a job to activate it.
+      const boundary = new Date(Date.now() - 1000);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: previous!.id }).update({ endsAt: asTimestamp<TimestamptzString<6>>(boundary) });
+      await ctx.prisma.orm.public.Subscriptions.where({ id: scheduled!.id }).update({ startsAt: asTimestamp<TimestamptzString<6>>(boundary) });
+      expect((await memberships.currentForMember(member.memberId))!.id).toBe(scheduled!.id);
+      expect((await pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' })).access.mode).toBe('NONE');
+      await checkIn(previous!.id).expect(409);
+      await checkIn(scheduled!.id).expect(201);
+      expect(await memberships.expireDue()).toBe(1);
+      expect((await ctx.prisma.orm.public.Subscriptions.first({ id: scheduled!.id }))!.status).toBe('ACTIVE');
+    });
+
+    it('preserves the current class allowance on early renewal and resets it at the paid-cycle boundary', async () => {
+      const member = await signUpMember('+96171111890');
+      await ctx.prisma.orm.public.MembershipPlans.where({ id: planId }).update({ includedPerCycle: 1 });
+      const first = await requestMembership(member.cookies).expect(201);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const now = Date.now();
+      await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
+        startsAt: asTimestamp<TimestamptzString<6>>(new Date(now - 25 * 86_400_000)),
+        endsAt: asTimestamp<TimestamptzString<6>>(new Date(now + 5 * 86_400_000)),
+      });
+      const session = await ctx.prisma.orm.public.ClassSessions.create({
+        title: { en: 'Pilates', ar: 'بيلاتس' }, description: { en: '', ar: '' }, coachLabel: { en: 'Coach', ar: 'مدربة' },
+        startsAt: asTimestamp<TimestamptzString<6>>(new Date(now + 86_400_000)), durationMinutes: 60,
+        enrollmentDeadline: asTimestamp<TimestamptzString<6>>(new Date(now + 3_600_000)),
+        minParticipants: 1, maxParticipants: 10, status: 'CONFIRMED', priceMinor: 1500n, currencyCode: asVarchar<3>('USD'),
+        updatedAt: asTimestamp<TimestamptzString<6>>(new Date()),
+      });
+      await ctx.prisma.orm.public.ClassEnrollments.create({
+        memberId: member.memberId, sessionId: session.id, status: 'ACCEPTED', coveredByPlan: true, source: 'MEMBER',
+        requestedAt: asTimestamp<TimestamptzString<6>>(new Date(now - 86_400_000)),
+      });
+      // The renewal buys a different allowance, but the old cycle still governs today.
+      await ctx.prisma.orm.public.MembershipPlans.where({ id: planId }).update({ includedPerCycle: 2 });
+      const renewal = await requestMembership(member.cookies).expect(201);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${renewal.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const pricing = ctx.app.get(ClassPricingService);
+      const resolve = () => pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' });
+      expect((await resolve()).access.remaining).toBe(0);
+      const boundary = new Date(Date.now() - 1000);
+      await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({ endsAt: asTimestamp<TimestamptzString<6>>(boundary) });
+      await ctx.prisma.orm.public.Subscriptions.where({ id: renewal.body.id }).update({
+        endsAt: asTimestamp<TimestamptzString<6>>(new Date(boundary.getTime() + PLAN_DAYS * 86_400_000)),
+      });
+      const nextCycle = await resolve();
+      expect(nextCycle.access.remaining).toBe(2);
+      expect(nextCycle.coveredByPlan).toBe(true);
+    });
+
+    it('chains a different plan from the latest of multiple active plans', async () => {
+      const member = await signUpMember('+96171111891');
+      const first = await requestMembership(member.cookies).expect(201);
+      const approve = (id: string) => request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      await approve(first.body.id as string);
+      const laterPlan = await additionalPlan('Yoga', 45);
+      const later = await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies)
+        .send({ memberId: member.memberId, planId: laterPlan.id, method: 'CASH' }).expect(201);
+      await approve(later.body.id as string);
+      const laterActive = await ctx.prisma.orm.public.Subscriptions.first({ id: later.body.id });
+      const nextPlan = await additionalPlan();
+      const next = await request(ctx.app.getHttpServer()).post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', member.cookies)
+        .send({ planId: nextPlan.id, method: 'CASH', startTiming: 'AFTER_CURRENT' }).expect(201);
+      await approve(next.body.id as string);
+      const scheduled = await ctx.prisma.orm.public.Subscriptions.first({ id: next.body.id });
+      expect(new Date(scheduled!.startsAt!).getTime()).toBe(new Date(laterActive!.endsAt!).getTime());
+      expect((await ctx.prisma.orm.public.Subscriptions.where({ memberId: member.memberId }).where((s) => s.status.eq('ACTIVE')).all())).toHaveLength(3);
+    });
+
+    it('starts immediately when after-current is requested without an active plan', async () => {
+      const member = await signUpMember('+96171111889');
+      const created = await request(ctx.app.getHttpServer()).post(`${API}/me/subscriptions`)
+        .set(CSRF_HEADERS).set('Cookie', member.cookies)
+        .send({ planId, method: 'CASH', startTiming: 'AFTER_CURRENT' }).expect(201);
+      expect(created.body.startsAt).toBeNull();
+      const beforeApproval = Date.now();
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${created.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const active = await ctx.prisma.orm.public.Subscriptions.first({ id: created.body.id });
+      expect(new Date(active!.startsAt!).getTime()).toBeGreaterThanOrEqual(beforeApproval);
+      expect(new Date(active!.startsAt!).getTime()).toBeLessThanOrEqual(Date.now());
+      expect(new Date(active!.endsAt!).getTime() - new Date(active!.startsAt!).getTime()).toBe(PLAN_DAYS * 86_400_000);
     });
 
     it('starts a fresh period after an expired subscription and preserves its history', async () => {

@@ -1,4 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
+import { asTimestamp } from '../../core/prisma/types';
+import { isSubscriptionUsable, paidPeriodStart } from '../memberships/subscription-period';
 import type { TxContext } from '../../core/prisma/db';
 
 /**
@@ -9,6 +12,7 @@ import type { TxContext } from '../../core/prisma/db';
  * has — and only `orm` is read from it either way.
  */
 type OrmClient = Pick<TxContext, 'orm'>;
+const ACCESS_FIELDS = ['id', 'planId', 'status', 'startsAt', 'endsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot', 'isRenewal', 'durationDaysAtPurchase'] as const;
 
 /** Why a member may or may not take a class. Mirrors the frontend's reasons. */
 export type ClassAccessReason =
@@ -100,14 +104,21 @@ export class ClassPricingService {
     session: { priceMinor: bigint; currencyCode: string },
     options: { lockAllowance?: boolean } = {},
   ): Promise<PriceResolution> {
-    const subscription = await client.orm.public.Subscriptions
+    const selectionTime = asTimestamp<TimestamptzString<6>>(new Date());
+    const eligible = client.orm.public.Subscriptions
       .where((s) => s.memberId.eq(memberId))
       .where((s) => s.status.eq('ACTIVE'))
-      .select('id', 'startsAt', 'endsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot')
+      .where((s) => s.startsAt.lte(selectionTime))
+      .where((s) => s.endsAt.gt(selectionTime))
+      .select(...ACCESS_FIELDS)
       // Several plans may now be active; keep the newest plan's pricing rule
       // deterministic, matching the current-membership presentation.
-      .orderBy((subscription) => subscription.requestedAt.desc())
-      .first();
+      .orderBy((subscription) => subscription.requestedAt.desc());
+    // Lock the eligible read itself: a separate lock can return a cancelled or
+    // superseded row while leaving the earlier entitlement snapshot in use.
+    let subscription = await (options.lockAllowance ? eligible.forUpdate() : eligible).first();
+    const accessTime = new Date();
+    const now = asTimestamp<TimestamptzString<6>>(accessTime);
 
     const sessionPrice = (
       access: ClassAccess,
@@ -120,7 +131,7 @@ export class ClassPricingService {
       source,
     });
 
-    if (!subscription) {
+    if (!subscription || !isSubscriptionUsable(subscription, accessTime)) {
       return sessionPrice({
         mode: 'NONE',
         reason: 'NO_MEMBERSHIP',
@@ -143,19 +154,36 @@ export class ClassPricingService {
      * Only the booking path asks for this. A preview has no business holding a
      * lock, and an `eligibility` read that took one would block real bookings.
      */
-    if (options.lockAllowance) {
-      await client.orm.public.Subscriptions.where((s) => s.id.eq(subscription.id)).forUpdate().first();
+    const activeSubscriptionId = subscription.id;
+    const selectedPlanId = subscription.planId;
+    // Early renewals carry gym access forward, but must preserve the old cycle's
+    // entitlement and allowance until its end. Follow the exact renewal chain;
+    // after that boundary only the newly purchased cycle counts.
+    let cycleStart = paidPeriodStart(subscription);
+    while (cycleStart && cycleStart.getTime() > Date.parse(now) && subscription.isRenewal) {
+      const boundary = asTimestamp<TimestamptzString<6>>(cycleStart);
+      const previous = await client.orm.public.Subscriptions
+        .where({ memberId })
+        .where((s) => s.planId.eq(selectedPlanId))
+        .where((s) => s.status.eq('EXPIRED'))
+        .where((s) => s.endsAt.eq(boundary))
+        .select(...ACCESS_FIELDS)
+        .first();
+      if (!previous) break;
+      subscription = previous;
+      cycleStart = paidPeriodStart(subscription);
     }
 
     const base = {
       currencyCode: subscription.currencyAtPurchaseCode,
-      subscriptionId: subscription.id,
+      subscriptionId: activeSubscriptionId,
     };
 
     // An ACTIVE subscription always has a period; without one the entitlement
     // cannot be bounded, so it is treated as not granting anything. Held in
     // locals so the narrowing reaches the allowance count's predicate closures.
-    const periodStart = subscription.startsAt;
+    const periodStart = cycleStart && cycleStart.getTime() <= Date.parse(now)
+      ? asTimestamp<TimestamptzString<6>>(cycleStart) : subscription.startsAt;
     const periodEnd = subscription.endsAt;
     if (!periodStart || !periodEnd) {
       return sessionPrice({

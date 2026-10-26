@@ -1,4 +1,5 @@
 import { SignUpDto } from '../../identity/dto/auth.dto';
+import type { MembershipStartTiming } from '../../memberships/subscription-period';
 import { MEMBER_NAME } from '../../../core/util/normalize';
 import { Transform } from 'class-transformer';
 import {
@@ -167,6 +168,10 @@ export class RequestMembershipDto {
 
   @IsIn(['CASH', 'WHISH'], { message: 'isIn' })
   method!: 'CASH' | 'WHISH';
+
+  @IsOptional()
+  @IsIn(['IMMEDIATE', 'AFTER_CURRENT'], { message: 'isIn' })
+  startTiming?: MembershipStartTiming;
 }
 
 export class AdminCreateMembershipDto extends RequestMembershipDto {
