@@ -50,6 +50,52 @@ describe('scheduled-job locking', () => {
         .build(),
     );
 
+  /** Keep the winning lease active until every acquisition has completed. */
+  const contendForLock = async () => {
+    const contenderCount = 10;
+    let remaining = contenderCount;
+    let acquisitionsFinished!: () => void;
+    let finishJobs!: () => void;
+    const allAcquisitionsFinished = new Promise<void>((resolve) => {
+      acquisitionsFinished = resolve;
+    });
+    const jobsMayFinish = new Promise<void>((resolve) => {
+      finishJobs = resolve;
+    });
+    const reportAcquisition = () => {
+      if (--remaining === 0) acquisitionsFinished();
+    };
+
+    const attempts = Array.from({ length: contenderCount }, async (_, index) => {
+      let entered = false;
+      try {
+        return await prisma.withAdvisoryLock(KEY, async () => {
+          entered = true;
+          reportAcquisition();
+          await jobsMayFinish;
+          return index;
+        });
+      } finally {
+        // Rejected and failed acquisitions also count. Even a broken lock
+        // admitting multiple owners must finish and fail the assertions.
+        if (!entered) reportAcquisition();
+      }
+    });
+    const settled = Promise.allSettled(attempts);
+
+    try {
+      await allAcquisitionsFinished;
+      const held = await lockRows(KEY);
+      expect(Number(held[0]!.count)).toBe(1);
+    } finally {
+      finishJobs();
+      // Drain jobs even if inspecting the lease fails, before fixture cleanup.
+      await settled;
+    }
+
+    return Promise.all(attempts);
+  };
+
   beforeAll(async () => {
     prisma = new PrismaService();
     await prisma.ping();
@@ -112,19 +158,9 @@ describe('scheduled-job locking', () => {
   /* ---------------------------------------------------------------------- */
 
   it('admits exactly one caller when many contend at once', async () => {
-    // This is the property the advisory lock silently lost under a pooler:
-    // every caller believing it owns the job. Ten concurrent acquires, one
-    // winner — the others must all come back null.
-    const attempts = Array.from({ length: 10 }, (_, index) =>
-      prisma.withAdvisoryLock(KEY, async () => {
-        // Hold briefly so the others genuinely overlap rather than queueing
-        // behind an instant release.
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return index;
-      }),
-    );
-
-    const results = await Promise.all(attempts);
+    // A fixed sleep can release the lease before a cold pool has delivered
+    // every contender to PostgreSQL, allowing legitimate successive owners.
+    const results = await contendForLock();
     const winners = results.filter((r) => r !== null);
 
     expect(winners).toHaveLength(1);
@@ -148,6 +184,28 @@ describe('scheduled-job locking', () => {
     expect(lockable).toBe('recovered');
   });
 
+  it('rolls back a failed job transaction and releases its lease', async () => {
+    await expect(
+      prisma.withAdvisoryLock(KEY, () =>
+        prisma.runInTransaction(async (tx) => {
+          await tx.execute(
+            prisma.raw.sql`
+              INSERT INTO job_locks (lock_key, holder, expires_at)
+              VALUES (${OTHER_KEY}, gen_random_uuid(), now() + interval '1 hour')
+            `
+              .affectedCount()
+              .build(),
+          );
+          throw new Error('transaction exploded');
+        }),
+      ),
+    ).rejects.toThrow('transaction exploded');
+
+    expect(Number((await lockRows(OTHER_KEY))[0]!.count)).toBe(0);
+    expect(Number((await lockRows(KEY))[0]!.count)).toBe(0);
+    expect(await prisma.withAdvisoryLock(KEY, async () => 'recovered')).toBe('recovered');
+  });
+
   /* ---------------------------------------------------------------------- */
   /* 4. Expiry — the crash-recovery path                                    */
   /* ---------------------------------------------------------------------- */
@@ -165,6 +223,24 @@ describe('scheduled-job locking', () => {
 
     const result = await prisma.withAdvisoryLock(KEY, async () => 'stole-it');
     expect(result).toBe('stole-it');
+  });
+
+  it('admits exactly one concurrent caller after a lease expires', async () => {
+    await prisma.runtime().execute(
+      prisma.raw.sql`
+        INSERT INTO job_locks (lock_key, holder, expires_at)
+        VALUES (${KEY}, gen_random_uuid(), now() - interval '1 second')
+      `
+        .affectedCount()
+        .build(),
+    );
+
+    const results = await contendForLock();
+    const winners = results.filter((r) => r !== null);
+
+    expect(winners).toHaveLength(1);
+    expect(results.filter((r) => r === null)).toHaveLength(9);
+    expect(Number((await lockRows(KEY))[0]!.count)).toBe(0);
   });
 
   it('refuses to run while a lease is still live', async () => {
