@@ -64,6 +64,16 @@ export interface PaymentConfig {
   };
 }
 
+export interface WhatsAppConfig {
+  appId: string;
+  appSecret: string;
+  accessToken: string;
+  phoneNumberId: string;
+  businessAccountId: string;
+  graphApiVersion: string;
+  webhookVerifyToken: string;
+}
+
 export interface AppConfig {
   env: 'development' | 'test' | 'production';
   isProduction: boolean;
@@ -111,6 +121,9 @@ export interface AppConfig {
 
   mail: MailConfig;
   payments: PaymentConfig;
+
+  /** Optional credentials; each WhatsApp operation checks only what it needs. */
+  whatsapp: WhatsAppConfig;
 
   /**
    * Cloudinary, where the CMS's images live.
@@ -397,6 +410,16 @@ export function loadConfiguration(): AppConfig {
     );
   }
 
+  /* ---- WhatsApp --------------------------------------------------------- */
+
+  // GET callback verification needs only the verify token. Missing outbound
+  // credentials or the POST signing secret must not prevent that handshake
+  // or stop an otherwise configured application from starting.
+  const graphApiVersion = optional('WHATSAPP_GRAPH_API_VERSION', '');
+  if (graphApiVersion !== '' && !/^v[1-9]\d*\.\d+$/.test(graphApiVersion)) {
+    throw new ConfigError('WHATSAPP_GRAPH_API_VERSION must use the format v<major>.<minor>.');
+  }
+
   return Object.freeze({
     env,
     isProduction,
@@ -469,6 +492,16 @@ export function loadConfiguration(): AppConfig {
         webhookSecret: whishWebhookSecret,
         currency: oneOf('WHISH_CURRENCY', ['USD', 'LBP'] as const, 'LBP'),
       },
+    },
+
+    whatsapp: {
+      appId: optional('META_APP_ID', ''),
+      appSecret: optional('META_APP_SECRET', ''),
+      accessToken: optional('WHATSAPP_ACCESS_TOKEN', ''),
+      phoneNumberId: optional('WHATSAPP_PHONE_NUMBER_ID', ''),
+      businessAccountId: optional('WHATSAPP_BUSINESS_ACCOUNT_ID', ''),
+      graphApiVersion,
+      webhookVerifyToken: optional('WHATSAPP_WEBHOOK_VERIFY_TOKEN', ''),
     },
 
     throttle: { enabled: bool('THROTTLE_ENABLED', true) },

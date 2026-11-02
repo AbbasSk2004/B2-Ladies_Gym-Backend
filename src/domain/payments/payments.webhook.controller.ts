@@ -16,9 +16,8 @@ type RawBodyRequest = Request & { rawBody?: Buffer };
  * `@Public()` and `@SkipCsrf()` are both required and both deliberate. The
  * caller is a machine that holds no session and cannot set a custom browser
  * header; its authority is the signature over the body, checked in
- * `PaymentWebhookService` before anything else runs. This is the only route in
- * the application that opts out of the CSRF check, and it is the only one that
- * should ever do so.
+ * `PaymentWebhookService` before anything else runs. Only signed machine
+ * callbacks, including the Meta webhook, may opt out of the CSRF check.
  *
  * The route is NOT unauthenticated in any meaningful sense — it simply
  * authenticates by signature instead of by cookie.

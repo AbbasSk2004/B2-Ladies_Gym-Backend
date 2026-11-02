@@ -21,6 +21,7 @@ import { NotificationsModule } from './domain/notifications/notifications.module
 import { PaymentsModule } from './domain/payments/payments.module';
 import { ProgramsModule } from './domain/programs/programs.module';
 import { ProgressModule } from './domain/progress/progress.module';
+import { WhatsAppModule } from './domain/whatsapp/whatsapp.module';
 
 @Module({
   imports: [
@@ -62,6 +63,7 @@ import { ProgressModule } from './domain/progress/progress.module';
     LockersModule,
     ProgramsModule,
     ProgressModule,
+    WhatsAppModule,
   ],
   providers: [
     /**

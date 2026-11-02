@@ -65,6 +65,9 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
     exclude: [
       { path: 'health', method: RequestMethod.GET },
       { path: 'ready', method: RequestMethod.GET },
+      // Meta's callback URL is intentionally stable outside the versioned API.
+      { path: 'api/whatsapp/webhook', method: RequestMethod.GET },
+      { path: 'api/whatsapp/webhook', method: RequestMethod.POST },
     ],
   });
 
@@ -126,7 +129,7 @@ export function configureApp(app: NestExpressApplication, config: AppConfig): vo
 export async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
 
-  // `rawBody` is required to verify the payment provider's webhook signature:
+  // `rawBody` is required to verify payment and Meta webhook signatures:
   // a signature is computed over the exact bytes received, so the parsed object
   // cannot be used to check it.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {

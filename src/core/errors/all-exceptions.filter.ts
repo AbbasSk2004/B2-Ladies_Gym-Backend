@@ -34,18 +34,21 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request & { requestId?: string }>();
     const requestId = request?.requestId;
+    // Verification tokens arrive in query parameters. Log the path only so
+    // rejected handshakes (and routing errors) cannot disclose credentials.
+    const requestPath = request?.path ?? request?.url?.split('?')[0];
 
     const { status, body, logContext, isServerError } = this.translate(exception, requestId);
 
     if (isServerError) {
       this.logger.error(
-        `${request?.method} ${request?.url} → ${status} ${body.error.code}` +
+        `${request?.method} ${requestPath} → ${status} ${body.error.code}` +
           (requestId ? ` [${requestId}]` : ''),
         exception instanceof Error ? exception.stack : String(exception),
       );
     } else {
       this.logger.warn(
-        `${request?.method} ${request?.url} → ${status} ${body.error.code}` +
+        `${request?.method} ${requestPath} → ${status} ${body.error.code}` +
           (requestId ? ` [${requestId}]` : '') +
           (logContext ? ` ${JSON.stringify(logContext)}` : ''),
       );
@@ -63,6 +66,30 @@ export class AllExceptionsFilter implements ExceptionFilter {
     logContext?: Record<string, unknown>;
     isServerError: boolean;
   } {
+    /* ---- Express body-parser errors ---- */
+    // The parser's size error is not a Nest HttpException. Preserve the limit's
+    // 413 response without logging the error object, which can carry a body.
+    if (
+      exception !== null &&
+      typeof exception === 'object' &&
+      'type' in exception &&
+      exception.type === 'entity.too.large' &&
+      'status' in exception &&
+      exception.status === HttpStatus.PAYLOAD_TOO_LARGE
+    ) {
+      return {
+        status: HttpStatus.PAYLOAD_TOO_LARGE,
+        body: {
+          error: {
+            code: ErrorCode.INVALID_INPUT,
+            message: 'Request body is too large',
+            ...(requestId ? { requestId } : {}),
+          },
+        },
+        isServerError: false,
+      };
+    }
+
     /* ---- our own business errors ---- */
     if (exception instanceof AppError) {
       return {
@@ -98,7 +125,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
         body: {
           error: {
             code: mapped,
-            message: sanitiseHttpMessage(exception.message),
+            // Nest's parser and routing exceptions can contain submitted JSON
+            // or the full URL (including credentials in the query string).
+            message:
+              status === HttpStatus.BAD_REQUEST
+                ? 'Invalid request'
+                : status === HttpStatus.NOT_FOUND
+                  ? 'Resource not found'
+                  : sanitiseHttpMessage(exception.message),
             ...(details ? { details } : {}),
             ...(requestId ? { requestId } : {}),
           },

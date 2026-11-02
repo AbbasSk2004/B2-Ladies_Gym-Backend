@@ -20,8 +20,8 @@ export const Roles = (...roles: UserRole[]) => SetMetadata(ROLES, roles);
 /**
  * Exempt a route from the custom-header CSRF check.
  *
- * Only for machine callers that authenticate by signature instead — the payment
- * webhook. Never for anything a browser calls.
+ * Only for machine callers that authenticate by signature, such as payment
+ * and Meta webhooks. Never for anything a browser calls.
  */
 export const SkipCsrf = () => SetMetadata(SKIP_CSRF, true);
 
