@@ -24,9 +24,9 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'086e080b8c774514bfa32dc85dbf48b05350fd61418037d77b711887c3d21ca7'>;
+  StorageHashBase<'6142bfc0d9d74433756ce45296037c7202f381063d0959877550673bc35a618c'>;
 export type ExecutionHash =
-  ExecutionHashBase<'40e100d10c9d9dec1c6219f61d9bb218cee19d656dec69987a4bdedee9e9fdbd'>;
+  ExecutionHashBase<'4aa5a581af578c539ebc324f5b7516dd1a3c6030bd442acc203ae1d8e27d6c7b'>;
 export type ProfileHash =
   ProfileHashBase<'3916f444a8a17ad749191acf9e08dad97d1a327b88c2f1d45d12f240296aa8b2'>;
 
@@ -461,6 +461,7 @@ export type FieldOutputTypes = {
       readonly note: CodecTypes['pg/text@1']['output'] | null;
       readonly updatedAt: TimestamptzString<6>;
       readonly userId: CodecTypes['pg/uuid@1']['output'];
+      readonly whatsappConsent: CodecTypes['pg/jsonb@1']['output'] | null;
     };
     readonly MembershipPlans: {
       readonly benefits: CodecTypes['pg/jsonb@1']['output'];
@@ -593,6 +594,18 @@ export type FieldOutputTypes = {
       readonly subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
       readonly updatedAt: TimestamptzString<6>;
     };
+    readonly PendingSignups: {
+      readonly claimedAt: TimestamptzString<6> | null;
+      readonly consumedAt: TimestamptzString<6> | null;
+      readonly createdAt: TimestamptzString<6>;
+      readonly expiresAt: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly phoneNormalized: CodecTypes['pg/text@1']['output'];
+      readonly pollHash: CodecTypes['pg/text@1']['output'];
+      readonly prepared: CodecTypes['pg/jsonb@1']['output'];
+      readonly referenceHash: CodecTypes['pg/text@1']['output'];
+      readonly userId: CodecTypes['pg/uuid@1']['output'] | null;
+    };
     readonly PrismaMigrations: {
       readonly appliedStepsCount: CodecTypes['pg/int4@1']['output'];
       readonly checksum: Varchar<64>;
@@ -700,6 +713,67 @@ export type FieldOutputTypes = {
       readonly memberId: CodecTypes['pg/uuid@1']['output'];
       readonly note: Varchar<500> | null;
       readonly weightKg: Numeric<5, 2>;
+    };
+    readonly WhatsAppConnections: {
+      readonly automationsEnabled: CodecTypes['pg/bool@1']['output'];
+      readonly businessAccountId: CodecTypes['pg/text@1']['output'];
+      readonly coexistence: CodecTypes['pg/bool@1']['output'];
+      readonly connectedAt: TimestamptzString<6>;
+      readonly displayPhone: CodecTypes['pg/text@1']['output'];
+      readonly expiresAt: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/text@1']['output'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['output'];
+      readonly sync: CodecTypes['pg/jsonb@1']['output'];
+      readonly tokenEncrypted: CodecTypes['pg/text@1']['output'];
+    };
+    readonly WhatsAppInbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly businessAccountId: CodecTypes['pg/text@1']['output'];
+      readonly claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly eventKey: CodecTypes['pg/text@1']['output'];
+      readonly eventType: CodecTypes['pg/text@1']['output'];
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly kind: CodecTypes['pg/text@1']['output'];
+      readonly lastError: CodecTypes['pg/text@1']['output'] | null;
+      readonly lockedUntil: TimestamptzString<6> | null;
+      readonly nextAttemptAt: TimestamptzString<6>;
+      readonly occurredAt: CodecTypes['pg/text@1']['output'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['output'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['output'] | null;
+      readonly processedAt: TimestamptzString<6> | null;
+      readonly receivedAt: TimestamptzString<6>;
+      readonly status: CodecTypes['pg/text@1']['output'];
+    };
+    readonly WhatsAppOutbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly createdAt: TimestamptzString<6>;
+      readonly dedupeKey: CodecTypes['pg/text@1']['output'];
+      readonly deliveredAt: TimestamptzString<6> | null;
+      readonly deliveryStatus: CodecTypes['pg/text@1']['output'] | null;
+      readonly expectedExpiry: TimestamptzString<6> | null;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly kind: CodecTypes['pg/text@1']['output'];
+      readonly lastError: CodecTypes['pg/text@1']['output'] | null;
+      readonly lockedUntil: TimestamptzString<6> | null;
+      readonly memberId: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly messageId: CodecTypes['pg/text@1']['output'] | null;
+      readonly nextAttemptAt: TimestamptzString<6>;
+      readonly parameters: CodecTypes['pg/jsonb@1']['output'];
+      readonly readAt: TimestamptzString<6> | null;
+      readonly recipient: CodecTypes['pg/text@1']['output'];
+      readonly sentAt: TimestamptzString<6> | null;
+      readonly status: CodecTypes['pg/text@1']['output'];
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly templateName: CodecTypes['pg/text@1']['output'] | null;
+    };
+    readonly WhatsAppSignupAttempts: {
+      readonly adminId: CodecTypes['pg/uuid@1']['output'];
+      readonly claimedAt: TimestamptzString<6> | null;
+      readonly codeHash: CodecTypes['pg/text@1']['output'] | null;
+      readonly completedAt: TimestamptzString<6> | null;
+      readonly expiresAt: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
     };
     readonly WorkoutDays: {
       readonly id: CodecTypes['pg/uuid@1']['output'];
@@ -940,6 +1014,7 @@ export type FieldInputTypes = {
       readonly note: CodecTypes['pg/text@1']['input'] | null;
       readonly updatedAt: CodecTypes['pg/timestamptz-string@1']['input'];
       readonly userId: CodecTypes['pg/uuid@1']['input'];
+      readonly whatsappConsent: CodecTypes['pg/jsonb@1']['input'] | null;
     };
     readonly MembershipPlans: {
       readonly benefits: CodecTypes['pg/jsonb@1']['input'];
@@ -1072,6 +1147,18 @@ export type FieldInputTypes = {
       readonly subscriptionId: CodecTypes['pg/uuid@1']['input'] | null;
       readonly updatedAt: CodecTypes['pg/timestamptz-string@1']['input'];
     };
+    readonly PendingSignups: {
+      readonly claimedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly consumedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly createdAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly expiresAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly phoneNormalized: CodecTypes['pg/text@1']['input'];
+      readonly pollHash: CodecTypes['pg/text@1']['input'];
+      readonly prepared: CodecTypes['pg/jsonb@1']['input'];
+      readonly referenceHash: CodecTypes['pg/text@1']['input'];
+      readonly userId: CodecTypes['pg/uuid@1']['input'] | null;
+    };
     readonly PrismaMigrations: {
       readonly appliedStepsCount: CodecTypes['pg/int4@1']['input'];
       readonly checksum: CodecTypes['sql/varchar@1']['input'];
@@ -1179,6 +1266,67 @@ export type FieldInputTypes = {
       readonly memberId: CodecTypes['pg/uuid@1']['input'];
       readonly note: CodecTypes['sql/varchar@1']['input'] | null;
       readonly weightKg: CodecTypes['pg/numeric@1']['input'];
+    };
+    readonly WhatsAppConnections: {
+      readonly automationsEnabled: CodecTypes['pg/bool@1']['input'];
+      readonly businessAccountId: CodecTypes['pg/text@1']['input'];
+      readonly coexistence: CodecTypes['pg/bool@1']['input'];
+      readonly connectedAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly displayPhone: CodecTypes['pg/text@1']['input'];
+      readonly expiresAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/text@1']['input'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['input'];
+      readonly sync: CodecTypes['pg/jsonb@1']['input'];
+      readonly tokenEncrypted: CodecTypes['pg/text@1']['input'];
+    };
+    readonly WhatsAppInbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly businessAccountId: CodecTypes['pg/text@1']['input'];
+      readonly claimToken: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly eventKey: CodecTypes['pg/text@1']['input'];
+      readonly eventType: CodecTypes['pg/text@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly kind: CodecTypes['pg/text@1']['input'];
+      readonly lastError: CodecTypes['pg/text@1']['input'] | null;
+      readonly lockedUntil: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly nextAttemptAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly occurredAt: CodecTypes['pg/text@1']['input'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['input'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['input'] | null;
+      readonly processedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly receivedAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly status: CodecTypes['pg/text@1']['input'];
+    };
+    readonly WhatsAppOutbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly claimToken: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly createdAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly dedupeKey: CodecTypes['pg/text@1']['input'];
+      readonly deliveredAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly deliveryStatus: CodecTypes['pg/text@1']['input'] | null;
+      readonly expectedExpiry: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly kind: CodecTypes['pg/text@1']['input'];
+      readonly lastError: CodecTypes['pg/text@1']['input'] | null;
+      readonly lockedUntil: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly memberId: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly messageId: CodecTypes['pg/text@1']['input'] | null;
+      readonly nextAttemptAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly parameters: CodecTypes['pg/jsonb@1']['input'];
+      readonly readAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly recipient: CodecTypes['pg/text@1']['input'];
+      readonly sentAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly status: CodecTypes['pg/text@1']['input'];
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly templateName: CodecTypes['pg/text@1']['input'] | null;
+    };
+    readonly WhatsAppSignupAttempts: {
+      readonly adminId: CodecTypes['pg/uuid@1']['input'];
+      readonly claimedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly codeHash: CodecTypes['pg/text@1']['input'] | null;
+      readonly completedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly expiresAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
     };
     readonly WorkoutDays: {
       readonly id: CodecTypes['pg/uuid@1']['input'];
@@ -1429,6 +1577,7 @@ export type StorageColumnTypes = {
       readonly note: CodecTypes['pg/text@1']['output'] | null;
       readonly updated_at: TimestamptzString<6>;
       readonly user_id: CodecTypes['pg/uuid@1']['output'];
+      readonly whatsapp_consent: CodecTypes['pg/jsonb@1']['output'] | null;
     };
     readonly membership_plans: {
       readonly benefits: CodecTypes['pg/jsonb@1']['output'];
@@ -1561,6 +1710,18 @@ export type StorageColumnTypes = {
       readonly subscription_id: CodecTypes['pg/uuid@1']['output'] | null;
       readonly updated_at: TimestamptzString<6>;
     };
+    readonly pending_signups: {
+      readonly claimed_at: TimestamptzString<6> | null;
+      readonly consumed_at: TimestamptzString<6> | null;
+      readonly created_at: TimestamptzString<6>;
+      readonly expires_at: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly phone_normalized: CodecTypes['pg/text@1']['output'];
+      readonly poll_hash: CodecTypes['pg/text@1']['output'];
+      readonly prepared: CodecTypes['pg/jsonb@1']['output'];
+      readonly reference_hash: CodecTypes['pg/text@1']['output'];
+      readonly user_id: CodecTypes['pg/uuid@1']['output'] | null;
+    };
     readonly services: {
       readonly created_at: TimestamptzString<6>;
       readonly description: CodecTypes['pg/jsonb@1']['output'];
@@ -1658,6 +1819,67 @@ export type StorageColumnTypes = {
       readonly member_id: CodecTypes['pg/uuid@1']['output'];
       readonly note: Varchar<500> | null;
       readonly weight_kg: Numeric<5, 2>;
+    };
+    readonly whatsapp_connections: {
+      readonly automations_enabled: CodecTypes['pg/bool@1']['output'];
+      readonly business_account_id: CodecTypes['pg/text@1']['output'];
+      readonly coexistence: CodecTypes['pg/bool@1']['output'];
+      readonly connected_at: TimestamptzString<6>;
+      readonly display_phone: CodecTypes['pg/text@1']['output'];
+      readonly expires_at: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/text@1']['output'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['output'];
+      readonly sync: CodecTypes['pg/jsonb@1']['output'];
+      readonly token_encrypted: CodecTypes['pg/text@1']['output'];
+    };
+    readonly whatsapp_inbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly business_account_id: CodecTypes['pg/text@1']['output'];
+      readonly claim_token: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly event_key: CodecTypes['pg/text@1']['output'];
+      readonly event_type: CodecTypes['pg/text@1']['output'];
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly kind: CodecTypes['pg/text@1']['output'];
+      readonly last_error: CodecTypes['pg/text@1']['output'] | null;
+      readonly locked_until: TimestamptzString<6> | null;
+      readonly next_attempt_at: TimestamptzString<6>;
+      readonly occurred_at: CodecTypes['pg/text@1']['output'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['output'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['output'] | null;
+      readonly processed_at: TimestamptzString<6> | null;
+      readonly received_at: TimestamptzString<6>;
+      readonly status: CodecTypes['pg/text@1']['output'];
+    };
+    readonly whatsapp_outbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly claim_token: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly created_at: TimestamptzString<6>;
+      readonly dedupe_key: CodecTypes['pg/text@1']['output'];
+      readonly delivered_at: TimestamptzString<6> | null;
+      readonly delivery_status: CodecTypes['pg/text@1']['output'] | null;
+      readonly expected_expiry: TimestamptzString<6> | null;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly kind: CodecTypes['pg/text@1']['output'];
+      readonly last_error: CodecTypes['pg/text@1']['output'] | null;
+      readonly locked_until: TimestamptzString<6> | null;
+      readonly member_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly message_id: CodecTypes['pg/text@1']['output'] | null;
+      readonly next_attempt_at: TimestamptzString<6>;
+      readonly parameters: CodecTypes['pg/jsonb@1']['output'];
+      readonly read_at: TimestamptzString<6> | null;
+      readonly recipient: CodecTypes['pg/text@1']['output'];
+      readonly sent_at: TimestamptzString<6> | null;
+      readonly status: CodecTypes['pg/text@1']['output'];
+      readonly subscription_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly template_name: CodecTypes['pg/text@1']['output'] | null;
+    };
+    readonly whatsapp_signup_attempts: {
+      readonly admin_id: CodecTypes['pg/uuid@1']['output'];
+      readonly claimed_at: TimestamptzString<6> | null;
+      readonly code_hash: CodecTypes['pg/text@1']['output'] | null;
+      readonly completed_at: TimestamptzString<6> | null;
+      readonly expires_at: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
     };
     readonly workout_days: {
       readonly id: CodecTypes['pg/uuid@1']['output'];
@@ -1908,6 +2130,7 @@ export type StorageColumnInputTypes = {
       readonly note: CodecTypes['pg/text@1']['input'] | null;
       readonly updated_at: CodecTypes['pg/timestamptz-string@1']['input'];
       readonly user_id: CodecTypes['pg/uuid@1']['input'];
+      readonly whatsapp_consent: CodecTypes['pg/jsonb@1']['input'] | null;
     };
     readonly membership_plans: {
       readonly benefits: CodecTypes['pg/jsonb@1']['input'];
@@ -2040,6 +2263,18 @@ export type StorageColumnInputTypes = {
       readonly subscription_id: CodecTypes['pg/uuid@1']['input'] | null;
       readonly updated_at: CodecTypes['pg/timestamptz-string@1']['input'];
     };
+    readonly pending_signups: {
+      readonly claimed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly consumed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly created_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly expires_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly phone_normalized: CodecTypes['pg/text@1']['input'];
+      readonly poll_hash: CodecTypes['pg/text@1']['input'];
+      readonly prepared: CodecTypes['pg/jsonb@1']['input'];
+      readonly reference_hash: CodecTypes['pg/text@1']['input'];
+      readonly user_id: CodecTypes['pg/uuid@1']['input'] | null;
+    };
     readonly services: {
       readonly created_at: CodecTypes['pg/timestamptz-string@1']['input'];
       readonly description: CodecTypes['pg/jsonb@1']['input'];
@@ -2137,6 +2372,67 @@ export type StorageColumnInputTypes = {
       readonly member_id: CodecTypes['pg/uuid@1']['input'];
       readonly note: CodecTypes['sql/varchar@1']['input'] | null;
       readonly weight_kg: CodecTypes['pg/numeric@1']['input'];
+    };
+    readonly whatsapp_connections: {
+      readonly automations_enabled: CodecTypes['pg/bool@1']['input'];
+      readonly business_account_id: CodecTypes['pg/text@1']['input'];
+      readonly coexistence: CodecTypes['pg/bool@1']['input'];
+      readonly connected_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly display_phone: CodecTypes['pg/text@1']['input'];
+      readonly expires_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/text@1']['input'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['input'];
+      readonly sync: CodecTypes['pg/jsonb@1']['input'];
+      readonly token_encrypted: CodecTypes['pg/text@1']['input'];
+    };
+    readonly whatsapp_inbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly business_account_id: CodecTypes['pg/text@1']['input'];
+      readonly claim_token: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly event_key: CodecTypes['pg/text@1']['input'];
+      readonly event_type: CodecTypes['pg/text@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly kind: CodecTypes['pg/text@1']['input'];
+      readonly last_error: CodecTypes['pg/text@1']['input'] | null;
+      readonly locked_until: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly next_attempt_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly occurred_at: CodecTypes['pg/text@1']['input'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['input'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['input'] | null;
+      readonly processed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly received_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly status: CodecTypes['pg/text@1']['input'];
+    };
+    readonly whatsapp_outbox: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly claim_token: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly created_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly dedupe_key: CodecTypes['pg/text@1']['input'];
+      readonly delivered_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly delivery_status: CodecTypes['pg/text@1']['input'] | null;
+      readonly expected_expiry: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly kind: CodecTypes['pg/text@1']['input'];
+      readonly last_error: CodecTypes['pg/text@1']['input'] | null;
+      readonly locked_until: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly member_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly message_id: CodecTypes['pg/text@1']['input'] | null;
+      readonly next_attempt_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly parameters: CodecTypes['pg/jsonb@1']['input'];
+      readonly read_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly recipient: CodecTypes['pg/text@1']['input'];
+      readonly sent_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly status: CodecTypes['pg/text@1']['input'];
+      readonly subscription_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly template_name: CodecTypes['pg/text@1']['input'] | null;
+    };
+    readonly whatsapp_signup_attempts: {
+      readonly admin_id: CodecTypes['pg/uuid@1']['input'];
+      readonly claimed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly code_hash: CodecTypes['pg/text@1']['input'] | null;
+      readonly completed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly expires_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
     };
     readonly workout_days: {
       readonly id: CodecTypes['pg/uuid@1']['input'];
@@ -2418,6 +2714,7 @@ export namespace Models {
     note: CodecTypes['pg/text@1']['output'] | null;
     updatedAt: TimestamptzString<6>;
     userId: CodecTypes['pg/uuid@1']['output'];
+    whatsappConsent: CodecTypes['pg/jsonb@1']['output'] | null;
     attendances: public_Attendance[];
     classEnrollments: public_ClassEnrollments[];
     lockerAssignments: public_LockerAssignments[];
@@ -2426,6 +2723,7 @@ export namespace Models {
     subscriptions: public_Subscriptions[];
     user: public_Users;
     weightEntries: public_WeightEntries[];
+    whatsappOutbox: public_WhatsAppOutbox[];
     workoutPlans: public_WorkoutPlans | null;
     readonly [RelationKeys]?:
       | 'attendances'
@@ -2436,6 +2734,7 @@ export namespace Models {
       | 'subscriptions'
       | 'user'
       | 'weightEntries'
+      | 'whatsappOutbox'
       | 'workoutPlans';
   };
   export type public_MembershipPlans = {
@@ -2603,6 +2902,20 @@ export namespace Models {
       | 'settledBy'
       | 'subscription';
   };
+  export type public_PendingSignups = {
+    claimedAt: TimestamptzString<6> | null;
+    consumedAt: TimestamptzString<6> | null;
+    createdAt: TimestamptzString<6>;
+    expiresAt: TimestamptzString<6>;
+    id: CodecTypes['pg/uuid@1']['output'];
+    phoneNormalized: CodecTypes['pg/text@1']['output'];
+    pollHash: CodecTypes['pg/text@1']['output'];
+    prepared: CodecTypes['pg/jsonb@1']['output'];
+    referenceHash: CodecTypes['pg/text@1']['output'];
+    userId: CodecTypes['pg/uuid@1']['output'] | null;
+    users: public_Users | null;
+    readonly [RelationKeys]?: 'users';
+  };
   export type public_PrismaMigrations = {
     appliedStepsCount: CodecTypes['pg/int4@1']['output'];
     checksum: Varchar<64>;
@@ -2667,8 +2980,15 @@ export namespace Models {
     member: public_Members;
     payments: public_Payments[];
     plan: public_MembershipPlans;
+    whatsappOutbox: public_WhatsAppOutbox[];
     readonly [RelationKeys]?:
-      'approvedBy' | 'attendances' | 'currencies' | 'member' | 'payments' | 'plan';
+      | 'approvedBy'
+      | 'attendances'
+      | 'currencies'
+      | 'member'
+      | 'payments'
+      | 'plan'
+      | 'whatsappOutbox';
   };
   export type public_Testimonials = {
     id: CodecTypes['pg/uuid@1']['output'];
@@ -2726,8 +3046,10 @@ export namespace Models {
     members: public_Members | null;
     passwordResetCodes: public_PasswordResetCodes[];
     payments: public_Payments[];
+    pendingSignups: public_PendingSignups[];
     sessions: public_Sessions[];
     subscriptions: public_Subscriptions[];
+    whatsappSignupAttempts: public_WhatsAppSignupAttempts[];
     readonly [RelationKeys]?:
       | 'attendances'
       | 'auditLogs'
@@ -2738,8 +3060,10 @@ export namespace Models {
       | 'members'
       | 'passwordResetCodes'
       | 'payments'
+      | 'pendingSignups'
       | 'sessions'
-      | 'subscriptions';
+      | 'subscriptions'
+      | 'whatsappSignupAttempts';
   };
   export type public_WeightEntries = {
     createdAt: TimestamptzString<6>;
@@ -2750,6 +3074,74 @@ export namespace Models {
     weightKg: Numeric<5, 2>;
     member: public_Members;
     readonly [RelationKeys]?: 'member';
+  };
+  export type public_WhatsAppConnections = {
+    automationsEnabled: CodecTypes['pg/bool@1']['output'];
+    businessAccountId: CodecTypes['pg/text@1']['output'];
+    coexistence: CodecTypes['pg/bool@1']['output'];
+    connectedAt: TimestamptzString<6>;
+    displayPhone: CodecTypes['pg/text@1']['output'];
+    expiresAt: TimestamptzString<6>;
+    id: CodecTypes['pg/text@1']['output'];
+    phoneNumberId: CodecTypes['pg/text@1']['output'];
+    sync: CodecTypes['pg/jsonb@1']['output'];
+    tokenEncrypted: CodecTypes['pg/text@1']['output'];
+    readonly [RelationKeys]?: never;
+  };
+  export type public_WhatsAppInbox = {
+    attempts: CodecTypes['pg/int4@1']['output'];
+    businessAccountId: CodecTypes['pg/text@1']['output'];
+    claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+    eventKey: CodecTypes['pg/text@1']['output'];
+    eventType: CodecTypes['pg/text@1']['output'];
+    id: CodecTypes['pg/uuid@1']['output'];
+    kind: CodecTypes['pg/text@1']['output'];
+    lastError: CodecTypes['pg/text@1']['output'] | null;
+    lockedUntil: TimestamptzString<6> | null;
+    nextAttemptAt: TimestamptzString<6>;
+    occurredAt: CodecTypes['pg/text@1']['output'] | null;
+    payload: CodecTypes['pg/jsonb@1']['output'];
+    phoneNumberId: CodecTypes['pg/text@1']['output'] | null;
+    processedAt: TimestamptzString<6> | null;
+    receivedAt: TimestamptzString<6>;
+    status: CodecTypes['pg/text@1']['output'];
+    readonly [RelationKeys]?: never;
+  };
+  export type public_WhatsAppOutbox = {
+    attempts: CodecTypes['pg/int4@1']['output'];
+    claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+    createdAt: TimestamptzString<6>;
+    dedupeKey: CodecTypes['pg/text@1']['output'];
+    deliveredAt: TimestamptzString<6> | null;
+    deliveryStatus: CodecTypes['pg/text@1']['output'] | null;
+    expectedExpiry: TimestamptzString<6> | null;
+    id: CodecTypes['pg/uuid@1']['output'];
+    kind: CodecTypes['pg/text@1']['output'];
+    lastError: CodecTypes['pg/text@1']['output'] | null;
+    lockedUntil: TimestamptzString<6> | null;
+    memberId: CodecTypes['pg/uuid@1']['output'] | null;
+    messageId: CodecTypes['pg/text@1']['output'] | null;
+    nextAttemptAt: TimestamptzString<6>;
+    parameters: CodecTypes['pg/jsonb@1']['output'];
+    readAt: TimestamptzString<6> | null;
+    recipient: CodecTypes['pg/text@1']['output'];
+    sentAt: TimestamptzString<6> | null;
+    status: CodecTypes['pg/text@1']['output'];
+    subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
+    templateName: CodecTypes['pg/text@1']['output'] | null;
+    members: public_Members | null;
+    subscriptions: public_Subscriptions | null;
+    readonly [RelationKeys]?: 'members' | 'subscriptions';
+  };
+  export type public_WhatsAppSignupAttempts = {
+    adminId: CodecTypes['pg/uuid@1']['output'];
+    claimedAt: TimestamptzString<6> | null;
+    codeHash: CodecTypes['pg/text@1']['output'] | null;
+    completedAt: TimestamptzString<6> | null;
+    expiresAt: TimestamptzString<6>;
+    id: CodecTypes['pg/uuid@1']['output'];
+    users: public_Users;
+    readonly [RelationKeys]?: 'users';
   };
   export type public_WorkoutDays = {
     id: CodecTypes['pg/uuid@1']['output'];
@@ -2797,6 +3189,7 @@ export declare const models: {
     PaymentAttempts: Models.public_PaymentAttempts;
     PaymentEvents: Models.public_PaymentEvents;
     Payments: Models.public_Payments;
+    PendingSignups: Models.public_PendingSignups;
     PrismaMigrations: Models.public_PrismaMigrations;
     Services: Models.public_Services;
     Sessions: Models.public_Sessions;
@@ -2805,6 +3198,10 @@ export declare const models: {
     TrainingPackages: Models.public_TrainingPackages;
     Users: Models.public_Users;
     WeightEntries: Models.public_WeightEntries;
+    WhatsAppConnections: Models.public_WhatsAppConnections;
+    WhatsAppInbox: Models.public_WhatsAppInbox;
+    WhatsAppOutbox: Models.public_WhatsAppOutbox;
+    WhatsAppSignupAttempts: Models.public_WhatsAppSignupAttempts;
     WorkoutDays: Models.public_WorkoutDays;
     WorkoutPlans: Models.public_WorkoutPlans;
   };
@@ -4179,6 +4576,12 @@ type ContractBase = Omit<
                   readonly nullable: false;
                   readonly many: false;
                 };
+                readonly whatsapp_consent: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
               };
               primaryKey: { readonly columns: readonly ['id']; readonly name: 'members_pkey' };
               uniques: readonly [];
@@ -5274,6 +5677,111 @@ type ContractBase = Omit<
                 },
               ];
             };
+            readonly pending_signups: {
+              columns: {
+                readonly claimed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly consumed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly created_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly expires_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly phone_normalized: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly poll_hash: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly prepared: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly reference_hash: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly user_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'pending_signups_pkey';
+              };
+              uniques: readonly [
+                {
+                  readonly columns: readonly ['poll_hash'];
+                  readonly name: 'pending_signups_poll_hash_key';
+                },
+                {
+                  readonly columns: readonly ['reference_hash'];
+                  readonly name: 'pending_signups_reference_hash_key';
+                },
+              ];
+              indexes: readonly [
+                {
+                  readonly name: 'pending_signups_expiry_idx';
+                  readonly columns: readonly ['expires_at'];
+                  readonly unique: false;
+                },
+              ];
+              foreignKeys: readonly [
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'pending_signups';
+                    readonly columns: readonly ['user_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'users';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'pending_signups_user_id_fkey';
+                },
+              ];
+            };
             readonly services: {
               columns: {
                 readonly created_at: {
@@ -6159,6 +6667,500 @@ type ContractBase = Omit<
                 },
               ];
             };
+            readonly whatsapp_connections: {
+              columns: {
+                readonly automations_enabled: {
+                  readonly dataType: 'pg/bool';
+                  readonly codecId: 'pg/bool@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/bool@1', false>;
+                  };
+                  readonly many: false;
+                };
+                readonly business_account_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly coexistence: {
+                  readonly dataType: 'pg/bool';
+                  readonly codecId: 'pg/bool@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/bool@1', false>;
+                  };
+                  readonly many: false;
+                };
+                readonly connected_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly display_phone: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly expires_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly phone_number_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly sync: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/jsonb@1', {}>;
+                  };
+                  readonly many: false;
+                };
+                readonly token_encrypted: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'whatsapp_connections_pkey';
+              };
+              uniques: readonly [];
+              indexes: readonly [];
+              foreignKeys: readonly [];
+            };
+            readonly whatsapp_inbox: {
+              columns: {
+                readonly attempts: {
+                  readonly dataType: 'pg/int4';
+                  readonly codecId: 'pg/int4@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/int4@1', 0>;
+                  };
+                  readonly many: false;
+                };
+                readonly business_account_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly claim_token: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly event_key: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly event_type: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly kind: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly last_error: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly locked_until: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly next_attempt_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly occurred_at: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly payload: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly phone_number_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly processed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly received_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly status: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/text@1', 'PENDING'>;
+                  };
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'whatsapp_inbox_pkey';
+              };
+              uniques: readonly [
+                {
+                  readonly columns: readonly ['event_key'];
+                  readonly name: 'whatsapp_inbox_event_key_key';
+                },
+              ];
+              indexes: readonly [
+                {
+                  readonly name: 'whatsapp_inbox_account_idx';
+                  readonly columns: readonly [
+                    'business_account_id',
+                    'phone_number_id',
+                    'received_at',
+                  ];
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'whatsapp_inbox_pending_idx';
+                  readonly columns: readonly ['status', 'next_attempt_at'];
+                  readonly unique: false;
+                },
+              ];
+              foreignKeys: readonly [];
+            };
+            readonly whatsapp_outbox: {
+              columns: {
+                readonly attempts: {
+                  readonly dataType: 'pg/int4';
+                  readonly codecId: 'pg/int4@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/int4@1', 0>;
+                  };
+                  readonly many: false;
+                };
+                readonly claim_token: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly created_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly dedupe_key: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly delivered_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly delivery_status: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly expected_expiry: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly kind: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly last_error: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly locked_until: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly member_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly message_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly next_attempt_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly parameters: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly read_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly recipient: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly sent_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly status: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/text@1', 'PENDING'>;
+                  };
+                  readonly many: false;
+                };
+                readonly subscription_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly template_name: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'whatsapp_outbox_pkey';
+              };
+              uniques: readonly [
+                {
+                  readonly columns: readonly ['dedupe_key'];
+                  readonly name: 'whatsapp_outbox_dedupe_key_key';
+                },
+              ];
+              indexes: readonly [
+                {
+                  readonly name: 'whatsapp_outbox_message_idx';
+                  readonly columns: readonly ['message_id'];
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'whatsapp_outbox_pending_idx';
+                  readonly columns: readonly ['status', 'next_attempt_at'];
+                  readonly unique: false;
+                },
+              ];
+              foreignKeys: readonly [
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'whatsapp_outbox';
+                    readonly columns: readonly ['member_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'members';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'whatsapp_outbox_member_id_fkey';
+                },
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'whatsapp_outbox';
+                    readonly columns: readonly ['subscription_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'subscriptions';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'whatsapp_outbox_subscription_id_fkey';
+                },
+              ];
+            };
+            readonly whatsapp_signup_attempts: {
+              columns: {
+                readonly admin_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly claimed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly code_hash: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly completed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly expires_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'whatsapp_signup_attempts_pkey';
+              };
+              uniques: readonly [];
+              indexes: readonly [
+                {
+                  readonly name: 'whatsapp_signup_attempts_expiry_idx';
+                  readonly columns: readonly ['expires_at'];
+                  readonly unique: false;
+                },
+              ];
+              foreignKeys: readonly [
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'whatsapp_signup_attempts';
+                    readonly columns: readonly ['admin_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'users';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'whatsapp_signup_attempts_admin_id_fkey';
+                },
+              ];
+            };
             readonly workout_days: {
               columns: {
                 readonly id: {
@@ -6585,6 +7587,10 @@ type ContractBase = Omit<
       readonly model: 'PaymentEvents';
     };
     readonly payments: { readonly namespace: 'public' & NamespaceId; readonly model: 'Payments' };
+    readonly pending_signups: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'PendingSignups';
+    };
     readonly services: { readonly namespace: 'public' & NamespaceId; readonly model: 'Services' };
     readonly sessions: { readonly namespace: 'public' & NamespaceId; readonly model: 'Sessions' };
     readonly subscriptions: {
@@ -6603,6 +7609,22 @@ type ContractBase = Omit<
     readonly weight_entries: {
       readonly namespace: 'public' & NamespaceId;
       readonly model: 'WeightEntries';
+    };
+    readonly whatsapp_connections: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'WhatsAppConnections';
+    };
+    readonly whatsapp_inbox: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'WhatsAppInbox';
+    };
+    readonly whatsapp_outbox: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'WhatsAppOutbox';
+    };
+    readonly whatsapp_signup_attempts: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'WhatsAppSignupAttempts';
     };
     readonly workout_days: {
       readonly namespace: 'public' & NamespaceId;
@@ -7871,6 +8893,10 @@ type ContractBase = Omit<
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
               };
+              readonly whatsappConsent: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
             };
             readonly relations: {
               readonly attendances: {
@@ -7962,6 +8988,17 @@ type ContractBase = Omit<
                   readonly targetFields: readonly ['memberId'];
                 };
               };
+              readonly whatsappOutbox: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'WhatsAppOutbox';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['memberId'];
+                };
+              };
               readonly workoutPlans: {
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
@@ -7990,6 +9027,7 @@ type ContractBase = Omit<
                 readonly note: { readonly column: 'note' };
                 readonly updatedAt: { readonly column: 'updated_at' };
                 readonly userId: { readonly column: 'user_id' };
+                readonly whatsappConsent: { readonly column: 'whatsapp_consent' };
               };
             };
           };
@@ -8990,6 +10028,96 @@ type ContractBase = Omit<
               };
             };
           };
+          readonly PendingSignups: {
+            readonly fields: {
+              readonly claimedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly consumedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly createdAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly expiresAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly phoneNormalized: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly pollHash: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly prepared: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
+              readonly referenceHash: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly userId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+            };
+            readonly relations: {
+              readonly users: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Users';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['userId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+            };
+            readonly storage: {
+              readonly table: 'pending_signups';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly claimedAt: { readonly column: 'claimed_at' };
+                readonly consumedAt: { readonly column: 'consumed_at' };
+                readonly createdAt: { readonly column: 'created_at' };
+                readonly expiresAt: { readonly column: 'expires_at' };
+                readonly id: { readonly column: 'id' };
+                readonly phoneNormalized: { readonly column: 'phone_normalized' };
+                readonly pollHash: { readonly column: 'poll_hash' };
+                readonly prepared: { readonly column: 'prepared' };
+                readonly referenceHash: { readonly column: 'reference_hash' };
+                readonly userId: { readonly column: 'user_id' };
+              };
+            };
+          };
           readonly PrismaMigrations: {
             readonly fields: {
               readonly appliedStepsCount: {
@@ -9437,6 +10565,17 @@ type ContractBase = Omit<
                   readonly targetFields: readonly ['id'];
                 };
               };
+              readonly whatsappOutbox: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'WhatsAppOutbox';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['subscriptionId'];
+                };
+              };
             };
             readonly storage: {
               readonly table: 'subscriptions';
@@ -9876,6 +11015,17 @@ type ContractBase = Omit<
                   readonly targetFields: readonly ['settledById'];
                 };
               };
+              readonly pendingSignups: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'PendingSignups';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['userId'];
+                };
+              };
               readonly sessions: {
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
@@ -9896,6 +11046,17 @@ type ContractBase = Omit<
                 readonly on: {
                   readonly localFields: readonly ['id'];
                   readonly targetFields: readonly ['approvedById'];
+                };
+              };
+              readonly whatsappSignupAttempts: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'WhatsAppSignupAttempts';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['adminId'];
                 };
               };
             };
@@ -9982,6 +11143,417 @@ type ContractBase = Omit<
                 readonly memberId: { readonly column: 'member_id' };
                 readonly note: { readonly column: 'note' };
                 readonly weightKg: { readonly column: 'weight_kg' };
+              };
+            };
+          };
+          readonly WhatsAppConnections: {
+            readonly fields: {
+              readonly automationsEnabled: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/bool@1' };
+              };
+              readonly businessAccountId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly coexistence: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/bool@1' };
+              };
+              readonly connectedAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly displayPhone: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly expiresAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly phoneNumberId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly sync: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
+              readonly tokenEncrypted: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+            };
+            readonly relations: Record<string, never>;
+            readonly storage: {
+              readonly table: 'whatsapp_connections';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly automationsEnabled: { readonly column: 'automations_enabled' };
+                readonly businessAccountId: { readonly column: 'business_account_id' };
+                readonly coexistence: { readonly column: 'coexistence' };
+                readonly connectedAt: { readonly column: 'connected_at' };
+                readonly displayPhone: { readonly column: 'display_phone' };
+                readonly expiresAt: { readonly column: 'expires_at' };
+                readonly id: { readonly column: 'id' };
+                readonly phoneNumberId: { readonly column: 'phone_number_id' };
+                readonly sync: { readonly column: 'sync' };
+                readonly tokenEncrypted: { readonly column: 'token_encrypted' };
+              };
+            };
+          };
+          readonly WhatsAppInbox: {
+            readonly fields: {
+              readonly attempts: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int4@1' };
+              };
+              readonly businessAccountId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly claimToken: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly eventKey: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly eventType: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly kind: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly lastError: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly lockedUntil: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly nextAttemptAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly occurredAt: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly payload: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
+              readonly phoneNumberId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly processedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly receivedAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly status: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+            };
+            readonly relations: Record<string, never>;
+            readonly storage: {
+              readonly table: 'whatsapp_inbox';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly attempts: { readonly column: 'attempts' };
+                readonly businessAccountId: { readonly column: 'business_account_id' };
+                readonly claimToken: { readonly column: 'claim_token' };
+                readonly eventKey: { readonly column: 'event_key' };
+                readonly eventType: { readonly column: 'event_type' };
+                readonly id: { readonly column: 'id' };
+                readonly kind: { readonly column: 'kind' };
+                readonly lastError: { readonly column: 'last_error' };
+                readonly lockedUntil: { readonly column: 'locked_until' };
+                readonly nextAttemptAt: { readonly column: 'next_attempt_at' };
+                readonly occurredAt: { readonly column: 'occurred_at' };
+                readonly payload: { readonly column: 'payload' };
+                readonly phoneNumberId: { readonly column: 'phone_number_id' };
+                readonly processedAt: { readonly column: 'processed_at' };
+                readonly receivedAt: { readonly column: 'received_at' };
+                readonly status: { readonly column: 'status' };
+              };
+            };
+          };
+          readonly WhatsAppOutbox: {
+            readonly fields: {
+              readonly attempts: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int4@1' };
+              };
+              readonly claimToken: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly createdAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly dedupeKey: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly deliveredAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly deliveryStatus: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly expectedExpiry: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly kind: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly lastError: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly lockedUntil: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly memberId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly messageId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly nextAttemptAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly parameters: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
+              readonly readAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly recipient: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly sentAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly status: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly subscriptionId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly templateName: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+            };
+            readonly relations: {
+              readonly members: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Members';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['memberId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+              readonly subscriptions: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Subscriptions';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['subscriptionId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+            };
+            readonly storage: {
+              readonly table: 'whatsapp_outbox';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly attempts: { readonly column: 'attempts' };
+                readonly claimToken: { readonly column: 'claim_token' };
+                readonly createdAt: { readonly column: 'created_at' };
+                readonly dedupeKey: { readonly column: 'dedupe_key' };
+                readonly deliveredAt: { readonly column: 'delivered_at' };
+                readonly deliveryStatus: { readonly column: 'delivery_status' };
+                readonly expectedExpiry: { readonly column: 'expected_expiry' };
+                readonly id: { readonly column: 'id' };
+                readonly kind: { readonly column: 'kind' };
+                readonly lastError: { readonly column: 'last_error' };
+                readonly lockedUntil: { readonly column: 'locked_until' };
+                readonly memberId: { readonly column: 'member_id' };
+                readonly messageId: { readonly column: 'message_id' };
+                readonly nextAttemptAt: { readonly column: 'next_attempt_at' };
+                readonly parameters: { readonly column: 'parameters' };
+                readonly readAt: { readonly column: 'read_at' };
+                readonly recipient: { readonly column: 'recipient' };
+                readonly sentAt: { readonly column: 'sent_at' };
+                readonly status: { readonly column: 'status' };
+                readonly subscriptionId: { readonly column: 'subscription_id' };
+                readonly templateName: { readonly column: 'template_name' };
+              };
+            };
+          };
+          readonly WhatsAppSignupAttempts: {
+            readonly fields: {
+              readonly adminId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly claimedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly codeHash: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly completedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly expiresAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+            };
+            readonly relations: {
+              readonly users: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Users';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: false;
+                readonly on: {
+                  readonly localFields: readonly ['adminId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+            };
+            readonly storage: {
+              readonly table: 'whatsapp_signup_attempts';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly adminId: { readonly column: 'admin_id' };
+                readonly claimedAt: { readonly column: 'claimed_at' };
+                readonly codeHash: { readonly column: 'code_hash' };
+                readonly completedAt: { readonly column: 'completed_at' };
+                readonly expiresAt: { readonly column: 'expires_at' };
+                readonly id: { readonly column: 'id' };
               };
             };
           };
@@ -10308,6 +11880,14 @@ type ContractBase = Omit<
         {
           readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
           readonly ref: {
+            readonly entry: 'pending_signups';
+            readonly field: 'id';
+            readonly namespace: 'public';
+          };
+        },
+        {
+          readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
+          readonly ref: {
             readonly entry: 'services';
             readonly field: 'id';
             readonly namespace: 'public';
@@ -10357,6 +11937,30 @@ type ContractBase = Omit<
           readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
           readonly ref: {
             readonly entry: 'weight_entries';
+            readonly field: 'id';
+            readonly namespace: 'public';
+          };
+        },
+        {
+          readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
+          readonly ref: {
+            readonly entry: 'whatsapp_inbox';
+            readonly field: 'id';
+            readonly namespace: 'public';
+          };
+        },
+        {
+          readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
+          readonly ref: {
+            readonly entry: 'whatsapp_outbox';
+            readonly field: 'id';
+            readonly namespace: 'public';
+          };
+        },
+        {
+          readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
+          readonly ref: {
+            readonly entry: 'whatsapp_signup_attempts';
             readonly field: 'id';
             readonly namespace: 'public';
           };

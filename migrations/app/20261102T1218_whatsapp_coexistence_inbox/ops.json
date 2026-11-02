@@ -1,0 +1,809 @@
+[
+  {
+    "id": "table.pending_signups",
+    "label": "Create table \"pending_signups\"",
+    "summary": "Creates table \"pending_signups\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "pending_signups"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"pending_signups\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"pending_signups\"",
+        "sql": "CREATE TABLE \"public\".\"pending_signups\" (\n  \"claimed_at\" timestamptz(6),\n  \"consumed_at\" timestamptz(6),\n  \"created_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"expires_at\" timestamptz(6) NOT NULL,\n  \"id\" uuid NOT NULL,\n  \"phone_normalized\" text NOT NULL,\n  \"poll_hash\" text NOT NULL,\n  \"prepared\" jsonb NOT NULL,\n  \"reference_hash\" text NOT NULL,\n  \"user_id\" uuid,\n  CONSTRAINT \"pending_signups_pkey\" PRIMARY KEY (\"id\")\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"pending_signups\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "table.whatsapp_connections",
+    "label": "Create table \"whatsapp_connections\"",
+    "summary": "Creates table \"whatsapp_connections\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "whatsapp_connections"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"whatsapp_connections\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_connections\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"whatsapp_connections\"",
+        "sql": "CREATE TABLE \"public\".\"whatsapp_connections\" (\n  \"automations_enabled\" bool DEFAULT false NOT NULL,\n  \"business_account_id\" text NOT NULL,\n  \"coexistence\" bool DEFAULT false NOT NULL,\n  \"connected_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"display_phone\" text NOT NULL,\n  \"expires_at\" timestamptz(6) NOT NULL,\n  \"id\" text NOT NULL,\n  \"phone_number_id\" text NOT NULL,\n  \"sync\" jsonb DEFAULT '{}'::jsonb NOT NULL,\n  \"token_encrypted\" text NOT NULL,\n  CONSTRAINT \"whatsapp_connections_pkey\" PRIMARY KEY (\"id\"),\n  CONSTRAINT \"whatsapp_connections_singleton\" CHECK ((id = 'primary'::text))\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"whatsapp_connections\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_connections\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "table.whatsapp_inbox",
+    "label": "Create table \"whatsapp_inbox\"",
+    "summary": "Creates table \"whatsapp_inbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "whatsapp_inbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"whatsapp_inbox\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"whatsapp_inbox\"",
+        "sql": "CREATE TABLE \"public\".\"whatsapp_inbox\" (\n  \"attempts\" int4 DEFAULT 0 NOT NULL,\n  \"business_account_id\" text NOT NULL,\n  \"claim_token\" uuid,\n  \"event_key\" text NOT NULL,\n  \"event_type\" text NOT NULL,\n  \"id\" uuid NOT NULL,\n  \"kind\" text NOT NULL,\n  \"last_error\" text,\n  \"locked_until\" timestamptz(6),\n  \"next_attempt_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"occurred_at\" text,\n  \"payload\" jsonb NOT NULL,\n  \"phone_number_id\" text,\n  \"processed_at\" timestamptz(6),\n  \"received_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"status\" text DEFAULT 'PENDING' NOT NULL,\n  CONSTRAINT \"whatsapp_inbox_pkey\" PRIMARY KEY (\"id\")\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"whatsapp_inbox\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "table.whatsapp_outbox",
+    "label": "Create table \"whatsapp_outbox\"",
+    "summary": "Creates table \"whatsapp_outbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"whatsapp_outbox\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"whatsapp_outbox\"",
+        "sql": "CREATE TABLE \"public\".\"whatsapp_outbox\" (\n  \"attempts\" int4 DEFAULT 0 NOT NULL,\n  \"claim_token\" uuid,\n  \"created_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"dedupe_key\" text NOT NULL,\n  \"delivered_at\" timestamptz(6),\n  \"delivery_status\" text,\n  \"expected_expiry\" timestamptz(6),\n  \"id\" uuid NOT NULL,\n  \"kind\" text NOT NULL,\n  \"last_error\" text,\n  \"locked_until\" timestamptz(6),\n  \"member_id\" uuid,\n  \"message_id\" text,\n  \"next_attempt_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"parameters\" jsonb NOT NULL,\n  \"read_at\" timestamptz(6),\n  \"recipient\" text NOT NULL,\n  \"sent_at\" timestamptz(6),\n  \"status\" text DEFAULT 'PENDING' NOT NULL,\n  \"subscription_id\" uuid,\n  \"template_name\" text,\n  CONSTRAINT \"whatsapp_outbox_pkey\" PRIMARY KEY (\"id\")\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"whatsapp_outbox\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "table.whatsapp_signup_attempts",
+    "label": "Create table \"whatsapp_signup_attempts\"",
+    "summary": "Creates table \"whatsapp_signup_attempts\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "whatsapp_signup_attempts"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"whatsapp_signup_attempts\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_signup_attempts\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"whatsapp_signup_attempts\"",
+        "sql": "CREATE TABLE \"public\".\"whatsapp_signup_attempts\" (\n  \"admin_id\" uuid NOT NULL,\n  \"claimed_at\" timestamptz(6),\n  \"code_hash\" text,\n  \"completed_at\" timestamptz(6),\n  \"expires_at\" timestamptz(6) NOT NULL,\n  \"id\" uuid NOT NULL,\n  CONSTRAINT \"whatsapp_signup_attempts_pkey\" PRIMARY KEY (\"id\")\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"whatsapp_signup_attempts\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_signup_attempts\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.members.whatsapp_consent",
+    "label": "Add column \"whatsapp_consent\" to \"members\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "whatsapp_consent",
+        "table": "members"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"whatsapp_consent\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "members",
+          "whatsapp_consent"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"whatsapp_consent\"",
+        "sql": "ALTER TABLE \"public\".\"members\" ADD COLUMN \"whatsapp_consent\" jsonb"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"whatsapp_consent\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "members",
+          "whatsapp_consent"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.pending_signups.pending_signups_poll_hash_key",
+    "label": "Add unique constraint on \"pending_signups\" (poll_hash)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "pending_signups_poll_hash_key",
+        "table": "pending_signups"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"pending_signups_poll_hash_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_poll_hash_key",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"pending_signups_poll_hash_key\"",
+        "sql": "ALTER TABLE \"public\".\"pending_signups\" ADD CONSTRAINT \"pending_signups_poll_hash_key\" UNIQUE (\"poll_hash\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"pending_signups_poll_hash_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_poll_hash_key",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.pending_signups.pending_signups_reference_hash_key",
+    "label": "Add unique constraint on \"pending_signups\" (reference_hash)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "pending_signups_reference_hash_key",
+        "table": "pending_signups"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"pending_signups_reference_hash_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_reference_hash_key",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"pending_signups_reference_hash_key\"",
+        "sql": "ALTER TABLE \"public\".\"pending_signups\" ADD CONSTRAINT \"pending_signups_reference_hash_key\" UNIQUE (\"reference_hash\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"pending_signups_reference_hash_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_reference_hash_key",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.whatsapp_inbox.whatsapp_inbox_event_key_key",
+    "label": "Add unique constraint on \"whatsapp_inbox\" (event_key)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "whatsapp_inbox_event_key_key",
+        "table": "whatsapp_inbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"whatsapp_inbox_event_key_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_inbox_event_key_key",
+          "public",
+          "\"public\".\"whatsapp_inbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"whatsapp_inbox_event_key_key\"",
+        "sql": "ALTER TABLE \"public\".\"whatsapp_inbox\" ADD CONSTRAINT \"whatsapp_inbox_event_key_key\" UNIQUE (\"event_key\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"whatsapp_inbox_event_key_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_inbox_event_key_key",
+          "public",
+          "\"public\".\"whatsapp_inbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.whatsapp_outbox.whatsapp_outbox_dedupe_key_key",
+    "label": "Add unique constraint on \"whatsapp_outbox\" (dedupe_key)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "whatsapp_outbox_dedupe_key_key",
+        "table": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"whatsapp_outbox_dedupe_key_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_dedupe_key_key",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"whatsapp_outbox_dedupe_key_key\"",
+        "sql": "ALTER TABLE \"public\".\"whatsapp_outbox\" ADD CONSTRAINT \"whatsapp_outbox_dedupe_key_key\" UNIQUE (\"dedupe_key\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"whatsapp_outbox_dedupe_key_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_dedupe_key_key",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.pending_signups.pending_signups_expiry_idx",
+    "label": "Create index \"pending_signups_expiry_idx\" on \"pending_signups\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "pending_signups_expiry_idx",
+        "table": "pending_signups"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"pending_signups_expiry_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"pending_signups_expiry_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"pending_signups_expiry_idx\"",
+        "sql": "CREATE INDEX \"pending_signups_expiry_idx\" ON \"public\".\"pending_signups\" (\"expires_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"pending_signups_expiry_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"pending_signups_expiry_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.whatsapp_inbox.whatsapp_inbox_account_idx",
+    "label": "Create index \"whatsapp_inbox_account_idx\" on \"whatsapp_inbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "whatsapp_inbox_account_idx",
+        "table": "whatsapp_inbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"whatsapp_inbox_account_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox_account_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"whatsapp_inbox_account_idx\"",
+        "sql": "CREATE INDEX \"whatsapp_inbox_account_idx\" ON \"public\".\"whatsapp_inbox\" (\"business_account_id\", \"phone_number_id\", \"received_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"whatsapp_inbox_account_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox_account_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.whatsapp_inbox.whatsapp_inbox_pending_idx",
+    "label": "Create index \"whatsapp_inbox_pending_idx\" on \"whatsapp_inbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "whatsapp_inbox_pending_idx",
+        "table": "whatsapp_inbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"whatsapp_inbox_pending_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox_pending_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"whatsapp_inbox_pending_idx\"",
+        "sql": "CREATE INDEX \"whatsapp_inbox_pending_idx\" ON \"public\".\"whatsapp_inbox\" (\"status\", \"next_attempt_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"whatsapp_inbox_pending_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_inbox_pending_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.whatsapp_outbox.whatsapp_outbox_message_idx",
+    "label": "Create index \"whatsapp_outbox_message_idx\" on \"whatsapp_outbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "whatsapp_outbox_message_idx",
+        "table": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"whatsapp_outbox_message_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox_message_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"whatsapp_outbox_message_idx\"",
+        "sql": "CREATE INDEX \"whatsapp_outbox_message_idx\" ON \"public\".\"whatsapp_outbox\" (\"message_id\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"whatsapp_outbox_message_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox_message_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.whatsapp_outbox.whatsapp_outbox_pending_idx",
+    "label": "Create index \"whatsapp_outbox_pending_idx\" on \"whatsapp_outbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "whatsapp_outbox_pending_idx",
+        "table": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"whatsapp_outbox_pending_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox_pending_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"whatsapp_outbox_pending_idx\"",
+        "sql": "CREATE INDEX \"whatsapp_outbox_pending_idx\" ON \"public\".\"whatsapp_outbox\" (\"status\", \"next_attempt_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"whatsapp_outbox_pending_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_outbox_pending_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.whatsapp_signup_attempts.whatsapp_signup_attempts_expiry_idx",
+    "label": "Create index \"whatsapp_signup_attempts_expiry_idx\" on \"whatsapp_signup_attempts\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "whatsapp_signup_attempts_expiry_idx",
+        "table": "whatsapp_signup_attempts"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"whatsapp_signup_attempts_expiry_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_signup_attempts_expiry_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"whatsapp_signup_attempts_expiry_idx\"",
+        "sql": "CREATE INDEX \"whatsapp_signup_attempts_expiry_idx\" ON \"public\".\"whatsapp_signup_attempts\" (\"expires_at\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"whatsapp_signup_attempts_expiry_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_signup_attempts_expiry_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.pending_signups.pending_signups_user_id_fkey",
+    "label": "Add foreign key \"pending_signups_user_id_fkey\" on \"pending_signups\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "pending_signups_user_id_fkey",
+        "table": "pending_signups"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"pending_signups_user_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_user_id_fkey",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"pending_signups_user_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"pending_signups\"\nADD CONSTRAINT \"pending_signups_user_id_fkey\"\nFOREIGN KEY (\"user_id\")\nREFERENCES \"public\".\"users\" (\"id\")\nON DELETE CASCADE\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"pending_signups_user_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "pending_signups_user_id_fkey",
+          "public",
+          "\"public\".\"pending_signups\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.whatsapp_outbox.whatsapp_outbox_member_id_fkey",
+    "label": "Add foreign key \"whatsapp_outbox_member_id_fkey\" on \"whatsapp_outbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "whatsapp_outbox_member_id_fkey",
+        "table": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"whatsapp_outbox_member_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_member_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"whatsapp_outbox_member_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"whatsapp_outbox\"\nADD CONSTRAINT \"whatsapp_outbox_member_id_fkey\"\nFOREIGN KEY (\"member_id\")\nREFERENCES \"public\".\"members\" (\"id\")\nON DELETE CASCADE\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"whatsapp_outbox_member_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_member_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.whatsapp_outbox.whatsapp_outbox_subscription_id_fkey",
+    "label": "Add foreign key \"whatsapp_outbox_subscription_id_fkey\" on \"whatsapp_outbox\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "whatsapp_outbox_subscription_id_fkey",
+        "table": "whatsapp_outbox"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"whatsapp_outbox_subscription_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_subscription_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"whatsapp_outbox_subscription_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"whatsapp_outbox\"\nADD CONSTRAINT \"whatsapp_outbox_subscription_id_fkey\"\nFOREIGN KEY (\"subscription_id\")\nREFERENCES \"public\".\"subscriptions\" (\"id\")\nON DELETE SET NULL\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"whatsapp_outbox_subscription_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_outbox_subscription_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_outbox\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.whatsapp_signup_attempts.whatsapp_signup_attempts_admin_id_fkey",
+    "label": "Add foreign key \"whatsapp_signup_attempts_admin_id_fkey\" on \"whatsapp_signup_attempts\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "whatsapp_signup_attempts_admin_id_fkey",
+        "table": "whatsapp_signup_attempts"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"whatsapp_signup_attempts_admin_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_signup_attempts_admin_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_signup_attempts\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"whatsapp_signup_attempts_admin_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"whatsapp_signup_attempts\"\nADD CONSTRAINT \"whatsapp_signup_attempts_admin_id_fkey\"\nFOREIGN KEY (\"admin_id\")\nREFERENCES \"public\".\"users\" (\"id\")\nON DELETE CASCADE\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"whatsapp_signup_attempts_admin_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "whatsapp_signup_attempts_admin_id_fkey",
+          "public",
+          "\"public\".\"whatsapp_signup_attempts\""
+        ]
+      }
+    ]
+  }
+]

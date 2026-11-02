@@ -76,8 +76,7 @@ describe('website CMS and content import (integration)', () => {
   });
 
   const asAdmin = (method: 'get' | 'post' | 'put' | 'patch' | 'delete', path: string) =>
-    request(ctx.app.getHttpServer())
-      [method](`${API}${path}`)
+    request(ctx.app.getHttpServer())[method](`${API}${path}`)
       .set('Cookie', adminCookies)
       // Every mutating browser request carries it. The guard rejects the rest,
       // which is a defence this suite also asserts below.

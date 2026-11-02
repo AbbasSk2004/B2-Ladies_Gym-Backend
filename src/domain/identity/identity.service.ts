@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
@@ -7,9 +7,10 @@ import { ErrorCode } from '../../core/errors/error-codes';
 import { MailService } from '../../core/mail/mail.service';
 import { hashPassword, needsRehash, verifyPassword } from '../../core/auth/password';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import type { TxContext } from '../../core/prisma/db';
 import { asNumeric, asVarchar, type JsonValue, type Member, type User } from '../../core/prisma/types';
 import { classifyContact, normalizeEmail, normalizePhone } from '../../core/util/normalize';
-import { MemberAccountsService } from './member-accounts.service';
+import { MemberAccountsService, type PreparedMemberAccount } from './member-accounts.service';
 import { toIso } from '../../core/util/dates';
 import type {
   ConfirmPasswordResetDto,
@@ -62,6 +63,98 @@ export class IdentityService {
   async signUp(input: SignUpDto, meta: RequestMeta): Promise<AuthedUser> {
     const { user } = await this.accounts.create(input, undefined, meta);
     return { id: user.id, role: 'MEMBER' };
+  }
+
+  async startWhatsAppSignup(input: SignUpDto) {
+    const connection = await this.prisma.runtime().query(this.prisma.raw.sql`
+      SELECT display_phone FROM whatsapp_connections
+      WHERE id = 'primary' AND coexistence AND expires_at > now()
+    `.returnsRow({ display_phone: 'pg/text@1' }).build());
+    const destination = connection[0] ? normalizePhone(connection[0].display_phone) : null;
+    if (!this.config.whatsapp.appSecret || !destination) {
+      throw new AppError(ErrorCode.SERVICE_UNAVAILABLE, { message: 'WhatsApp verification is temporarily unavailable' });
+    }
+    const prepared = await this.accounts.prepare(input);
+    await this.accounts.assertUnique(this.prisma.client, prepared.identity);
+    const reference = `GYM-VERIFY-${randomBytes(12).toString('hex').toUpperCase()}`;
+    const pollToken = randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+    await this.prisma.runtime().execute(this.prisma.raw.sql`
+      INSERT INTO pending_signups(id, reference_hash, poll_hash, phone_normalized, prepared, expires_at)
+      VALUES (${randomUUID()}::uuid, ${hashResetCode(reference)}, ${hashResetCode(pollToken)}, ${prepared.identity.phoneNormalized}, ${JSON.stringify(prepared)}::jsonb, ${expiresAt}::timestamptz)
+    `.affectedCount().build());
+    return { verification: { reference, pollToken, expiresAt,
+      whatsappUrl: `https://wa.me/${destination.slice(1)}?text=${encodeURIComponent(reference)}` } };
+  }
+
+  /** Only signed, live incoming messages on the connected account reach this method. */
+  async completeWhatsAppSignup(sender: string, body: string, onVerified?: (tx: TxContext) => Promise<unknown>): Promise<boolean> {
+    const reference = body.trim().toUpperCase();
+    const phone = normalizePhone(sender);
+    if (!phone || !/^GYM-VERIFY-[A-F0-9]{24}$/.test(reference)) return false;
+    return this.prisma.runInTransaction(async (tx) => {
+      const records = await tx.query(this.prisma.raw.sql`
+        SELECT id, prepared FROM pending_signups
+        WHERE reference_hash = ${hashResetCode(reference)} AND phone_normalized = ${phone}
+          AND consumed_at IS NULL AND expires_at > now()
+        FOR UPDATE
+      `.returnsRow({ id: 'pg/uuid@1', prepared: 'pg/jsonb@1' }).build());
+      const pending = records[0];
+      if (!pending) return false;
+      const prepared = pending.prepared as unknown as PreparedMemberAccount;
+      const { user } = await this.accounts.createPrepared(prepared, tx);
+      await onVerified?.(tx);
+      await tx.execute(this.prisma.raw.sql`
+        UPDATE pending_signups SET user_id = ${user.id}::uuid, consumed_at = now(), prepared = '{}'::jsonb
+        WHERE id = ${pending.id}::uuid
+      `.affectedCount().build());
+      return true;
+    });
+  }
+
+  async claimWhatsAppSignup(pollToken: string, onClaim?: (userId: string, tx: TxContext) => Promise<void>): Promise<{ status: 'pending' | 'expired' } | { status: 'verified'; userId: string }> {
+    if (!/^[a-f0-9]{64}$/.test(pollToken)) return { status: 'expired' };
+    return this.prisma.runInTransaction(async (tx) => {
+      const rows = await tx.query(this.prisma.raw.sql`
+        SELECT user_id, expires_at::text, claimed_at::text FROM pending_signups
+        WHERE poll_hash = ${hashResetCode(pollToken)} FOR UPDATE
+      `.returnsRow({ user_id: 'pg/uuid@1', expires_at: 'pg/text@1', claimed_at: 'pg/text@1' }).build());
+      const row = rows[0];
+      // A reference verified just before its deadline can still be claimed by
+      // its originating browser for 15 minutes; the reference itself is never extended.
+      if (!row || row.claimed_at || Date.parse(row.expires_at) + (row.user_id ? 15 * 60_000 : 0) <= Date.now()) return { status: 'expired' };
+      if (!row.user_id) return { status: 'pending' };
+      const user = await tx.orm.public.Users.select('id', 'status', 'role').first({ id: row.user_id });
+      if (!user || user.status !== 'ACTIVE' || user.role !== 'MEMBER') return { status: 'expired' };
+      await onClaim?.(user.id, tx);
+      await tx.execute(this.prisma.raw.sql`
+        UPDATE pending_signups SET claimed_at = now() WHERE poll_hash = ${hashResetCode(pollToken)}
+      `.affectedCount().build());
+      return { status: 'verified', userId: user.id };
+    });
+  }
+
+  async whatsappPreferences(userId: string) {
+    const rows = await this.prisma.runtime().query(this.prisma.raw.sql`
+      SELECT m.whatsapp_consent, u.phone_normalized FROM members m JOIN users u ON u.id = m.user_id WHERE u.id = ${userId}::uuid
+    `.returnsRow({ whatsapp_consent: 'pg/jsonb@1', phone_normalized: 'pg/varchar@1' }).build());
+    const row = rows[0];
+    if (!row) throw errors.notFound('member');
+    const consent = row.whatsapp_consent as Record<string, unknown> | null;
+    const current = consent?.phone === row.phone_normalized;
+    return { birthday: current && consent?.birthday === true, membershipExpiry: current && consent?.membershipExpiry === true,
+      updatedAt: typeof consent?.updatedAt === 'string' ? consent.updatedAt : null };
+  }
+
+  async updateWhatsAppPreferences(userId: string, input: { birthday: boolean; membershipExpiry: boolean }, meta: RequestMeta) {
+    await this.prisma.runInTransaction(async (tx) => {
+      await tx.execute(this.prisma.raw.sql`
+        UPDATE members m SET whatsapp_consent = jsonb_build_object('phone',u.phone_normalized,'birthday',${input.birthday}::boolean,'membershipExpiry',${input.membershipExpiry}::boolean,'updatedAt',now()), updated_at = now()
+        FROM users u WHERE u.id = m.user_id AND u.id = ${userId}::uuid
+      `.affectedCount().build());
+      await this.audit.record({ action: 'PROFILE_UPDATED', entity: 'PROFILE', entityId: userId, actorId: userId, actorRole: 'MEMBER', ip: meta.ip ?? null, userAgent: meta.userAgent ?? null }, tx);
+    });
+    return this.whatsappPreferences(userId);
   }
 
   /* ------------------------------------------------------------------ */

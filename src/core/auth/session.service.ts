@@ -1,10 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { Session, SessionAudience, UserRole } from '../prisma/types';
 import { asVarchar } from '../prisma/types';
 import { APP_CONFIG, type AppConfig } from '../config/app-config';
 import { PrismaService } from '../prisma/prisma.service';
+import type { TxContext } from '../prisma/db';
 
 export interface SessionUser {
   userId: string;
@@ -57,12 +58,13 @@ export class SessionService {
     audience: SessionAudience,
     meta: SessionMeta = {},
     rotatedFromId?: string,
+    transaction?: TxContext,
   ): Promise<string> {
     const token = randomBytes(TOKEN_BYTES).toString('base64url');
     const now = Date.now();
     const { absoluteMs, idleMs } = this.lifetime(audience);
 
-    await this.prisma.orm.public.Sessions.create({
+    await (transaction?.orm ?? this.prisma.orm).public.Sessions.create({
       userId,
       audience,
       tokenHash: asVarchar<64>(hashToken(token)),

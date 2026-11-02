@@ -24,6 +24,9 @@
 /** A timestamp column as the runtime returns it. */
 export type PgTimestampString = string;
 
+/** The gym's business calendar, shared by attendance and scheduled messages. */
+export const GYM_TIME_ZONE = 'Asia/Beirut';
+
 /**
  * A `Temporal.Instant`, as the contract's `temporal.updatedAt()` columns return.
  *

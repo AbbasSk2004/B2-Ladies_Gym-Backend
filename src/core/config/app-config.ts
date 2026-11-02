@@ -72,6 +72,13 @@ export interface WhatsAppConfig {
   businessAccountId: string;
   graphApiVersion: string;
   webhookVerifyToken: string;
+  embeddedSignupConfigId: string;
+  tokenEncryptionKey: string;
+  signupVerificationEnabled: boolean;
+  automationsEnabled: boolean;
+  birthdayTemplateName: string;
+  membershipExpiryTemplateName: string;
+  templateLanguage: string;
 }
 
 export interface AppConfig {
@@ -419,6 +426,10 @@ export function loadConfiguration(): AppConfig {
   if (graphApiVersion !== '' && !/^v[1-9]\d*\.\d+$/.test(graphApiVersion)) {
     throw new ConfigError('WHATSAPP_GRAPH_API_VERSION must use the format v<major>.<minor>.');
   }
+  const tokenEncryptionKey = optional('WHATSAPP_TOKEN_ENCRYPTION_KEY', '');
+  if (tokenEncryptionKey && (!/^[A-Za-z0-9+/]{43}=$/.test(tokenEncryptionKey) || Buffer.from(tokenEncryptionKey, 'base64').length !== 32)) {
+    throw new ConfigError('WHATSAPP_TOKEN_ENCRYPTION_KEY must be a base64 encoded 32-byte key.');
+  }
 
   return Object.freeze({
     env,
@@ -502,6 +513,13 @@ export function loadConfiguration(): AppConfig {
       businessAccountId: optional('WHATSAPP_BUSINESS_ACCOUNT_ID', ''),
       graphApiVersion,
       webhookVerifyToken: optional('WHATSAPP_WEBHOOK_VERIFY_TOKEN', ''),
+      embeddedSignupConfigId: optional('WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID', ''),
+      tokenEncryptionKey,
+      signupVerificationEnabled: bool('WHATSAPP_SIGNUP_VERIFICATION_ENABLED', false),
+      automationsEnabled: bool('WHATSAPP_AUTOMATIONS_ENABLED', false),
+      birthdayTemplateName: optional('WHATSAPP_BIRTHDAY_TEMPLATE_NAME', ''),
+      membershipExpiryTemplateName: optional('WHATSAPP_MEMBERSHIP_EXPIRY_TEMPLATE_NAME', ''),
+      templateLanguage: optional('WHATSAPP_TEMPLATE_LANGUAGE', ''),
     },
 
     throttle: { enabled: bool('THROTTLE_ENABLED', true) },

@@ -75,6 +75,8 @@ namespace public {
     subscriptions                      Subscriptions[]
     lockerAssignments                  LockerAssignments[]  @relation(name: "locker_assignments_assigned_by_id_fkey")
     lockerAssignmentsLockerAssignments LockerAssignments[]  @relation(name: "locker_assignments_released_by_id_fkey")
+    whatsappSignupAttempts WhatsAppSignupAttempts[]
+    pendingSignups PendingSignups[]
 
     @@index(expression: "lower(display_name::text)", map: "users_display_name_trgm_idx", where: "(display_name IS NOT NULL)", type: "gin")
     @@index([emailNormalized], map: "users_email_normalized_key", unique: true)
@@ -96,6 +98,8 @@ namespace public {
     goalWeightKg      Numeric(5, 2)?        @map("goal_weight_kg")
     emergencyContact  VarChar(32)?          @map("emergency_contact")
     note              String?
+    whatsappConsent   Jsonb?                @map("whatsapp_consent")
+    whatsappOutbox    WhatsAppOutbox[]
     archivedAt        TimestamptzString(6)? @map("archived_at")
     createdAt         TimestamptzString(6)  @default(now()) @map("created_at")
     updatedAt         TimestamptzString(6)  @map("updated_at")
@@ -430,6 +434,7 @@ namespace public {
   }
 
   model Subscriptions {
+    whatsappOutbox         WhatsAppOutbox[]
     id                     Uuid                      @id(map: "subscriptions_pkey") @default(uuid(7))
     memberId               Uuid                      @map("member_id")
     planId                 Uuid                      @map("plan_id")
@@ -664,6 +669,101 @@ namespace public {
     @@index([memberId, date], map: "weight_entries_member_id_date_key", unique: true)
     @@check(expression: "((weight_kg > (0)::numeric) AND (weight_kg < (400)::numeric))", map: "weight_entries_weight_range")
     @@map("weight_entries")
+  }
+
+  // WhatsApp transport records are separate from the member's in-app feed.
+  model WhatsAppInbox {
+    id Uuid @id(map: "whatsapp_inbox_pkey") @default(uuid(7))
+    eventKey String @unique(map: "whatsapp_inbox_event_key_key") @map("event_key")
+    kind String
+    eventType String @map("event_type")
+    businessAccountId String @map("business_account_id")
+    phoneNumberId String? @map("phone_number_id")
+    occurredAt String? @map("occurred_at")
+    payload Jsonb
+    receivedAt TimestamptzString(6) @default(now()) @map("received_at")
+    status String @default("PENDING")
+    attempts Int @default(0)
+    nextAttemptAt TimestamptzString(6) @default(now()) @map("next_attempt_at")
+    lockedUntil TimestamptzString(6)? @map("locked_until")
+    claimToken Uuid? @map("claim_token")
+    lastError String? @map("last_error")
+    processedAt TimestamptzString(6)? @map("processed_at")
+    @@index([status, nextAttemptAt], map: "whatsapp_inbox_pending_idx")
+    @@index([businessAccountId, phoneNumberId, receivedAt], map: "whatsapp_inbox_account_idx")
+    @@map("whatsapp_inbox")
+  }
+
+  model WhatsAppConnections {
+    id String @id(map: "whatsapp_connections_pkey")
+    businessAccountId String @map("business_account_id")
+    phoneNumberId String @map("phone_number_id")
+    displayPhone String @map("display_phone")
+    tokenEncrypted String @map("token_encrypted")
+    expiresAt TimestamptzString(6) @map("expires_at")
+    connectedAt TimestamptzString(6) @default(now()) @map("connected_at")
+    coexistence Boolean @default(false)
+    automationsEnabled Boolean @default(false) @map("automations_enabled")
+    sync Jsonb @default(json`{}`)
+    @@check(expression: "(id = 'primary'::text)", map: "whatsapp_connections_singleton")
+    @@map("whatsapp_connections")
+  }
+
+  model WhatsAppSignupAttempts {
+    id Uuid @id(map: "whatsapp_signup_attempts_pkey") @default(uuid(7))
+    adminId Uuid @map("admin_id")
+    expiresAt TimestamptzString(6) @map("expires_at")
+    claimedAt TimestamptzString(6)? @map("claimed_at")
+    completedAt TimestamptzString(6)? @map("completed_at")
+    codeHash String? @map("code_hash")
+    users Users @relation(fields: [adminId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "whatsapp_signup_attempts_admin_id_fkey", index: false)
+    @@index([expiresAt], map: "whatsapp_signup_attempts_expiry_idx")
+    @@map("whatsapp_signup_attempts")
+  }
+
+  model PendingSignups {
+    id Uuid @id(map: "pending_signups_pkey") @default(uuid(7))
+    referenceHash String @unique(map: "pending_signups_reference_hash_key") @map("reference_hash")
+    pollHash String @unique(map: "pending_signups_poll_hash_key") @map("poll_hash")
+    phoneNormalized String @map("phone_normalized")
+    prepared Jsonb
+    expiresAt TimestamptzString(6) @map("expires_at")
+    createdAt TimestamptzString(6) @default(now()) @map("created_at")
+    consumedAt TimestamptzString(6)? @map("consumed_at")
+    claimedAt TimestamptzString(6)? @map("claimed_at")
+    userId Uuid? @map("user_id")
+    users Users? @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "pending_signups_user_id_fkey", index: false)
+    @@index([expiresAt], map: "pending_signups_expiry_idx")
+    @@map("pending_signups")
+  }
+
+  model WhatsAppOutbox {
+    id Uuid @id(map: "whatsapp_outbox_pkey") @default(uuid(7))
+    dedupeKey String @unique(map: "whatsapp_outbox_dedupe_key_key") @map("dedupe_key")
+    memberId Uuid? @map("member_id")
+    subscriptionId Uuid? @map("subscription_id")
+    kind String
+    recipient String
+    templateName String? @map("template_name")
+    parameters Jsonb
+    expectedExpiry TimestamptzString(6)? @map("expected_expiry")
+    messageId String? @map("message_id")
+    status String @default("PENDING")
+    attempts Int @default(0)
+    nextAttemptAt TimestamptzString(6) @default(now()) @map("next_attempt_at")
+    lockedUntil TimestamptzString(6)? @map("locked_until")
+    claimToken Uuid? @map("claim_token")
+    lastError String? @map("last_error")
+    createdAt TimestamptzString(6) @default(now()) @map("created_at")
+    sentAt TimestamptzString(6)? @map("sent_at")
+    deliveryStatus String? @map("delivery_status")
+    deliveredAt TimestamptzString(6)? @map("delivered_at")
+    readAt TimestamptzString(6)? @map("read_at")
+    members Members? @relation(fields: [memberId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "whatsapp_outbox_member_id_fkey", index: false)
+    subscriptions Subscriptions? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "whatsapp_outbox_subscription_id_fkey", index: false)
+    @@index([status, nextAttemptAt], map: "whatsapp_outbox_pending_idx")
+    @@index([messageId], map: "whatsapp_outbox_message_idx")
+    @@map("whatsapp_outbox")
   }
 
   native_enum AuditAction {

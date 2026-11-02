@@ -2,6 +2,7 @@ import { MEMBER_NAME, normalizeName } from '../../../core/util/normalize';
 import { Transform } from 'class-transformer';
 import {
   IsEmail,
+  IsBoolean,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -65,6 +66,19 @@ export class SignInDto {
   @IsNotEmpty({ message: 'isNotEmpty' })
   @MaxLength(128)
   password!: string;
+}
+
+export class SignupVerificationDto {
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/)
+  pollToken!: string;
+}
+
+export class WhatsAppPreferencesDto {
+  @IsBoolean()
+  birthday!: boolean;
+  @IsBoolean()
+  membershipExpiry!: boolean;
 }
 
 export class RequestPasswordResetDto {

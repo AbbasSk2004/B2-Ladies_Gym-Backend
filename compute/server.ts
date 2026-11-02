@@ -33,10 +33,13 @@
 
 // Must precede `../src/main`: it binds the platform's database URL before the
 // connection pool reads it. See platform-env.ts.
-import './platform-env.ts';
+import "./platform-env.ts";
 
-import { bootstrap } from '../src/main';
-import service from './service.ts';
+import { bootstrap } from "../src/main";
+import service from "./service.ts";
+import { KeepAwakeGuard } from "@prisma/compute";
+import type { Server } from "node:http";
+import { APP_CONFIG, type AppConfig } from "../src/core/config/app-config";
 
 // The database is a dependency, so its URL arrives from the platform rather
 // than from configuration. See compute/service.ts for why this service uses
@@ -45,11 +48,11 @@ import service from './service.ts';
 
 // The reserved port. Never `process.env.PORT` — Composer reserves the name and
 // the value exists only at deploy.
-process.env['PORT'] = String(service.port());
+process.env["PORT"] = String(service.port());
 
 // Compute routes external HTTP to the VM. A loopback-only listener would be
 // unreachable, so the dual-stack default used locally does not apply here.
-process.env['HOST'] = '0.0.0.0';
+process.env["HOST"] = "0.0.0.0";
 
 /**
  * Scale-to-zero closes idle database connections, which surfaces as
@@ -63,12 +66,24 @@ process.env['HOST'] = '0.0.0.0';
  * they apply to the deployed process only, leaving local and test runs to fail
  * loudly on a genuinely unhandled error.
  */
-process.on('uncaughtException', (error) => {
-  console.error('[compute] uncaughtException', error);
+process.on("uncaughtException", (error) => {
+  console.error("[compute] uncaughtException", error);
 });
 
-process.on('unhandledRejection', (reason) => {
-  console.error('[compute] unhandledRejection', reason);
+process.on("unhandledRejection", (reason) => {
+  console.error("[compute] unhandledRejection", reason);
 });
 
-await bootstrap();
+const app = await bootstrap();
+
+// Calendar jobs must run even when no member visits the site. Hold a single
+// runtime guard for the explicitly enabled scheduler's application lifetime;
+// an arbitrary timeout here would silently miss future birthdays/reminders.
+// JOBS_ENABLED=false retains scale-to-zero. This affects Compute uptime/cost.
+if (app.get<AppConfig>(APP_CONFIG).jobs.enabled) {
+  const guard = new KeepAwakeGuard();
+  const release = () => guard.release();
+  app.getHttpServer<Server>().once("close", release);
+  process.once("SIGTERM", release);
+  process.once("SIGINT", release);
+}

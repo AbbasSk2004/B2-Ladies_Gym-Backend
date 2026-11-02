@@ -75,8 +75,7 @@ describe('admin portal endpoints (integration)', () => {
   });
 
   const asAdmin = (method: 'get' | 'post' | 'patch', path: string) =>
-    request(ctx.app.getHttpServer())
-      [method](`${API}${path}`)
+    request(ctx.app.getHttpServer())[method](`${API}${path}`)
       .set('Cookie', adminCookies)
       .set(CSRF_HEADERS);
 

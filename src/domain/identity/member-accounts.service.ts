@@ -5,7 +5,7 @@ import { hashPassword } from '../../core/auth/password';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
-import type { DbClient } from '../../core/prisma/db';
+import type { DbClient, TxContext } from '../../core/prisma/db';
 import {
   asNumeric,
   asTimestamp,
@@ -43,6 +43,14 @@ export interface MemberAccountInput extends SignUpDto {
   goalWeightKg?: number;
   emergencyContact?: string;
   note?: string;
+}
+
+/** A password hash and validated profile, safe to hold while signup is pending. */
+export interface PreparedMemberAccount {
+  identity: ReturnType<MemberAccountsService['normalize']>;
+  profile: Omit<MemberAccountInput, keyof SignUpDto>;
+  hash: string;
+  params: Record<string, unknown>;
 }
 
 /** Creates identities and validates edits; session issuance stays in auth controllers. */
@@ -148,6 +156,11 @@ export class MemberAccountsService {
     actor?: { userId: string; role: 'ADMIN'; ip?: string; userAgent?: string },
     meta?: { ip?: string; userAgent?: string },
   ) {
+    const prepared = await this.prepare(input);
+    return this.prisma.runInTransaction((tx) => this.createPrepared(prepared, tx, actor, meta));
+  }
+
+  async prepare(input: MemberAccountInput): Promise<PreparedMemberAccount> {
     if (input.password !== input.confirmPassword)
       throw errors.validation({ confirmPassword: ['passwordMismatch'] });
     if (input.password.length < 8 || input.password.length > 128)
@@ -157,7 +170,18 @@ export class MemberAccountsService {
       input.password,
       this.config.argon2,
     );
-    return this.prisma.runInTransaction(async (tx) => {
+    const { password: _password, confirmPassword: _confirmation, firstName: _first, fatherName: _father, familyName: _family, phone: _phone, ...profile } = input;
+    return { identity, profile, hash, params: params as unknown as Record<string, unknown> };
+  }
+
+  /** Caller-owned transaction keeps one-time verification and account creation atomic. */
+  async createPrepared(
+    prepared: PreparedMemberAccount,
+    tx: TxContext,
+    actor?: { userId: string; role: 'ADMIN'; ip?: string; userAgent?: string },
+    meta?: { ip?: string; userAgent?: string },
+  ) {
+      const { identity, profile: input, hash, params } = prepared;
       await this.assertUnique(tx, identity);
       const email = input.email?.trim() || null;
       const user = await tx.orm.public.Users.create({
@@ -202,6 +226,5 @@ export class MemberAccountsService {
         tx,
       );
       return { user, member };
-    });
   }
 }

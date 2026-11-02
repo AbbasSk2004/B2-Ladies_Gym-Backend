@@ -1,15 +1,18 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Post, Req, Res } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { SessionService, type SessionUser } from '../../core/auth/session.service';
 import { CurrentUser, Public } from '../../core/auth/auth.decorators';
 import { IdentityService } from './identity.service';
+import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
 import {
   ChangePasswordDto,
   ConfirmPasswordResetDto,
   RequestPasswordResetDto,
   SignInDto,
   SignUpDto,
+  SignupVerificationDto,
+  WhatsAppPreferencesDto,
   UpdateProfileDto,
 } from './dto/auth.dto';
 import type { MemberProfileView, SessionView } from './views';
@@ -23,6 +26,7 @@ export class AuthController {
   constructor(
     private readonly identity: IdentityService,
     private readonly sessions: SessionService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   @Public()
@@ -33,11 +37,25 @@ export class AuthController {
     @Body() body: SignUpDto,
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
-  ): Promise<{ ok: true }> {
+  ): Promise<{ ok: true } | Awaited<ReturnType<IdentityService['startWhatsAppSignup']>>> {
+    if (this.config.whatsapp.signupVerificationEnabled) return this.identity.startWhatsAppSignup(body);
     const user = await this.identity.signUp(body, meta(req));
     const token = await this.sessions.create(user.id, 'MEMBER', meta(req));
     this.sessions.setCookie(res, 'MEMBER', token);
     return { ok: true };
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 40, ttl: 60_000 } })
+  @Post('signup/verification')
+  @HttpCode(HttpStatus.OK)
+  async signupVerification(@Body() body: SignupVerificationDto, @Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<{ status: 'pending' | 'expired' | 'verified' }> {
+    let token: string | undefined;
+    const result = await this.identity.claimWhatsAppSignup(body.pollToken, async (userId, tx) => {
+      token = await this.sessions.create(userId, 'MEMBER', meta(req), undefined, tx);
+    });
+    if (result.status === 'verified' && token) this.sessions.setCookie(res, 'MEMBER', token);
+    return { status: result.status };
   }
 
   @Public()
@@ -107,6 +125,17 @@ export class MeController {
     private readonly identity: IdentityService,
     private readonly sessions: SessionService,
   ) {}
+
+  @Get('whatsapp-preferences')
+  whatsappPreferences(@CurrentUser() user: SessionUser) {
+    return this.identity.whatsappPreferences(user.userId);
+  }
+
+  @Post('whatsapp-preferences')
+  @HttpCode(HttpStatus.OK)
+  updateWhatsAppPreferences(@CurrentUser() user: SessionUser, @Body() body: WhatsAppPreferencesDto, @Req() req: Request) {
+    return this.identity.updateWhatsAppPreferences(user.userId, body, meta(req));
+  }
 
   @Get()
   async get(@CurrentUser() user: SessionUser): Promise<MemberProfileView> {

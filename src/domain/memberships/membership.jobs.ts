@@ -1,9 +1,10 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
-import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
-import { JOB_LOCKS } from '../../core/jobs/job-locks';
-import { PrismaService } from '../../core/prisma/prisma.service';
-import { MembershipsService } from './memberships.service';
+import { Inject, Injectable, Logger } from "@nestjs/common";
+import { Cron, CronExpression } from "@nestjs/schedule";
+import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
+import { JOB_LOCKS } from "../../core/jobs/job-locks";
+import { PrismaService } from "../../core/prisma/prisma.service";
+import { GYM_TIME_ZONE } from "../../core/util/dates";
+import { MembershipsService } from "./memberships.service";
 
 /**
  * Time-driven membership transitions.
@@ -29,12 +30,13 @@ export class MembershipJobs {
   ) {}
 
   /** Lapses memberships whose period has ended. Correctness, not housekeeping. */
-  @Cron(CronExpression.EVERY_10_MINUTES, { name: 'membership-expiry' })
+  @Cron(CronExpression.EVERY_10_MINUTES, { name: "membership-expiry" })
   async expireMemberships(): Promise<void> {
     if (!this.config.jobs.enabled) return;
 
-    const expired = await this.prisma.withAdvisoryLock(JOB_LOCKS.MEMBERSHIP_EXPIRY, () =>
-      this.memberships.expireDue(),
+    const expired = await this.prisma.withAdvisoryLock(
+      JOB_LOCKS.MEMBERSHIP_EXPIRY,
+      () => this.memberships.expireDue(),
     );
 
     if (expired && expired > 0) {
@@ -43,12 +45,17 @@ export class MembershipJobs {
   }
 
   /** Warns members whose membership is about to end. Runs once each morning. */
-  @Cron('0 9 * * *', { name: 'membership-reminders' })
+  @Cron("0 9 * * *", { name: "membership-reminders", timeZone: GYM_TIME_ZONE })
   async remindExpiring(): Promise<void> {
     if (!this.config.jobs.enabled) return;
 
-    const warned = await this.prisma.withAdvisoryLock(JOB_LOCKS.MEMBERSHIP_REMINDERS, () =>
-      this.memberships.remindExpiring(),
+    const warned = await this.prisma.withAdvisoryLock(
+      JOB_LOCKS.MEMBERSHIP_REMINDERS,
+      async () => {
+        const count = await this.memberships.remindExpiring();
+        await this.memberships.queueWhatsAppAutomations();
+        return count;
+      },
     );
 
     if (warned && warned > 0) {

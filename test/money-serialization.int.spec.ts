@@ -18,6 +18,13 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
 import { createTestApp, type TestContext } from './helpers/test-app';
 
+interface PublicPlanMoney {
+  currency: string;
+  priceMinor: string;
+  currencyExponent: number;
+  perClassPriceMinor: string | null;
+}
+
 describe('money and BigInt serialization (integration)', () => {
   let ctx: TestContext;
   let app: NestExpressApplication;
@@ -40,7 +47,7 @@ describe('money and BigInt serialization (integration)', () => {
       expect(Array.isArray(response.body)).toBe(true);
 
       // Every plan must serialize priceMinor as a string, never a number
-      response.body.forEach((plan: any) => {
+      response.body.forEach((plan: PublicPlanMoney) => {
         expect(typeof plan.priceMinor).toBe('string');
         expect(typeof plan.currencyExponent).toBe('number');
 
@@ -67,8 +74,8 @@ describe('money and BigInt serialization (integration)', () => {
         .expect(200);
 
       // Verify both USD and LBP if they exist
-      const usdPlan = response.body.find((plan: any) => plan.currency === 'USD');
-      const lbpPlan = response.body.find((plan: any) => plan.currency === 'LBP');
+      const usdPlan = response.body.find((plan: PublicPlanMoney) => plan.currency === 'USD');
+      const lbpPlan = response.body.find((plan: PublicPlanMoney) => plan.currency === 'LBP');
 
       if (usdPlan) {
         expect(typeof usdPlan.priceMinor).toBe('string');
@@ -152,7 +159,6 @@ describe('money and BigInt serialization (integration)', () => {
       // $45.00 and $45 are both 4500 cents; the trailing zeros come from
       // dividing by 10^exponent at display time, not from the stored value
       const cents = 4500n;
-      const exponent = 2;
 
       expect(cents.toString()).toBe('4500');
 

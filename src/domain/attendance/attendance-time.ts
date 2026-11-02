@@ -1,8 +1,9 @@
 import { Temporal } from 'temporal-polyfill';
 import { AppError } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
+import { GYM_TIME_ZONE } from '../../core/util/dates';
 
-export const GYM_TIME_ZONE = 'Asia/Beirut';
+export { GYM_TIME_ZONE } from '../../core/util/dates';
 export const CLOCK_SKEW_MS = 60_000;
 
 export function validateVisitTime(value: string | Date, field: string, now = new Date()): Date {

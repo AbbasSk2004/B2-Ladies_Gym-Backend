@@ -4,16 +4,16 @@ import {
   Injectable,
   Logger,
   type OnModuleInit,
-} from '@nestjs/common';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
-import { AppError } from '../../core/errors/app-error';
-import { ErrorCode } from '../../core/errors/error-codes';
+} from "@nestjs/common";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
+import { AppError } from "../../core/errors/app-error";
+import { ErrorCode } from "../../core/errors/error-codes";
 import {
   WHATSAPP_EVENT_ACCEPTOR,
   type WhatsAppEventAcceptor,
   type WhatsAppWebhookEvent,
-} from './whatsapp-events';
+} from "./whatsapp-events";
 
 @Injectable()
 export class WhatsAppWebhookService implements OnModuleInit {
@@ -28,12 +28,12 @@ export class WhatsAppWebhookService implements OnModuleInit {
   onModuleInit(): void {
     if (!this.config.whatsapp.webhookVerifyToken) {
       this.logger.warn(
-        'WHATSAPP_WEBHOOK_VERIFY_TOKEN is unset; callback verification is unavailable',
+        "WHATSAPP_WEBHOOK_VERIFY_TOKEN is unset; callback verification is unavailable",
       );
     }
     if (!this.config.whatsapp.appSecret) {
       this.logger.warn(
-        'META_APP_SECRET is unset; WhatsApp POST requests will be rejected',
+        "META_APP_SECRET is unset; WhatsApp POST requests will be rejected",
       );
     }
   }
@@ -41,25 +41,25 @@ export class WhatsAppWebhookService implements OnModuleInit {
   verify(mode: unknown, token: unknown, challenge: unknown): string {
     const expectedToken = this.config.whatsapp.webhookVerifyToken;
     if (!expectedToken) {
-      throw unavailable('WHATSAPP_WEBHOOK_VERIFY_TOKEN is not configured');
+      throw unavailable("WHATSAPP_WEBHOOK_VERIFY_TOKEN is not configured");
     }
 
     if (
-      mode !== 'subscribe' ||
-      typeof token !== 'string' ||
+      mode !== "subscribe" ||
+      typeof token !== "string" ||
       token.length === 0 ||
-      typeof challenge !== 'string' ||
+      typeof challenge !== "string" ||
       challenge.length === 0
     ) {
-      throw forbidden('Webhook verification failed');
+      throw forbidden("Webhook verification failed");
     }
 
     // Fixed-size digests let timingSafeEqual handle tokens of different lengths
     // without exposing the configured length. No trimming or coercion of input.
-    const expected = createHash('sha256').update(expectedToken).digest();
-    const actual = createHash('sha256').update(token).digest();
+    const expected = createHash("sha256").update(expectedToken).digest();
+    const actual = createHash("sha256").update(token).digest();
     if (!timingSafeEqual(expected, actual))
-      throw forbidden('Webhook verification failed');
+      throw forbidden("Webhook verification failed");
 
     return challenge;
   }
@@ -69,34 +69,40 @@ export class WhatsAppWebhookService implements OnModuleInit {
     signature: string | string[] | undefined,
   ): Promise<{ received: true }> {
     const secret = this.config.whatsapp.appSecret;
-    if (!secret) throw unavailable('META_APP_SECRET is not configured');
+    if (!secret) throw unavailable("META_APP_SECRET is not configured");
     if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
       throw unavailable(
-        'Raw request body is unavailable; the webhook signature cannot be verified',
+        "Raw request body is unavailable; the webhook signature cannot be verified",
       );
     }
 
     // Require Meta's complete header format. Duplicate headers, trailing text,
     // or a bare digest must never be accepted by a permissive hex decoder.
     const match =
-      typeof signature === 'string'
+      typeof signature === "string"
         ? /^sha256=([a-fA-F0-9]{64})$/.exec(signature)
         : null;
-    if (!match) throw forbidden('Webhook signature verification failed');
-    const expected = createHmac('sha256', secret).update(rawBody).digest();
-    const actual = Buffer.from(match[1]!, 'hex');
+    if (!match) throw forbidden("Webhook signature verification failed");
+    const expected = createHmac("sha256", secret).update(rawBody).digest();
+    const actual = Buffer.from(match[1]!, "hex");
     if (!timingSafeEqual(expected, actual))
-      throw forbidden('Webhook signature verification failed');
+      throw forbidden("Webhook signature verification failed");
 
     let payload: unknown;
     try {
-      payload = JSON.parse(rawBody.toString('utf8'));
+      payload = JSON.parse(rawBody.toString("utf8"));
     } catch {
       throw invalidPayload();
     }
 
     const events = normalizeWhatsAppEvents(payload);
-    await this.events.accept(events);
+    try {
+      await this.events.accept(events);
+    } catch {
+      throw unavailable(
+        "WhatsApp event persistence failed; delivery has not been accepted",
+      );
+    }
     return { received: true };
   }
 }
@@ -105,7 +111,7 @@ export class WhatsAppWebhookService implements OnModuleInit {
 export function normalizeWhatsAppEvents(
   payload: unknown,
 ): WhatsAppWebhookEvent[] {
-  if (!isRecord(payload) || payload.object !== 'whatsapp_business_account')
+  if (!isRecord(payload) || payload.object !== "whatsapp_business_account")
     throw invalidPayload();
   const entries = nonEmptyArray(payload.entry);
   const events = new Map<string, WhatsAppWebhookEvent>();
@@ -118,12 +124,12 @@ export function normalizeWhatsAppEvents(
       const field = text(change.field);
       const value = record(change.value);
 
-      if (field !== 'messages') {
+      if (field !== "messages") {
         addChange(events, businessAccountId, field, value);
         continue;
       }
 
-      if (value.messaging_product !== 'whatsapp') throw invalidPayload();
+      if (value.messaging_product !== "whatsapp") throw invalidPayload();
       const metadata = record(value.metadata);
       const phoneNumberId = text(metadata.phone_number_id);
       const messages =
@@ -137,9 +143,9 @@ export function normalizeWhatsAppEvents(
         text(message.from);
         text(message.type);
         const occurredAt = timestamp(message.timestamp);
-        const eventKey = key(['message', businessAccountId, phoneNumberId, id]);
+        const eventKey = key(["message", businessAccountId, phoneNumberId, id]);
         events.set(eventKey, {
-          kind: 'message',
+          kind: "message",
           eventKey,
           businessAccountId,
           phoneNumberId,
@@ -162,7 +168,7 @@ export function normalizeWhatsAppEvents(
         const occurredAt = timestamp(status.timestamp);
         // A delivery and a read notification for one message are separate events.
         const eventKey = key([
-          'status',
+          "status",
           businessAccountId,
           phoneNumberId,
           id,
@@ -170,7 +176,7 @@ export function normalizeWhatsAppEvents(
           occurredAt,
         ]);
         events.set(eventKey, {
-          kind: 'status',
+          kind: "status",
           eventKey,
           businessAccountId,
           phoneNumberId,
@@ -188,11 +194,11 @@ export function normalizeWhatsAppEvents(
           Object.entries(value).filter(
             ([name]) =>
               ![
-                'messaging_product',
-                'metadata',
-                'messages',
-                'statuses',
-                'contacts',
+                "messaging_product",
+                "metadata",
+                "messages",
+                "statuses",
+                "contacts",
               ].includes(name),
           ),
         );
@@ -219,9 +225,22 @@ function addChange(
   value: Record<string, unknown>,
   phoneNumberId: string | null = null,
 ): void {
-  const eventKey = key(['change', businessAccountId, field, value]);
+  if (
+    isRecord(value.metadata) &&
+    typeof value.metadata.phone_number_id === "string"
+  ) {
+    phoneNumberId = value.metadata.phone_number_id;
+  }
+  if (
+    field === "account_update" &&
+    isRecord(value.waba_info) &&
+    typeof value.waba_info.waba_id === "string"
+  ) {
+    businessAccountId = value.waba_info.waba_id;
+  }
+  const eventKey = key(["change", businessAccountId, field, value]);
   events.set(eventKey, {
-    kind: 'change',
+    kind: "change",
     eventKey,
     businessAccountId,
     phoneNumberId,
@@ -232,9 +251,9 @@ function addChange(
 
 /** Stable identity even when a retry orders JSON object keys differently. */
 function key(parts: unknown[]): string {
-  return createHash('sha256')
+  return createHash("sha256")
     .update(JSON.stringify(canonical(parts)))
-    .digest('hex');
+    .digest("hex");
 }
 
 function canonical(value: unknown): unknown {
@@ -250,7 +269,7 @@ function canonical(value: unknown): unknown {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -264,7 +283,7 @@ function nonEmptyArray(value: unknown): unknown[] {
 }
 
 function text(value: unknown): string {
-  if (typeof value !== 'string' || value.trim().length === 0)
+  if (typeof value !== "string" || value.trim().length === 0)
     throw invalidPayload();
   return value;
 }
@@ -286,6 +305,6 @@ function unavailable(message: string): AppError {
 function invalidPayload(): AppError {
   return new AppError(ErrorCode.INVALID_INPUT, {
     status: HttpStatus.BAD_REQUEST,
-    message: 'Invalid WhatsApp webhook payload',
+    message: "Invalid WhatsApp webhook payload",
   });
 }

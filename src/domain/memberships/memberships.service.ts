@@ -1,6 +1,7 @@
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { and } from '@prisma/orm-postgres/orm-client';
-import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
+import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
@@ -16,6 +17,8 @@ import { matchingMemberIds } from '../members/member-search';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
 import { PaymentsService } from '../payments/payments.service';
+import { WhatsAppMessagingService } from '../whatsapp/whatsapp-messaging.service';
+import { listWhatsAppBirthdayCandidates, listWhatsAppReminderCandidates, whatsAppBusinessDate } from './membership-whatsapp';
 import { activationPeriod, isSubscriptionUsable, type MembershipStartTiming } from './subscription-period';
 
 const EXPIRY_WARNING_DAYS = 5;
@@ -93,6 +96,8 @@ export class MembershipsService implements OnModuleInit {
     private readonly notifications: NotificationsService,
     private readonly audit: AuditService,
     private readonly paymentEvents: PaymentEvents,
+    private readonly whatsapp: WhatsAppMessagingService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   /* ------------------------------------------------------------------ */
@@ -787,6 +792,42 @@ export class MembershipsService implements OnModuleInit {
       }
       return expiring.length;
     });
+  }
+
+  /** Queue eligible business messages through the one durable outbound channel. */
+  async queueWhatsAppAutomations(now: Date = new Date()): Promise<number> {
+    const settings = this.config.whatsapp;
+    if (!settings.automationsEnabled) return 0;
+
+    let queued = 0;
+    if (settings.birthdayTemplateName) {
+      const year = whatsAppBusinessDate(now).year;
+      for (const member of await listWhatsAppBirthdayCandidates(this.prisma, now)) {
+        if (await this.whatsapp.enqueue({
+          dedupeKey: `birthday:${member.memberId}:${year}`,
+          memberId: member.memberId,
+          recipient: member.phone,
+          kind: 'birthday',
+          templateName: settings.birthdayTemplateName,
+          parameters: [member.firstName],
+        })) queued++;
+      }
+    }
+    if (settings.membershipExpiryTemplateName) {
+      for (const membership of await listWhatsAppReminderCandidates(this.prisma, now)) {
+        if (await this.whatsapp.enqueue({
+          dedupeKey: `membership-expiry:${membership.subscriptionId}:3-days`,
+          memberId: membership.memberId,
+          recipient: membership.phone,
+          kind: 'membership-expiry',
+          subscriptionId: membership.subscriptionId,
+          expectedExpiry: membership.expectedExpiry,
+          templateName: settings.membershipExpiryTemplateName,
+          parameters: [membership.firstName, membership.expiryDate],
+        })) queued++;
+      }
+    }
+    return queued;
   }
 
   /* ------------------------------------------------------------------ */

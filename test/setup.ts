@@ -74,6 +74,10 @@ process.env['THROTTLE_ENABLED'] = 'false';
 // Never send real mail from a test.
 process.env['MAIL_TRANSPORT'] = 'log';
 
+// Suites invoke jobs explicitly. Wall-clock cron callbacks must not mutate
+// fixtures while assertions run or while another suite truncates the database.
+process.env['JOBS_ENABLED'] = 'false';
+
 /**
  * The CommonJS globals the production sources still use.
  *
