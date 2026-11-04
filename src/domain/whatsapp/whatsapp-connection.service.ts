@@ -11,6 +11,7 @@ import { AppError } from "../../core/errors/app-error";
 import { ErrorCode } from "../../core/errors/error-codes";
 import { PrismaService } from "../../core/prisma/prisma.service";
 import { normalizePhone } from "../../core/util/normalize";
+import { parseWhatsAppContactChanges } from "./whatsapp-contact-sync";
 import {
   isRecord,
   WhatsAppGraphClient,
@@ -103,28 +104,32 @@ export interface CompleteWhatsAppSignup {
 }
 
 export function whatsAppSyncProgress(value: Record<string, unknown>) {
-  const batches = Array.isArray(value.history) ? value.history : [value];
+  const batches = Array.isArray(value.history) ? value.history : [];
   let progress = 0;
   let denied = false;
   const phases: Record<string, number> = {};
   for (const batch of [value, ...batches]) {
     if (!isRecord(batch)) continue;
     const metadata = isRecord(batch.metadata) ? batch.metadata : {};
-    if (typeof metadata.progress === "number")
-      progress = Math.max(
-        progress,
-        Math.min(100, Math.max(0, metadata.progress)),
-      );
-    if (typeof batch.progress === "number")
-      progress = Math.max(progress, Math.min(100, Math.max(0, batch.progress)));
-    if (
+    const validOrdering =
       typeof metadata.phase === "number" &&
       [0, 1, 2].includes(metadata.phase) &&
-      typeof metadata.chunk_order === "number"
+      typeof metadata.chunk_order === "number" &&
+      Number.isSafeInteger(metadata.chunk_order) &&
+      metadata.chunk_order >= 0;
+    if (
+      batch !== value &&
+      validOrdering &&
+      Number.isInteger(metadata.progress) &&
+      typeof metadata.progress === "number" &&
+      metadata.progress >= 0 &&
+      metadata.progress <= 100
     )
+      progress = Math.max(progress, metadata.progress);
+    if (batch !== value && validOrdering)
       phases[String(metadata.phase)] = Math.max(
         phases[String(metadata.phase)] ?? 0,
-        metadata.chunk_order,
+        metadata.chunk_order as number,
       );
     if (Array.isArray(batch.errors))
       denied ||= batch.errors.some(
@@ -132,6 +137,96 @@ export function whatsAppSyncProgress(value: Record<string, unknown>) {
       );
   }
   return { progress, denied, phases };
+}
+
+/** Only operational fields leave the admin endpoint; raw sync payloads stay private. */
+export function safeWhatsAppSync(value: unknown) {
+  if (!isRecord(value)) return null;
+  const result: Record<string, unknown> = {};
+  if (typeof value.historySharing === "boolean")
+    result.historySharing = value.historySharing;
+  const statuses = [
+    "STARTING",
+    "REQUESTED",
+    "RECEIVING",
+    "COMPLETE",
+    "NOT_SHARED",
+    "REJECTED",
+    "UNKNOWN",
+  ];
+  for (const name of ["contacts", "history"]) {
+    const state = value[name];
+    if (!isRecord(state)) continue;
+    let status =
+      typeof state.status === "string" && statuses.includes(state.status)
+        ? state.status
+        : "UNKNOWN";
+    const unsupportedCompletion =
+      status === "COMPLETE" &&
+      (name === "contacts" ||
+        state.completionEvidence !== "HISTORY_PROGRESS_100");
+    // Meta documents no contact completion marker. Legacy generic progress was
+    // not authoritative; history completion now carries explicit evidence.
+    if (unsupportedCompletion) status = "RECEIVING";
+    const safe: Record<string, unknown> = { status };
+    if (
+      name === "history" &&
+      !unsupportedCompletion &&
+      typeof state.progress === "number" &&
+      Number.isInteger(state.progress) &&
+      state.progress >= 0 &&
+      state.progress <= 100
+    )
+      safe.progress = state.progress;
+    if (
+      typeof state.batches === "number" &&
+      Number.isSafeInteger(state.batches) &&
+      state.batches >= 0
+    )
+      safe.batches = state.batches;
+    for (const field of ["startedAt", "updatedAt"]) {
+      if (
+        typeof state[field] === "string" &&
+        Number.isFinite(Date.parse(state[field]))
+      )
+        safe[field] = new Date(state[field]).toISOString();
+    }
+    if (
+      typeof state.requestId === "string" &&
+      /^[a-zA-Z0-9_.:-]{1,128}$/.test(state.requestId)
+    )
+      safe.requestId = state.requestId;
+    if (
+      typeof state.errorCode === "string" &&
+      /^[a-zA-Z0-9_]{1,48}$/.test(state.errorCode)
+    )
+      safe.errorCode = state.errorCode;
+    if (name === "history" && isRecord(state.phases)) {
+      safe.phases = Object.fromEntries(
+        Object.entries(state.phases).filter(
+          ([key, order]) =>
+            ["0", "1", "2"].includes(key) &&
+            typeof order === "number" &&
+            Number.isSafeInteger(order) &&
+            order >= 0,
+        ),
+      );
+    }
+    if (name === "contacts") safe.materialization = "AWAITING_SCHEMA_APPROVAL";
+    if (name === "contacts") {
+      for (const field of ["validatedContacts", "invalidContacts"]) {
+        const count = state[field];
+        if (
+          typeof count === "number" &&
+          Number.isSafeInteger(count) &&
+          count >= 0
+        )
+          safe[field] = count;
+      }
+    }
+    result[name] = safe;
+  }
+  return result;
 }
 
 @Injectable()
@@ -188,6 +283,38 @@ export class WhatsAppConnectionService {
   async getStatus() {
     const webhookReady = await this.webhookReady();
     const row = webhookReady ? await this.connection() : null;
+    const [activity] =
+      webhookReady && row
+        ? await this.prisma.runtime().query(
+            this.prisma.raw.sql`
+      SELECT count(*)::int AS received,
+        count(*) FILTER (WHERE status='PROCESSED')::int AS processed,
+        count(*) FILTER (WHERE status='FAILED')::int AS failed,
+        count(*) FILTER (WHERE status IN ('PENDING','PROCESSING'))::int AS pending,
+        max(processed_at) FILTER (WHERE status='PROCESSED')::text AS "lastProcessedAt",
+        count(*) FILTER (WHERE event_type='smb_message_echoes')::int AS "echoReceived",
+        count(*) FILTER (WHERE event_type='smb_message_echoes' AND status='PROCESSED' AND last_error IS NULL)::int AS "echoProcessed",
+        count(*) FILTER (WHERE event_type='smb_message_echoes' AND status='FAILED')::int AS "echoFailed",
+        count(*) FILTER (WHERE event_type='smb_message_echoes' AND last_error IN ('INVALID_ECHO_ITEMS','INVALID_COEXISTENCE_METADATA'))::int AS "echoInvalidBatches",
+        max(processed_at) FILTER (WHERE event_type='smb_message_echoes' AND status='PROCESSED' AND last_error IS NULL)::text AS "lastEchoAt"
+      FROM whatsapp_inbox WHERE business_account_id=${row.businessAccountId}
+        AND (phone_number_id=${row.phoneNumberId} OR phone_number_id IS NULL)
+      `
+              .returnsRow({
+                received: "pg/int4@1",
+                processed: "pg/int4@1",
+                failed: "pg/int4@1",
+                pending: "pg/int4@1",
+                lastProcessedAt: "pg/text@1",
+                echoReceived: "pg/int4@1",
+                echoProcessed: "pg/int4@1",
+                echoFailed: "pg/int4@1",
+                echoInvalidBatches: "pg/int4@1",
+                lastEchoAt: "pg/text@1",
+              })
+              .build(),
+          )
+        : [];
     return {
       appId: this.config.whatsapp.appId,
       configId: this.config.whatsapp.embeddedSignupConfigId,
@@ -195,6 +322,36 @@ export class WhatsAppConnectionService {
       webhookReady,
       automationsAllowed: this.config.whatsapp.automationsEnabled,
       signupVerificationEnabled: this.config.whatsapp.signupVerificationEnabled,
+      readiness: {
+        signupConfigured: Boolean(
+          this.config.whatsapp.appId &&
+          this.config.whatsapp.appSecret &&
+          this.config.whatsapp.embeddedSignupConfigId &&
+          this.config.whatsapp.graphApiVersion &&
+          this.config.whatsapp.tokenEncryptionKey,
+        ),
+        webhookStorageReady: webhookReady,
+        workerEnabled: this.config.jobs.enabled,
+        workerLastRunAt: activity?.lastProcessedAt
+          ? new Date(activity.lastProcessedAt).toISOString()
+          : null,
+        providerEligibility: "UNVERIFIED" as const,
+        subscriptions: "UNVERIFIED" as const,
+        contactMaterialization: "AWAITING_SCHEMA_APPROVAL" as const,
+        signedEventsReceived: activity?.received ?? 0,
+        processedEvents: activity?.processed ?? 0,
+        failedEvents: activity?.failed ?? 0,
+        pendingEvents: activity?.pending ?? 0,
+        echoes: {
+          received: activity?.echoReceived ?? 0,
+          processed: activity?.echoProcessed ?? 0,
+          failed: activity?.echoFailed ?? 0,
+          invalidBatches: activity?.echoInvalidBatches ?? 0,
+          lastProcessedAt: activity?.lastEchoAt
+            ? new Date(activity.lastEchoAt).toISOString()
+            : null,
+        },
+      },
       connection: row
         ? {
             businessAccountId: row.businessAccountId,
@@ -204,7 +361,7 @@ export class WhatsAppConnectionService {
             connectedAt: new Date(row.connectedAt).toISOString(),
             coexistence: row.coexistence,
             automationsEnabled: row.automationsEnabled,
-            sync: row.sync,
+            sync: safeWhatsAppSync(row.sync),
           }
         : null,
     };
@@ -567,12 +724,13 @@ export class WhatsAppConnectionService {
   async processChange(field: string, value: Record<string, unknown>) {
     if (field === "account_update") {
       if (
+        typeof value.event === "string" &&
         [
           "PARTNER_REMOVED",
           "WABA_DELETED",
           "PHONE_NUMBER_UNREGISTERED",
           "ACCOUNT_OFFBOARDED",
-        ].includes(String(value.event))
+        ].includes(value.event)
       )
         await this.prisma.runtime().execute(
           this.prisma.raw.sql`
@@ -585,20 +743,34 @@ export class WhatsAppConnectionService {
     }
     if (!["history", "smb_app_state_sync"].includes(field)) return;
     const name = field === "history" ? "history" : "contacts";
-    const { progress, denied, phases } = whatsAppSyncProgress(value);
+    const { progress, denied, phases } =
+      field === "history"
+        ? whatsAppSyncProgress(value)
+        : { progress: 0, denied: false, phases: {} };
+    // Validated directory operations are prepared for the separately approved
+    // contact table. No gym member or raw archive row is changed by this path.
+    const contactBatch =
+      field === "smb_app_state_sync"
+        ? parseWhatsAppContactChanges(value)
+        : null;
     const status = denied
       ? "NOT_SHARED"
-      : progress >= 100
+      : field === "history" && progress === 100
         ? "COMPLETE"
         : "RECEIVING";
     await this.prisma.runtime().execute(
       this.prisma.raw.sql`
       UPDATE whatsapp_connections SET sync = jsonb_set(sync, ARRAY[${name}],
         COALESCE(sync->${name},'{}'::jsonb) || jsonb_build_object(
-          'status',CASE WHEN sync->${name}->>'status' IN ('COMPLETE','NOT_SHARED') THEN sync->${name}->>'status' ELSE ${status} END,
-          'progress',GREATEST(COALESCE((sync->${name}->>'progress')::int,0),${progress}),
-          'batches',(SELECT count(*) FROM whatsapp_inbox WHERE business_account_id = whatsapp_connections.business_account_id AND event_type = ${field}),
-          'updatedAt',(SELECT max(received_at) FROM whatsapp_inbox WHERE business_account_id = whatsapp_connections.business_account_id AND event_type = ${field}),
+          'status',CASE WHEN ${name}='history' AND (sync->${name}->>'status'='NOT_SHARED' OR (sync->${name}->>'status'='COMPLETE' AND sync->${name}->>'completionEvidence'='HISTORY_PROGRESS_100')) THEN sync->${name}->>'status' ELSE ${status} END,
+          'completionEvidence',CASE WHEN ${name}='history' AND ${progress}=100 THEN 'HISTORY_PROGRESS_100' ELSE sync->${name}->>'completionEvidence' END,
+          'materialization',CASE WHEN ${name}='contacts' THEN 'AWAITING_SCHEMA_APPROVAL' ELSE NULL END,
+          'validatedContacts',${contactBatch?.changes.length ?? 0}::int,
+          'invalidContacts',${contactBatch?.invalid ?? 0}::int,
+          'progress',CASE WHEN ${name}='contacts' THEN 0 ELSE GREATEST(
+            CASE WHEN sync->${name}->>'status'='COMPLETE' AND COALESCE(sync->${name}->>'completionEvidence','')<>'HISTORY_PROGRESS_100' THEN 0 ELSE COALESCE((sync->${name}->>'progress')::int,0) END,${progress}) END,
+          'batches',(SELECT count(*) FROM whatsapp_inbox WHERE business_account_id = whatsapp_connections.business_account_id AND (phone_number_id=whatsapp_connections.phone_number_id OR phone_number_id IS NULL) AND event_type = ${field}),
+          'updatedAt',(SELECT max(received_at) FROM whatsapp_inbox WHERE business_account_id = whatsapp_connections.business_account_id AND (phone_number_id=whatsapp_connections.phone_number_id OR phone_number_id IS NULL) AND event_type = ${field}),
           'phases',(SELECT COALESCE(jsonb_object_agg(p.key,p.value),'{}'::jsonb) FROM (
             SELECT key,max(value::int) AS value FROM (
               SELECT * FROM jsonb_each_text(COALESCE(sync->${name}->'phases','{}'::jsonb))

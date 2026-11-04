@@ -294,14 +294,25 @@ describe("durable WhatsApp inbox and existing member signup", () => {
       {
         field: "history",
         value: {
+          messaging_product: "whatsapp",
+          metadata: { phone_number_id: NUMBER },
           history: [
-            { messages: [historicalMessage], metadata: { progress: 100 } },
+            {
+              threads: [{ id: PHONE.slice(1), messages: [historicalMessage] }],
+              metadata: { progress: 100 },
+            },
           ],
         },
       },
       {
         field: "smb_message_echoes",
-        value: { message_echoes: [historicalMessage] },
+        value: {
+          messaging_product: "whatsapp",
+          metadata: { phone_number_id: NUMBER },
+          message_echoes: [
+            { ...historicalMessage, from: "96170000000", to: PHONE.slice(1) },
+          ],
+        },
       },
     ]);
     expect((await deliver(payload)).status).toBe(200);
@@ -343,21 +354,50 @@ describe("durable WhatsApp inbox and existing member signup", () => {
       {
         field: "history",
         value: {
+          messaging_product: "whatsapp",
+          metadata: { phone_number_id: NUMBER },
           history: [
             {
               metadata: { progress: 30, phase: 0, chunk_order: 1 },
-              messages: [],
+              threads: [],
             },
           ],
         },
       },
       {
         field: "smb_app_state_sync",
-        value: { contacts: [{ wa_id: PHONE.slice(1), name: "Sarah" }] },
+        value: {
+          messaging_product: "whatsapp",
+          metadata: { phone_number_id: NUMBER },
+          state_sync: [
+            {
+              type: "contact",
+              action: "add",
+              contact: {
+                phone_number: PHONE.slice(1),
+                full_name: "Synthetic Contact",
+              },
+              metadata: { timestamp: "1700000000" },
+            },
+          ],
+        },
       },
       {
         field: "smb_message_echoes",
-        value: { message_echoes: [{ id: "wamid.echo" }] },
+        value: {
+          messaging_product: "whatsapp",
+          metadata: { phone_number_id: NUMBER },
+          message_echoes: [
+            {
+              id: "wamid.echo",
+              from: "96170000000",
+              to: PHONE.slice(1),
+              timestamp: "1700000000",
+              type: "text",
+              text: { body: "Synthetic staff echo" },
+            },
+          ],
+        },
       },
       { field: "account_update", value: { event: "ACCOUNT_UPDATED" } },
     ]);

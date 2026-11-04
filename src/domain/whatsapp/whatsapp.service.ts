@@ -14,6 +14,7 @@ import {
   type WhatsAppEventAcceptor,
   type WhatsAppWebhookEvent,
 } from "./whatsapp-events";
+import { contactTimestamp } from "./whatsapp-contact-sync";
 
 @Injectable()
 export class WhatsAppWebhookService implements OnModuleInit {
@@ -140,7 +141,7 @@ export function normalizeWhatsAppEvents(
       for (const rawMessage of messages) {
         const message = record(rawMessage);
         const id = text(message.id);
-        text(message.from);
+        contactIdentifier(message.from);
         text(message.type);
         const occurredAt = timestamp(message.timestamp);
         const eventKey = key(["message", businessAccountId, phoneNumberId, id]);
@@ -163,7 +164,7 @@ export function normalizeWhatsAppEvents(
       for (const rawStatus of statuses) {
         const status = record(rawStatus);
         const id = text(status.id);
-        text(status.recipient_id);
+        contactIdentifier(status.recipient_id);
         const state = text(status.status);
         const occurredAt = timestamp(status.timestamp);
         // A delivery and a read notification for one message are separate events.
@@ -283,15 +284,26 @@ function nonEmptyArray(value: unknown): unknown[] {
 }
 
 function text(value: unknown): string {
-  if (typeof value !== "string" || value.trim().length === 0)
+  if (
+    typeof value !== "string" ||
+    value.trim().length === 0 ||
+    value.length > 512 ||
+    /\p{Cc}/u.test(value)
+  )
     throw invalidPayload();
   return value;
 }
 
 function timestamp(value: unknown): string {
-  const result = text(value);
-  if (!/^\d+$/.test(result)) throw invalidPayload();
+  const result = contactTimestamp(value);
+  if (result === null) throw invalidPayload();
   return result;
+}
+
+function contactIdentifier(value: unknown): string {
+  if (typeof value !== "string" || !/^[1-9]\d{6,14}$/.test(value))
+    throw invalidPayload();
+  return value;
 }
 
 function forbidden(message: string): AppError {

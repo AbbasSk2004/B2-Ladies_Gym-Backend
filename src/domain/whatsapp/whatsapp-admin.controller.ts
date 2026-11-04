@@ -5,6 +5,9 @@ import {
   HttpCode,
   HttpStatus,
   Post,
+  Param,
+  Query,
+  Header,
 } from "@nestjs/common";
 import { Throttle } from "@nestjs/throttler";
 import {
@@ -19,6 +22,8 @@ import {
 import { Audience, CurrentUser, Roles } from "../../core/auth/auth.decorators";
 import type { SessionUser } from "../../core/auth/session.service";
 import { WhatsAppConnectionService } from "./whatsapp-connection.service";
+import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
+import { PaginationQuery } from "../../core/http/pagination";
 
 class CompleteSignupDto {
   @IsUUID() attemptId!: string;
@@ -39,7 +44,25 @@ class AutomationsDto {
 @Audience("ADMIN")
 @Roles("ADMIN")
 export class WhatsAppAdminController {
-  constructor(private readonly connection: WhatsAppConnectionService) {}
+  constructor(
+    private readonly connection: WhatsAppConnectionService,
+    private readonly conversations: WhatsAppConversationsService,
+  ) {}
+
+  @Get("conversations")
+  @Header("Cache-Control", "private, no-store")
+  listConversations(@Query() query: PaginationQuery) {
+    return this.conversations.conversations(query);
+  }
+
+  @Get("conversations/:contactId/messages")
+  @Header("Cache-Control", "private, no-store")
+  listMessages(
+    @Param("contactId") contactId: string,
+    @Query() query: PaginationQuery,
+  ) {
+    return this.conversations.messages(contactId, query);
+  }
 
   @Get()
   status() {

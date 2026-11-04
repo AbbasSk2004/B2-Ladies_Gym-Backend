@@ -9,6 +9,7 @@ import type {
   WhatsAppWebhookEvent,
 } from "./whatsapp-events";
 import { isRecord } from "./whatsapp-graph";
+import { parseBusinessAppEchoes } from "./whatsapp-conversations.service";
 
 /** The whole signed envelope commits before the HTTP request is acknowledged. */
 @Injectable()
@@ -73,18 +74,33 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
       try {
         const [account] = await this.prisma.runtime().query(
           this.prisma.raw.sql`
-          SELECT business_account_id,phone_number_id FROM whatsapp_connections WHERE id='primary'
+          SELECT business_account_id,phone_number_id,display_phone FROM whatsapp_connections WHERE id='primary'
         `
             .returnsRow({
               business_account_id: "pg/text@1",
               phone_number_id: "pg/text@1",
+              display_phone: "pg/text@1",
             })
             .build(),
         );
-        const matches =
+        let matches =
           account?.business_account_id === event.business_account_id &&
           (!event.phone_number_id ||
             account.phone_number_id === event.phone_number_id);
+        let diagnostic: string | null = null;
+        if (
+          matches &&
+          ["history", "smb_app_state_sync", "smb_message_echoes"].includes(
+            event.event_type,
+          ) &&
+          (!event.phone_number_id ||
+            !isRecord(event.payload) ||
+            !isRecord(event.payload.value) ||
+            event.payload.value.messaging_product !== "whatsapp")
+        ) {
+          matches = false;
+          diagnostic = "INVALID_COEXISTENCE_METADATA";
+        }
         // Retain events for any other subscribed WABA, without allowing them
         // to change this gym's identity or connection state.
         if (matches && isRecord(event.payload)) {
@@ -121,6 +137,13 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
           ) {
             // Historical batches, staff echoes and contact sync never enter
             // member verification. Their immutable events remain the archive.
+            if (event.payload.field === "smb_message_echoes") {
+              const digested = parseBusinessAppEchoes(
+                event.payload.value,
+                String(account?.display_phone).replace(/[^0-9]/g, ""),
+              );
+              if (digested.invalid) diagnostic = "INVALID_ECHO_ITEMS";
+            }
             await this.connection.processChange(
               event.payload.field,
               event.payload.value,
@@ -129,7 +152,7 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
         }
         await this.prisma.runtime().execute(
           this.prisma.raw.sql`
-          UPDATE whatsapp_inbox SET status=${matches ? "PROCESSED" : "IGNORED"},processed_at=now(),locked_until=NULL,claim_token=NULL,last_error=NULL
+          UPDATE whatsapp_inbox SET status=${matches ? "PROCESSED" : "IGNORED"},processed_at=now(),locked_until=NULL,claim_token=NULL,last_error=NULLIF(${diagnostic ?? ""},'')
           WHERE id=${event.id}::uuid AND claim_token=${claim}::uuid
         `
             .affectedCount()

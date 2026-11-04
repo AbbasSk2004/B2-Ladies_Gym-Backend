@@ -6,6 +6,8 @@ The local implementation connects the existing account, membership, payment, not
 
 **Local implementation and verification are complete, and the reviewed migration has been applied to the production database. Application deployment and real Meta onboarding have not been performed.** The final backend regression run passed 36 suites and 616 tests. Production migration status is up to date, the schema matches the new contract, existing record counts are unchanged, and the deployed API readiness check returned HTTP 200. Messaging remains inactive until the code is deployed and the manual connection, template, consent and activation steps below are completed.
 
+> November 4 local development update: the protected conversation read model now digests/displays Business App echoes with Cloud API messages. Contact parsing and truthful sync readiness are implemented, while directory persistence awaits a separately approved additive table. See [Coexistence technical notes](../../whatsapp-coexistence-technical-notes.md) and [development completion report](../../whatsapp-coexistence-development-completion-report.md) for the current scope and validation; older archive-only descriptions below describe the earlier implementation. No production deployment or migration was performed for this update.
+
 ## 1. Production environment-variable checklist
 
 Add or verify these values in the **existing Prisma Compute project's Production environment in Prisma Console**. The local `.env.production.local` file is a local operator credential source; it is not automatically uploaded to Compute. Keep existing unrelated application settings and production secrets intact.
