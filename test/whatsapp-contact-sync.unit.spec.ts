@@ -32,7 +32,7 @@ const change = (
     state_sync: [contact(action, timestamp, fullName)],
   }).changes[0]!;
 
-describe("Documented Business App contact lifecycle, ready for separate directory persistence", () => {
+describe("Documented Business App contact lifecycle and ordering", () => {
   it("normalizes add/edit and remove with optional missing names", () => {
     const result = parseWhatsAppContactChanges({
       state_sync: [
@@ -129,6 +129,26 @@ describe("Documented Business App contact lifecycle, ready for separate director
 });
 
 describe("Authoritative history progress and private operational output", () => {
+  it("reports active materialization without claiming contact synchronization complete", () => {
+    expect(
+      safeWhatsAppSync({
+        contacts: {
+          status: "COMPLETE",
+          materialization: "ACTIVE",
+          progress: 100,
+          validatedContacts: 2,
+          invalidContacts: 1,
+        },
+      }),
+    ).toEqual({
+      contacts: {
+        status: "RECEIVING",
+        materialization: "ACTIVE",
+        validatedContacts: 2,
+        invalidContacts: 1,
+      },
+    });
+  });
   it("does not accept generic, contact, invalid or clamped progress as history completion", () => {
     for (const value of [
       { progress: 100 },

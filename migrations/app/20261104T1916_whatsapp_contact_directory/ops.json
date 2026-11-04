@@ -1,0 +1,41 @@
+[
+  {
+    "id": "table.whatsapp_contacts",
+    "label": "Create table \"whatsapp_contacts\"",
+    "summary": "Creates table \"whatsapp_contacts\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "whatsapp_contacts"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"whatsapp_contacts\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_contacts\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"whatsapp_contacts\"",
+        "sql": "CREATE TABLE \"public\".\"whatsapp_contacts\" (\n  \"business_account_id\" text NOT NULL,\n  \"contact_id\" text NOT NULL,\n  \"display_name\" character varying(160),\n  \"event_timestamp\" int8 NOT NULL,\n  \"last_event_key\" text NOT NULL,\n  \"phone_number_id\" text NOT NULL,\n  \"removed\" bool DEFAULT false NOT NULL,\n  CONSTRAINT \"whatsapp_contacts_pkey\" PRIMARY KEY (\"business_account_id\", \"phone_number_id\", \"contact_id\"),\n  CONSTRAINT \"whatsapp_contacts_timestamp_non_negative\" CHECK ((event_timestamp >= 0))\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"whatsapp_contacts\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"whatsapp_contacts\""
+        ]
+      }
+    ]
+  }
+]

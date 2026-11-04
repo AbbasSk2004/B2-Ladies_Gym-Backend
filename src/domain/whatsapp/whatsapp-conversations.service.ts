@@ -301,8 +301,13 @@ export class WhatsAppConversationsService {
         WHERE d.body->>'type' NOT IN ('edit','revoke')
       ), contacts AS (
         SELECT DISTINCT ON (contact_id) contact_id, seconds, source,
-          (SELECT left(v.display_name,160) FROM valid v WHERE v.contact_id=m.contact_id
-            AND v.display_name IS NOT NULL ORDER BY v.seconds DESC,v.stable_id DESC LIMIT 1) AS display_name
+          COALESCE(
+            (SELECT left(v.display_name,160) FROM valid v WHERE v.contact_id=m.contact_id
+              AND v.display_name IS NOT NULL ORDER BY v.seconds DESC,v.stable_id DESC LIMIT 1),
+            (SELECT c.display_name FROM whatsapp_contacts c JOIN account a
+              ON c.business_account_id=a.business_account_id AND c.phone_number_id=a.phone_number_id
+              WHERE c.contact_id=m.contact_id AND NOT c.removed)
+          ) AS display_name
         FROM messages m ORDER BY contact_id,seconds DESC,message_id DESC
       ) SELECT jsonb_build_object(
         'total',CASE WHEN r.kind='contacts' THEN (SELECT count(*) FROM contacts)

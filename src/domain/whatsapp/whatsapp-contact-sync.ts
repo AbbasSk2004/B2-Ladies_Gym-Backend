@@ -39,8 +39,8 @@ function name(value: unknown): string | null {
 /**
  * Only the documented contact lifecycle shape is interpreted. Unknown state
  * types remain in the raw inbox for future support, without modifying members.
- * Persistence requires a separate directory table and is intentionally pending
- * migration approval; this pure parser/reducer never touches a database.
+ * The inbox worker persists this reducer's result in its claim transaction;
+ * this pure parser/reducer never touches a database.
  */
 export function parseWhatsAppContactChanges(value: Record<string, unknown>): {
   changes: WhatsAppContactChange[];

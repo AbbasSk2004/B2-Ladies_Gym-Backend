@@ -65,6 +65,7 @@ export class WhatsAppAdminController {
   }
 
   @Get()
+  @Header("Cache-Control", "private, no-store")
   status() {
     return this.connection.getStatus();
   }

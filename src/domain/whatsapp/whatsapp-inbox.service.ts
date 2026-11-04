@@ -10,6 +10,11 @@ import type {
 } from "./whatsapp-events";
 import { isRecord } from "./whatsapp-graph";
 import { parseBusinessAppEchoes } from "./whatsapp-conversations.service";
+import {
+  applyWhatsAppContactChange,
+  parseWhatsAppContactChanges,
+  type WhatsAppContactRecord,
+} from "./whatsapp-contact-sync";
 
 /** The whole signed envelope commits before the HTTP request is acknowledged. */
 @Injectable()
@@ -137,6 +142,10 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
           ) {
             // Historical batches, staff echoes and contact sync never enter
             // member verification. Their immutable events remain the archive.
+            if (event.payload.field === "smb_app_state_sync") {
+              await this.processContacts(event, claim, event.payload.value);
+              continue;
+            }
             if (event.payload.field === "smb_message_echoes") {
               const digested = parseBusinessAppEchoes(
                 event.payload.value,
@@ -172,6 +181,104 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
         );
       }
     }
+  }
+
+  private async processContacts(
+    event: {
+      id: string;
+      business_account_id: string;
+      phone_number_id: string | null;
+    },
+    claim: string,
+    value: Record<string, unknown>,
+  ): Promise<void> {
+    const phoneNumberId = event.phone_number_id;
+    if (!phoneNumberId) throw new Error("Missing contact scope");
+    const batch = parseWhatsAppContactChanges(value);
+    await this.prisma.runInTransaction(async (tx) => {
+      // Lock the claimed archive before touching its projection. A worker
+      // whose lease was reclaimed cannot write or finalize another claim.
+      const [owned] = await tx.query(
+        this.prisma.raw.sql`
+        SELECT id FROM whatsapp_inbox WHERE id=${event.id}::uuid
+          AND status='PROCESSING' AND claim_token=${claim}::uuid
+          AND locked_until>now() FOR UPDATE
+      `
+          .returnsRow({ id: "pg/uuid@1" })
+          .build(),
+      );
+      if (!owned) return;
+      // The existing single primary connection serializes contact batches,
+      // including first inserts. Ordering stays entirely in the pure reducer;
+      // SQL never races two snapshots or implements competing tie rules.
+      const [account] = await tx.query(
+        this.prisma.raw.sql`
+        SELECT business_account_id,phone_number_id FROM whatsapp_connections
+        WHERE id='primary' FOR UPDATE
+      `
+          .returnsRow({
+            business_account_id: "pg/text@1",
+            phone_number_id: "pg/text@1",
+          })
+          .build(),
+      );
+      const matches =
+        account?.business_account_id === event.business_account_id &&
+        account.phone_number_id === phoneNumberId;
+      if (matches) {
+        for (const change of batch.changes) {
+          const [row] = await tx.query(
+            this.prisma.raw.sql`
+            SELECT display_name,event_timestamp::text AS timestamp,last_event_key,removed
+            FROM whatsapp_contacts WHERE business_account_id=${event.business_account_id}
+              AND phone_number_id=${phoneNumberId} AND contact_id=${change.contactId}
+            FOR UPDATE
+          `
+              .returnsRow({
+                display_name: "pg/text@1",
+                timestamp: "pg/text@1",
+                last_event_key: "pg/text@1",
+                removed: "pg/bool@1",
+              })
+              .build(),
+          );
+          const current: WhatsAppContactRecord | null = row
+            ? {
+                contactId: change.contactId,
+                phone: change.phone,
+                action: row.removed ? "remove" : "add",
+                displayName: row.display_name,
+                timestamp: row.timestamp,
+                eventKey: row.last_event_key,
+                removed: row.removed,
+              }
+            : null;
+          const next = applyWhatsAppContactChange(current, change);
+          if (next === current) continue;
+          await tx.execute(
+            this.prisma.raw.sql`
+            INSERT INTO whatsapp_contacts(business_account_id,phone_number_id,contact_id,display_name,event_timestamp,last_event_key,removed)
+            VALUES (${event.business_account_id},${phoneNumberId},${next.contactId},NULLIF(${next.displayName ?? ""},''),${next.timestamp}::bigint,${next.eventKey},${next.removed})
+            ON CONFLICT(business_account_id,phone_number_id,contact_id) DO UPDATE SET
+              display_name=EXCLUDED.display_name,event_timestamp=EXCLUDED.event_timestamp,
+              last_event_key=EXCLUDED.last_event_key,removed=EXCLUDED.removed
+          `
+              .affectedCount()
+              .build(),
+          );
+        }
+        await this.connection.processChange("smb_app_state_sync", value, tx);
+      }
+      await tx.execute(
+        this.prisma.raw.sql`
+        UPDATE whatsapp_inbox SET status=${matches ? "PROCESSED" : "IGNORED"},processed_at=now(),
+          locked_until=NULL,claim_token=NULL,last_error=NULLIF(${matches && batch.invalid ? "INVALID_CONTACT_ITEMS" : ""},'')
+        WHERE id=${event.id}::uuid AND claim_token=${claim}::uuid
+      `
+          .affectedCount()
+          .build(),
+      );
+    });
   }
 
   async cleanupPendingSignups(): Promise<void> {

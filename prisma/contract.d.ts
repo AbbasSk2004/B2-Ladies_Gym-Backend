@@ -24,7 +24,7 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'6142bfc0d9d74433756ce45296037c7202f381063d0959877550673bc35a618c'>;
+  StorageHashBase<'59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9'>;
 export type ExecutionHash =
   ExecutionHashBase<'4aa5a581af578c539ebc324f5b7516dd1a3c6030bd442acc203ae1d8e27d6c7b'>;
 export type ProfileHash =
@@ -726,6 +726,15 @@ export type FieldOutputTypes = {
       readonly sync: CodecTypes['pg/jsonb@1']['output'];
       readonly tokenEncrypted: CodecTypes['pg/text@1']['output'];
     };
+    readonly WhatsAppContacts: {
+      readonly businessAccountId: CodecTypes['pg/text@1']['output'];
+      readonly contactId: CodecTypes['pg/text@1']['output'];
+      readonly displayName: Varchar<160> | null;
+      readonly eventTimestamp: CodecTypes['pg/int8@1']['output'];
+      readonly lastEventKey: CodecTypes['pg/text@1']['output'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['output'];
+      readonly removed: CodecTypes['pg/bool@1']['output'];
+    };
     readonly WhatsAppInbox: {
       readonly attempts: CodecTypes['pg/int4@1']['output'];
       readonly businessAccountId: CodecTypes['pg/text@1']['output'];
@@ -1278,6 +1287,15 @@ export type FieldInputTypes = {
       readonly phoneNumberId: CodecTypes['pg/text@1']['input'];
       readonly sync: CodecTypes['pg/jsonb@1']['input'];
       readonly tokenEncrypted: CodecTypes['pg/text@1']['input'];
+    };
+    readonly WhatsAppContacts: {
+      readonly businessAccountId: CodecTypes['pg/text@1']['input'];
+      readonly contactId: CodecTypes['pg/text@1']['input'];
+      readonly displayName: CodecTypes['sql/varchar@1']['input'] | null;
+      readonly eventTimestamp: CodecTypes['pg/int8@1']['input'];
+      readonly lastEventKey: CodecTypes['pg/text@1']['input'];
+      readonly phoneNumberId: CodecTypes['pg/text@1']['input'];
+      readonly removed: CodecTypes['pg/bool@1']['input'];
     };
     readonly WhatsAppInbox: {
       readonly attempts: CodecTypes['pg/int4@1']['input'];
@@ -1832,6 +1850,15 @@ export type StorageColumnTypes = {
       readonly sync: CodecTypes['pg/jsonb@1']['output'];
       readonly token_encrypted: CodecTypes['pg/text@1']['output'];
     };
+    readonly whatsapp_contacts: {
+      readonly business_account_id: CodecTypes['pg/text@1']['output'];
+      readonly contact_id: CodecTypes['pg/text@1']['output'];
+      readonly display_name: Varchar<160> | null;
+      readonly event_timestamp: CodecTypes['pg/int8@1']['output'];
+      readonly last_event_key: CodecTypes['pg/text@1']['output'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['output'];
+      readonly removed: CodecTypes['pg/bool@1']['output'];
+    };
     readonly whatsapp_inbox: {
       readonly attempts: CodecTypes['pg/int4@1']['output'];
       readonly business_account_id: CodecTypes['pg/text@1']['output'];
@@ -2384,6 +2411,15 @@ export type StorageColumnInputTypes = {
       readonly phone_number_id: CodecTypes['pg/text@1']['input'];
       readonly sync: CodecTypes['pg/jsonb@1']['input'];
       readonly token_encrypted: CodecTypes['pg/text@1']['input'];
+    };
+    readonly whatsapp_contacts: {
+      readonly business_account_id: CodecTypes['pg/text@1']['input'];
+      readonly contact_id: CodecTypes['pg/text@1']['input'];
+      readonly display_name: CodecTypes['sql/varchar@1']['input'] | null;
+      readonly event_timestamp: CodecTypes['pg/int8@1']['input'];
+      readonly last_event_key: CodecTypes['pg/text@1']['input'];
+      readonly phone_number_id: CodecTypes['pg/text@1']['input'];
+      readonly removed: CodecTypes['pg/bool@1']['input'];
     };
     readonly whatsapp_inbox: {
       readonly attempts: CodecTypes['pg/int4@1']['input'];
@@ -3088,6 +3124,16 @@ export namespace Models {
     tokenEncrypted: CodecTypes['pg/text@1']['output'];
     readonly [RelationKeys]?: never;
   };
+  export type public_WhatsAppContacts = {
+    businessAccountId: CodecTypes['pg/text@1']['output'];
+    contactId: CodecTypes['pg/text@1']['output'];
+    displayName: Varchar<160> | null;
+    eventTimestamp: CodecTypes['pg/int8@1']['output'];
+    lastEventKey: CodecTypes['pg/text@1']['output'];
+    phoneNumberId: CodecTypes['pg/text@1']['output'];
+    removed: CodecTypes['pg/bool@1']['output'];
+    readonly [RelationKeys]?: never;
+  };
   export type public_WhatsAppInbox = {
     attempts: CodecTypes['pg/int4@1']['output'];
     businessAccountId: CodecTypes['pg/text@1']['output'];
@@ -3199,6 +3245,7 @@ export declare const models: {
     Users: Models.public_Users;
     WeightEntries: Models.public_WeightEntries;
     WhatsAppConnections: Models.public_WhatsAppConnections;
+    WhatsAppContacts: Models.public_WhatsAppContacts;
     WhatsAppInbox: Models.public_WhatsAppInbox;
     WhatsAppOutbox: Models.public_WhatsAppOutbox;
     WhatsAppSignupAttempts: Models.public_WhatsAppSignupAttempts;
@@ -6753,6 +6800,64 @@ type ContractBase = Omit<
               indexes: readonly [];
               foreignKeys: readonly [];
             };
+            readonly whatsapp_contacts: {
+              columns: {
+                readonly business_account_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly contact_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly display_name: {
+                  readonly dataType: 'pg/varchar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly length: 160 };
+                  readonly many: false;
+                };
+                readonly event_timestamp: {
+                  readonly dataType: 'pg/int8';
+                  readonly codecId: 'pg/int8@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly last_event_key: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly phone_number_id: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly removed: {
+                  readonly dataType: 'pg/bool';
+                  readonly codecId: 'pg/bool@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/bool@1', false>;
+                  };
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['business_account_id', 'phone_number_id', 'contact_id'];
+                readonly name: 'whatsapp_contacts_pkey';
+              };
+              uniques: readonly [];
+              indexes: readonly [];
+              foreignKeys: readonly [];
+            };
             readonly whatsapp_inbox: {
               columns: {
                 readonly attempts: {
@@ -7613,6 +7718,10 @@ type ContractBase = Omit<
     readonly whatsapp_connections: {
       readonly namespace: 'public' & NamespaceId;
       readonly model: 'WhatsAppConnections';
+    };
+    readonly whatsapp_contacts: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'WhatsAppContacts';
     };
     readonly whatsapp_inbox: {
       readonly namespace: 'public' & NamespaceId;
@@ -11212,6 +11321,56 @@ type ContractBase = Omit<
                 readonly phoneNumberId: { readonly column: 'phone_number_id' };
                 readonly sync: { readonly column: 'sync' };
                 readonly tokenEncrypted: { readonly column: 'token_encrypted' };
+              };
+            };
+          };
+          readonly WhatsAppContacts: {
+            readonly fields: {
+              readonly businessAccountId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly contactId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly displayName: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly typeParams: { readonly length: 160 };
+                };
+              };
+              readonly eventTimestamp: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int8@1' };
+              };
+              readonly lastEventKey: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly phoneNumberId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly removed: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/bool@1' };
+              };
+            };
+            readonly relations: Record<string, never>;
+            readonly storage: {
+              readonly table: 'whatsapp_contacts';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly businessAccountId: { readonly column: 'business_account_id' };
+                readonly contactId: { readonly column: 'contact_id' };
+                readonly displayName: { readonly column: 'display_name' };
+                readonly eventTimestamp: { readonly column: 'event_timestamp' };
+                readonly lastEventKey: { readonly column: 'last_event_key' };
+                readonly phoneNumberId: { readonly column: 'phone_number_id' };
+                readonly removed: { readonly column: 'removed' };
               };
             };
           };

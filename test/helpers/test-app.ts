@@ -93,7 +93,7 @@ export async function resetDatabase(prisma: PrismaService): Promise<void> {
         "content_sections", "services", "faqs", "testimonials",
         "audit_log", "sessions", "password_reset_codes", "credentials",
         "members", "users", "currencies",
-        "whatsapp_inbox", "whatsapp_outbox", "whatsapp_connections",
+        "whatsapp_inbox", "whatsapp_outbox", "whatsapp_connections", "whatsapp_contacts",
         "whatsapp_signup_attempts", "pending_signups"
       RESTART IDENTITY CASCADE
     `

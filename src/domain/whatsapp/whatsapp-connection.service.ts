@@ -10,6 +10,7 @@ import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { AppError } from "../../core/errors/app-error";
 import { ErrorCode } from "../../core/errors/error-codes";
 import { PrismaService } from "../../core/prisma/prisma.service";
+import type { TxContext } from "../../core/prisma/db";
 import { normalizePhone } from "../../core/util/normalize";
 import { parseWhatsAppContactChanges } from "./whatsapp-contact-sync";
 import {
@@ -212,7 +213,11 @@ export function safeWhatsAppSync(value: unknown) {
         ),
       );
     }
-    if (name === "contacts") safe.materialization = "AWAITING_SCHEMA_APPROVAL";
+    if (name === "contacts")
+      safe.materialization =
+        state.materialization === "ACTIVE"
+          ? "ACTIVE"
+          : "AWAITING_SCHEMA_APPROVAL";
     if (name === "contacts") {
       for (const field of ["validatedContacts", "invalidContacts"]) {
         const count = state[field];
@@ -282,6 +287,15 @@ export class WhatsAppConnectionService {
 
   async getStatus() {
     const webhookReady = await this.webhookReady();
+    const [directory] = webhookReady
+      ? await this.prisma.runtime().query(
+          this.prisma.raw.sql`
+          SELECT to_regclass('public.whatsapp_contacts') IS NOT NULL AS ready
+        `
+            .returnsRow({ ready: "pg/bool@1" })
+            .build(),
+        )
+      : [];
     const row = webhookReady ? await this.connection() : null;
     const [activity] =
       webhookReady && row
@@ -337,7 +351,9 @@ export class WhatsAppConnectionService {
           : null,
         providerEligibility: "UNVERIFIED" as const,
         subscriptions: "UNVERIFIED" as const,
-        contactMaterialization: "AWAITING_SCHEMA_APPROVAL" as const,
+        contactMaterialization: directory?.ready
+          ? ("ACTIVE" as const)
+          : ("UNAVAILABLE" as const),
         signedEventsReceived: activity?.received ?? 0,
         processedEvents: activity?.processed ?? 0,
         failedEvents: activity?.failed ?? 0,
@@ -721,7 +737,12 @@ export class WhatsAppConnectionService {
   }
 
   /** Durable inbox calls this once per deduplicated batch; payload bodies stay in that inbox. */
-  async processChange(field: string, value: Record<string, unknown>) {
+  async processChange(
+    field: string,
+    value: Record<string, unknown>,
+    tx?: TxContext,
+  ) {
+    const executor = tx ?? this.prisma.runtime();
     if (field === "account_update") {
       if (
         typeof value.event === "string" &&
@@ -732,7 +753,7 @@ export class WhatsAppConnectionService {
           "ACCOUNT_OFFBOARDED",
         ].includes(value.event)
       )
-        await this.prisma.runtime().execute(
+        await executor.execute(
           this.prisma.raw.sql`
           UPDATE whatsapp_connections SET coexistence = false, automations_enabled = false WHERE id = 'primary'
         `
@@ -747,8 +768,8 @@ export class WhatsAppConnectionService {
       field === "history"
         ? whatsAppSyncProgress(value)
         : { progress: 0, denied: false, phases: {} };
-    // Validated directory operations are prepared for the separately approved
-    // contact table. No gym member or raw archive row is changed by this path.
+    // Contact status becomes active only in the worker's materialization
+    // transaction. No gym member or raw archive row is changed by this path.
     const contactBatch =
       field === "smb_app_state_sync"
         ? parseWhatsAppContactChanges(value)
@@ -758,13 +779,13 @@ export class WhatsAppConnectionService {
       : field === "history" && progress === 100
         ? "COMPLETE"
         : "RECEIVING";
-    await this.prisma.runtime().execute(
+    await executor.execute(
       this.prisma.raw.sql`
       UPDATE whatsapp_connections SET sync = jsonb_set(sync, ARRAY[${name}],
         COALESCE(sync->${name},'{}'::jsonb) || jsonb_build_object(
           'status',CASE WHEN ${name}='history' AND (sync->${name}->>'status'='NOT_SHARED' OR (sync->${name}->>'status'='COMPLETE' AND sync->${name}->>'completionEvidence'='HISTORY_PROGRESS_100')) THEN sync->${name}->>'status' ELSE ${status} END,
           'completionEvidence',CASE WHEN ${name}='history' AND ${progress}=100 THEN 'HISTORY_PROGRESS_100' ELSE sync->${name}->>'completionEvidence' END,
-          'materialization',CASE WHEN ${name}='contacts' THEN 'AWAITING_SCHEMA_APPROVAL' ELSE NULL END,
+          'materialization',CASE WHEN ${name}='contacts' THEN ${tx ? "ACTIVE" : "AWAITING_SCHEMA_APPROVAL"} ELSE NULL END,
           'validatedContacts',${contactBatch?.changes.length ?? 0}::int,
           'invalidContacts',${contactBatch?.invalid ?? 0}::int,
           'progress',CASE WHEN ${name}='contacts' THEN 0 ELSE GREATEST(

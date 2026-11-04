@@ -438,7 +438,7 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
       (await connection.getStatus()).connection?.sync?.contacts,
     ).toMatchObject({
       status: "RECEIVING",
-      materialization: "AWAITING_SCHEMA_APPROVAL",
+      materialization: "ACTIVE",
       batches: 2,
     });
   });
@@ -464,6 +464,11 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
       .set("Cookie", cookie);
     expect(result.status).toBe(200);
     expect(result.headers["cache-control"]).toContain("no-store");
+    const status = await request(ctx.app.getHttpServer())
+      .get("/api/v1/admin/whatsapp")
+      .set("Cookie", cookie);
+    expect(status.status).toBe(200);
+    expect(status.headers["cache-control"]).toContain("no-store");
     expect(
       (
         await request(ctx.app.getHttpServer())

@@ -694,6 +694,19 @@ namespace public {
     @@map("whatsapp_inbox")
   }
 
+  model WhatsAppContacts {
+    businessAccountId String @map("business_account_id")
+    phoneNumberId String @map("phone_number_id")
+    contactId String @map("contact_id")
+    displayName VarChar(160)? @map("display_name")
+    eventTimestamp BigInt @map("event_timestamp")
+    lastEventKey String @map("last_event_key")
+    removed Boolean @default(false)
+    @@id([businessAccountId, phoneNumberId, contactId], map: "whatsapp_contacts_pkey")
+    @@check(expression: "(event_timestamp >= 0)", map: "whatsapp_contacts_timestamp_non_negative")
+    @@map("whatsapp_contacts")
+  }
+
   model WhatsAppConnections {
     id String @id(map: "whatsapp_connections_pkey")
     businessAccountId String @map("business_account_id")

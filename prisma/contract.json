@@ -132,6 +132,10 @@
       "model": "WhatsAppConnections",
       "namespace": "public"
     },
+    "whatsapp_contacts": {
+      "model": "WhatsAppContacts",
+      "namespace": "public"
+    },
     "whatsapp_inbox": {
       "model": "WhatsAppInbox",
       "namespace": "public"
@@ -5492,6 +5496,90 @@
               },
               "namespaceId": "public",
               "table": "whatsapp_connections"
+            }
+          },
+          "WhatsAppContacts": {
+            "fields": {
+              "businessAccountId": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "contactId": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "displayName": {
+                "nullable": true,
+                "type": {
+                  "codecId": "sql/varchar@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "length": 160
+                  }
+                }
+              },
+              "eventTimestamp": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/int8@1",
+                  "kind": "scalar"
+                }
+              },
+              "lastEventKey": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "phoneNumberId": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "removed": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/bool@1",
+                  "kind": "scalar"
+                }
+              }
+            },
+            "relations": {},
+            "storage": {
+              "fields": {
+                "businessAccountId": {
+                  "column": "business_account_id"
+                },
+                "contactId": {
+                  "column": "contact_id"
+                },
+                "displayName": {
+                  "column": "display_name"
+                },
+                "eventTimestamp": {
+                  "column": "event_timestamp"
+                },
+                "lastEventKey": {
+                  "column": "last_event_key"
+                },
+                "phoneNumberId": {
+                  "column": "phone_number_id"
+                },
+                "removed": {
+                  "column": "removed"
+                }
+              },
+              "namespaceId": "public",
+              "table": "whatsapp_contacts"
             }
           },
           "WhatsAppInbox": {
@@ -11165,6 +11253,69 @@
               },
               "uniques": []
             },
+            "whatsapp_contacts": {
+              "checks": [
+                {
+                  "expression": "(event_timestamp >= 0)",
+                  "name": "whatsapp_contacts_timestamp_non_negative"
+                }
+              ],
+              "columns": {
+                "business_account_id": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": false
+                },
+                "contact_id": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": false
+                },
+                "display_name": {
+                  "codecId": "sql/varchar@1",
+                  "dataType": "pg/varchar",
+                  "nullable": true,
+                  "typeParams": {
+                    "length": 160
+                  }
+                },
+                "event_timestamp": {
+                  "codecId": "pg/int8@1",
+                  "dataType": "pg/int8",
+                  "nullable": false
+                },
+                "last_event_key": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": false
+                },
+                "phone_number_id": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": false
+                },
+                "removed": {
+                  "codecId": "pg/bool@1",
+                  "dataType": "pg/bool",
+                  "default": {
+                    "kind": "literal",
+                    "value": false
+                  },
+                  "nullable": false
+                }
+              },
+              "foreignKeys": [],
+              "indexes": [],
+              "primaryKey": {
+                "columns": [
+                  "business_account_id",
+                  "phone_number_id",
+                  "contact_id"
+                ],
+                "name": "whatsapp_contacts_pkey"
+              },
+              "uniques": []
+            },
             "whatsapp_inbox": {
               "columns": {
                 "attempts": {
@@ -12073,7 +12224,7 @@
         "kind": "postgres-schema"
       }
     },
-    "storageHash": "6142bfc0d9d74433756ce45296037c7202f381063d0959877550673bc35a618c"
+    "storageHash": "59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9"
   },
   "execution": {
     "executionHash": "4aa5a581af578c539ebc324f5b7516dd1a3c6030bd442acc203ae1d8e27d6c7b",
