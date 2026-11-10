@@ -25,7 +25,11 @@ export async function githubCredential(env, request = fetch) {
   });
   if (!exchanged.ok) throw new Error('Prisma GitHub OIDC exchange failed.');
   const credential = (await exchanged.json()).data;
-  if (credential?.workspaceId !== WORKSPACE || credential.type !== 'serviceToken' || !credential.value) throw new Error('Prisma OIDC credential has an unexpected workspace or type.');
+  // The GitHub exchange mints an integration credential; `type` is not a
+  // service-token discriminator. Match the deploy action's value/workspace
+  // contract, then independently verify the credential with `auth whoami`.
+  if (credential?.workspaceId !== WORKSPACE) throw new Error('Prisma OIDC credential has an unexpected workspace.');
+  if (typeof credential.value !== 'string' || !credential.value.trim()) throw new Error('Prisma OIDC credential has no usable token.');
   return credential.value;
 }
 
@@ -109,7 +113,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (process.env.GITHUB_REF !== 'refs/heads/main' || process.env.GITHUB_REPOSITORY !== 'AbbasSk2004/B2-Ladies_Gym-Backend') throw new Error('Cleanup must run in the main production deployment workflow.');
     const token = await githubCredential(process.env);
     // The credential is passed directly to child environments, never printed or persisted.
-    const result = await cleanupVersions({ cli: cliClient({ ...process.env, PRISMA_SERVICE_TOKEN: token }),
+    const result = await cleanupVersions({ cli: cliClient({ ...process.env, PRISMA_SERVICE_TOKEN: token, PRISMA_WORKSPACE_ID: WORKSPACE }),
       health: verifyHealth, deployedAfter: process.env.DEPLOYMENT_STARTED_AT, apply: process.argv.includes('--apply'), report: console.log });
     const summary = `Production API cleanup ${result.applied ? 'completed' : 'previewed'}. Live version ${result.liveId} protected; ${result.stopped.length} older running versions stopped; build artifacts retained.\n`;
     console.log(summary.trim());

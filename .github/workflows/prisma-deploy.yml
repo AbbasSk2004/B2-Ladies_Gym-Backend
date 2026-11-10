@@ -85,10 +85,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: 'npm'
@@ -226,10 +226,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: 'npm'
@@ -265,7 +265,8 @@ jobs:
           install-command: npm ci
 
       - name: Verify production health and stop obsolete API versions
-        if: success() && steps.deploy.outcome == 'success'
+        id: cleanup
+        if: success() && steps.deploy.outputs.outcome == 'succeeded'
         env:
           DEPLOYMENT_STARTED_AT: ${{ steps.deployment-start.outputs.started-at }}
         # Reuses GitHub OIDC; no permanent platform token is required.
@@ -273,7 +274,7 @@ jobs:
         run: node scripts/prisma-version-cleanup.mjs --apply
 
       - name: Deployment summary
-        if: success()
+        if: always() && steps.deploy.outputs.outcome != ''
         run: |
           {
             echo "### Production deployment"
@@ -284,6 +285,7 @@ jobs:
             echo "| Stage | production |"
             echo "| Commit | \`${GITHUB_SHA}\` |"
             echo "| Outcome | \`${{ steps.deploy.outputs.outcome }}\` |"
+            echo "| Health and version cleanup | \`${{ steps.cleanup.outcome }}\` |"
             echo "| Build ID | \`${{ steps.deploy.outputs.build-id }}\` |"
             echo "| URL | ${{ steps.deploy.outputs.url }} |"
             echo ""
@@ -291,7 +293,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post-deployment verification
-        if: success()
+        if: success() && steps.deploy.outputs.outcome == 'succeeded'
         run: |
           echo "Verify the deployment before announcing it:"
           echo ""
@@ -308,9 +310,14 @@ jobs:
       - name: Deployment failed
         if: failure()
         run: |
-          echo "❌ Production deployment or verification failed"
+          if [ "${{ steps.deploy.outputs.outcome }}" = "succeeded" ]; then
+            echo "❌ Production deployed successfully, but health verification or version cleanup failed"
+          else
+            echo "❌ Production deployment failed"
+          fi
           echo ""
-          echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
+          echo "Deployment outcome: ${{ steps.deploy.outputs.outcome }}"
+          echo "Health and cleanup outcome: ${{ steps.cleanup.outcome }}"
           echo ""
           echo "Inspect the action outcome and current live version before reporting status."
           echo "A health or cleanup failure can happen after a deployment became live."

@@ -145,9 +145,9 @@ test('health uses public unprefixed paths and validates readiness JSON, HTTPS an
   ]) await assert.rejects(verifyHealth('https://api.example', async () => response), /failed|not ready|invalid health JSON/);
 });
 
-test('GitHub OIDC uses prisma-cloud audience and rejects a credential from a different workspace', async () => {
+test('GitHub OIDC follows the deploy action token/workspace contract without assuming a token type', async () => {
   const env = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.example/oidc?request=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-request-secret' };
-  for (const id of [workspaceId, 'wrong-workspace']) {
+  for (const metadata of [{}, { id: 'itgr_fixture', type: 'integration-credential', expiresAt: '2026-11-10T12:10:00Z' }]) {
     const request = async (url, options) => {
       if (url instanceof URL) {
         assert.equal(url.searchParams.get('audience'), 'prisma-cloud');
@@ -156,10 +156,26 @@ test('GitHub OIDC uses prisma-cloud audience and rejects a credential from a dif
       }
       assert.equal(url, 'https://api.prisma.io/v1/auth/github-actions/token');
       assert.deepEqual(JSON.parse(options.body), { token: 'oidc-secret', expiresInSeconds: 600 });
-      return { ok: true, json: async () => ({ data: { workspaceId: id, type: 'serviceToken', value: 'prisma-secret' } }) };
+      return { ok: true, json: async () => ({ data: { ...metadata, workspaceId, value: 'prisma-secret' } }) };
     };
-    if (id === workspaceId) assert.equal(await githubCredential(env, request), 'prisma-secret');
-    else await assert.rejects(githubCredential(env, request), /unexpected workspace/);
+    assert.equal(await githubCredential(env, request), 'prisma-secret');
   }
   await assert.rejects(githubCredential({}), /OIDC credentials/);
+});
+
+test('GitHub OIDC rejects wrong workspace and unusable token values without exposing credentials', async () => {
+  const env = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.example/oidc', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-request-secret' };
+  const cases = [
+    { data: undefined, error: /unexpected workspace/ },
+    { data: { workspaceId: 'wrong-workspace', value: 'private-token' }, error: /unexpected workspace/ },
+    ...[undefined, null, '', '   ', 123, { secret: 'private-token' }].map((value) => ({ data: { workspaceId, value }, error: /no usable token/ })),
+  ];
+  for (const { data, error } of cases) {
+    const request = async (url) => ({ ok: true, json: async () => url instanceof URL ? { value: 'oidc-secret' } : { data } });
+    await assert.rejects(githubCredential(env, request), (failure) => {
+      assert.match(failure.message, error);
+      assert.doesNotMatch(failure.message, /private-token|oidc-secret|github-request-secret/);
+      return true;
+    });
+  }
 });
