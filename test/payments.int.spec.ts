@@ -1,10 +1,12 @@
 import request from 'supertest';
+import { jest } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { and } from '@prisma/orm-postgres/orm-client';
 import { hashPassword } from '../src/core/auth/password';
 import { asTimestamp, asVarchar, type JsonValue } from '../src/core/prisma/types';
 import { PaymentReconciliationService } from '../src/domain/payments/payment-reconciliation.service';
+import { MembershipsService } from '../src/domain/memberships/memberships.service';
 import {
   MOCK_SIGNATURE_HEADER,
   MockPaymentProvider,
@@ -156,18 +158,42 @@ describe('payments (integration)', () => {
       .send(JSON.stringify(body));
   }
 
-  /** Moves a payment's creation time into the past so the sweep will consider it. */
-  async function backdatePayment(paymentId: string, minutes = 10): Promise<void> {
-    await ctx.prisma.orm.public.Payments.where({ id: paymentId }).update({
-      createdAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - minutes * 60_000)),
-    });
-  }
-
   /* ================================================================== */
   /* The happy path                                                      */
   /* ================================================================== */
 
   describe('online settlement', () => {
+    it('rolls payment and activation back on listener failure and retries the same open callback', async () => {
+      const member = await signUpMember('+96171111111');
+      const { subscription, reference } = await startOnline(member.cookies);
+      mock.settle(reference);
+      const body = webhookBody(reference);
+      const memberships = ctx.app.get(MembershipsService);
+      const activate = memberships.activate.bind(memberships);
+      const interrupted = jest.spyOn(memberships, 'activate').mockImplementationOnce(async (...args) => {
+        await activate(...args);
+        throw new Error('Simulated interruption after activation');
+      });
+      try {
+        expect((await postWebhook(body)).status).toBe(500);
+      } finally {
+        interrupted.mockRestore();
+      }
+      expect((await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId }))!.status).toBe('PENDING');
+      expect((await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id }))!.status).toBe('PENDING_PAYMENT');
+      const openEvent = await ctx.prisma.orm.public.PaymentEvents
+        .where({ providerEventId: asVarchar<128>(String(body.eventId)) }).select('status').first();
+      expect(openEvent!.status).toBe('RECEIVED');
+      expect(await ctx.prisma.orm.public.AuditLog
+        .where((row) => and(row.action.eq('PAYMENT_ONLINE_SETTLED'), row.entityId.eq(subscription.paymentId))).all()).toHaveLength(0);
+
+      const retry = await postWebhook(body);
+      expect(retry.status).toBe(200);
+      expect(retry.body.outcome).toBe('settled');
+      expect((await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id }))!.status).toBe('ACTIVE');
+      expect((await postWebhook(body)).body.outcome).toBe('duplicate');
+    });
+
     it('settles a signed callback and activates the membership', async () => {
       const member = await signUpMember('+96171111111');
       const { subscription, reference, attemptId } = await startOnline(member.cookies);
@@ -237,6 +263,40 @@ describe('payments (integration)', () => {
   /* ================================================================== */
 
   describe('webhook dedupe', () => {
+    it('retains processed event history when an open duplicate finishes with an older provider result', async () => {
+      const member = await signUpMember('+96171111111');
+      const { subscription, reference } = await startOnline(member.cookies);
+      mock.settle(reference);
+      const body = webhookBody(reference);
+      const verify = mock.verify.bind(mock);
+      let releaseLookup!: () => void;
+      let enterLookup!: () => void;
+      const lookupEntered = new Promise<void>((resolve) => { enterLookup = resolve; });
+      const heldLookup = new Promise<void>((resolve) => { releaseLookup = resolve; });
+      const delayedLookup = jest.spyOn(mock, 'verify').mockImplementationOnce(async (input) => {
+        enterLookup();
+        await heldLookup;
+        return { ...await verify(input), status: 'PENDING' as const };
+      });
+      const first = postWebhook(body).then((response) => response);
+      try {
+        await lookupEntered;
+        const completed = await postWebhook(body);
+        expect(completed.status).toBe(200);
+        expect(completed.body.outcome).toBe('settled');
+        releaseLookup();
+        expect((await first).body.outcome).toBe('unresolved');
+        const event = await ctx.prisma.orm.public.PaymentEvents
+          .where({ providerEventId: asVarchar<128>(String(body.eventId)) }).select('status').first();
+        expect(event!.status).toBe('PROCESSED');
+        expect((await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId }))!.status).toBe('PAID');
+      } finally {
+        releaseLookup();
+        await first;
+        delayedLookup.mockRestore();
+      }
+    });
+
     it('processes a replayed callback once and ignores the second', async () => {
       const member = await signUpMember('+96171111111');
       const { subscription, reference, attemptId } = await startOnline(member.cookies);
@@ -638,10 +698,9 @@ describe('payments (integration)', () => {
 
       mock.settle(reference);
       // No webhook is delivered at all — the callback was lost.
-      await backdatePayment(subscription.paymentId);
 
-      const report = await reconciliation.reconcile();
-      expect(report.settledFromProvider).toBe(1);
+      const report = await reconciliation.reconcilePayment(subscription.paymentId);
+      expect(report.outcome).toBe('settled');
 
       const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
       expect(payment).not.toBeNull();
@@ -656,10 +715,9 @@ describe('payments (integration)', () => {
     it('leaves a payment alone while the provider still says pending', async () => {
       const member = await signUpMember('+96171111111');
       const { subscription } = await startOnline(member.cookies);
-      await backdatePayment(subscription.paymentId);
 
-      const report = await reconciliation.reconcile();
-      expect(report.settledFromProvider).toBe(0);
+      const report = await reconciliation.reconcilePayment(subscription.paymentId);
+      expect(report).toMatchObject({ outcome: 'pending', retryable: true });
 
       const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
       expect(payment).not.toBeNull();
@@ -671,10 +729,9 @@ describe('payments (integration)', () => {
       const { subscription, reference } = await startOnline(member.cookies);
 
       mock.settle(reference, { amountMinor: 1n });
-      await backdatePayment(subscription.paymentId);
 
-      const report = await reconciliation.reconcile();
-      expect(report.settledFromProvider).toBe(0);
+      const report = await reconciliation.reconcilePayment(subscription.paymentId);
+      expect(report).toMatchObject({ outcome: 'rejected_amount', retryable: false });
 
       const payment = await ctx.prisma.orm.public.Payments.first({ id: subscription.paymentId });
       expect(payment).not.toBeNull();
@@ -694,8 +751,8 @@ describe('payments (integration)', () => {
         endsAt: null,
       });
 
-      const report = await reconciliation.reconcile();
-      expect(report.repairedEntitlements).toBe(1);
+      const report = await reconciliation.reconcilePayment(subscription.paymentId);
+      expect(report.outcome).toBe('already_settled');
 
       const activated = await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id });
       expect(activated).not.toBeNull();
@@ -707,12 +764,11 @@ describe('payments (integration)', () => {
       const member = await signUpMember('+96171111111');
       const { subscription, reference } = await startOnline(member.cookies);
       mock.settle(reference);
-      await backdatePayment(subscription.paymentId);
 
-      await reconciliation.reconcile();
-      const second = await reconciliation.reconcile();
+      await reconciliation.reconcilePayment(subscription.paymentId);
+      const second = await reconciliation.reconcilePayment(subscription.paymentId);
 
-      expect(second.settledFromProvider).toBe(0);
+      expect(second.outcome).toBe('already_settled');
       expect(
         (await ctx.prisma.orm.public.AuditLog
           .where((row) => and(row.action.eq('PAYMENT_ONLINE_SETTLED'), row.entityId.eq(subscription.paymentId)))
@@ -720,24 +776,17 @@ describe('payments (integration)', () => {
       ).toBe(1);
     });
 
-    it('closes an attempt nobody ever finished', async () => {
-      const member = await signUpMember('+96171111111');
-      const { attemptId } = await startOnline(member.cookies);
+    it('checks only the selected payment and leaves unrelated attempts alone', async () => {
+      const firstMember = await signUpMember('+96171111111');
+      const secondMember = await signUpMember('+96171111112');
+      const first = await startOnline(firstMember.cookies);
+      const second = await startOnline(secondMember.cookies);
+      mock.settle(first.reference);
+      mock.settle(second.reference);
 
-      await ctx.prisma.orm.public.PaymentAttempts.where({ id: attemptId }).update({
-        startedAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - 2 * 60 * 60 * 1000)),
-      });
-      const abandoned = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
-      expect(abandoned).not.toBeNull();
-      await backdatePayment(abandoned!.paymentId);
-
-      const report = await reconciliation.reconcile();
-      expect(report.abandonedAttempts).toBe(1);
-
-      const attempt = await ctx.prisma.orm.public.PaymentAttempts.first({ id: attemptId });
-      expect(attempt).not.toBeNull();
-      expect(attempt!.status).toBe('ABANDONED');
-      expect(attempt!.completedAt).not.toBeNull();
+      expect((await reconciliation.reconcilePayment(first.subscription.paymentId)).outcome).toBe('settled');
+      expect((await ctx.prisma.orm.public.Payments.first({ id: second.subscription.paymentId }))!.status).toBe('PENDING');
+      expect((await ctx.prisma.orm.public.PaymentAttempts.first({ id: second.attemptId }))!.status).toBe('STARTED');
     });
   });
 
@@ -848,7 +897,7 @@ describe('payments (integration)', () => {
       expect(audit).toHaveLength(1);
       expect(audit[0]!.actorId).not.toBeNull();
       // Reconciliation must never reinstate the refunded membership.
-      await reconciliation.reconcile();
+      await reconciliation.reconcilePayment(subscription.paymentId);
       expect((await ctx.prisma.orm.public.Subscriptions.first({ id: subscription.id }))!.status).toBe('CANCELLED');
     });
 

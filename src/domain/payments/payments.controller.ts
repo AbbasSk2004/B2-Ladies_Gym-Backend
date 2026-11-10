@@ -20,9 +20,9 @@ import { resolveReturnUrl } from '../../core/http/return-url';
 import { MembersService } from '../members/members.service';
 import { InitiatePaymentDto, RefundPaymentDto } from './dto/payment.dto';
 import { PAYMENT_PROVIDER, type PaymentProvider } from './payment-provider';
-import { PaymentReconciliationService } from './payment-reconciliation.service';
+import { PaymentReconciliationService, type PaymentReconciliationResult } from './payment-reconciliation.service';
 import { PaymentsService } from './payments.service';
-import type { AdminPaymentView, InitiatePaymentResponse, PaymentView, ReconciliationReport } from './views';
+import type { AdminPaymentView, InitiatePaymentResponse, PaymentView } from './views';
 
 /**
  * Member-facing payment endpoints.
@@ -102,17 +102,11 @@ export class AdminPaymentsController {
     });
   }
 
-  /**
-   * Runs reconciliation on demand.
-   *
-   * The same sweep the scheduled job performs, exposed so an operator who has
-   * just taken a phone call about a missing payment does not have to wait for
-   * the next tick. It is idempotent and safe to run repeatedly.
-   */
-  @Post('reconcile')
+  /** Verify and repair the payment selected by the administrator. */
+  @Post(':id/reconcile')
   @HttpCode(HttpStatus.OK)
-  async reconcile(): Promise<ReconciliationReport> {
-    return this.reconciliation.reconcile();
+  async reconcile(@Param('id', ParseUUIDPipe) id: string): Promise<PaymentReconciliationResult> {
+    return this.reconciliation.reconcilePayment(id);
   }
 
   @Get(':id')

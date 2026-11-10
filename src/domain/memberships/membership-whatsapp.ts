@@ -1,6 +1,6 @@
 import { Temporal } from "temporal-polyfill";
 import type { PrismaService } from "../../core/prisma/prisma.service";
-import { GYM_TIME_ZONE, toIso } from "../../core/util/dates";
+import { GYM_TIME_ZONE } from "../../core/util/dates";
 import { normalizePhone } from "../../core/util/normalize";
 import {
   effectiveSubscriptionEnd,
@@ -19,10 +19,14 @@ export interface WhatsAppMemberCandidate {
   phone: string;
 }
 
-export interface WhatsAppExpiryCandidate extends WhatsAppMemberCandidate {
-  subscriptionId: string;
-  expectedExpiry: string;
+export interface MembershipReminderCandidate {
+  memberId: string;
+  firstName: string;
+  phone: string | null;
   expiryDate: string;
+  subject: unknown;
+  consent: unknown;
+  paid: boolean;
 }
 
 /** Calendar arithmetic must survive Lebanon's daylight-saving transitions. */
@@ -152,11 +156,11 @@ export function isConfirmedConsecutiveRenewal(
   );
 }
 
-async function birthdayCandidates(
+async function birthdayCandidate(
   prisma: QueryDatabase,
   now: Date,
-  memberId: string | null,
-): Promise<WhatsAppMemberCandidate[]> {
+  memberId: string,
+): Promise<WhatsAppMemberCandidate | null> {
   const today = whatsAppBusinessDate(now);
   const leapBirthday =
     !today.inLeapYear && today.month === 3 && today.day === 1;
@@ -165,13 +169,12 @@ async function birthdayCandidates(
     SELECT m.id AS "memberId", u.first_name AS "firstName", u.phone_normalized AS phone
     FROM members m JOIN users u ON u.id = m.user_id
     WHERE m.archived_at IS NULL AND u.status = 'ACTIVE' AND u.role = 'MEMBER'
-      AND (${memberId === null} OR m.id = ${memberId ?? "00000000-0000-0000-0000-000000000000"}::uuid)
+      AND m.id = ${memberId}::uuid
       AND m.birth_date IS NOT NULL
       AND (m.whatsapp_consent->>'birthday') = 'true'
       AND (m.whatsapp_consent->>'phone') = u.phone_normalized
       AND ((EXTRACT(MONTH FROM m.birth_date) = ${today.month} AND EXTRACT(DAY FROM m.birth_date) = ${today.day})
         OR (${leapBirthday} AND EXTRACT(MONTH FROM m.birth_date) = 2 AND EXTRACT(DAY FROM m.birth_date) = 29))
-    ORDER BY m.id
   `
       .returnsRow({
         memberId: "pg/uuid@1",
@@ -180,14 +183,8 @@ async function birthdayCandidates(
       })
       .build(),
   );
-  return rows.filter((row) => normalizePhone(row.phone) !== null);
-}
-
-export function listWhatsAppBirthdayCandidates(
-  prisma: QueryDatabase,
-  now = new Date(),
-): Promise<WhatsAppMemberCandidate[]> {
-  return birthdayCandidates(prisma, now, null);
+  const candidate = rows[0];
+  return candidate && normalizePhone(candidate.phone) ? candidate : null;
 }
 
 /** A delayed delivery must still be on this year's birthday with current consent. */
@@ -198,8 +195,7 @@ export async function isWhatsAppBirthdayEligible(
   now = new Date(),
 ): Promise<WhatsAppMemberCandidate | null> {
   if (whatsAppBusinessDate(now).year !== year) return null;
-  const [candidate] = await birthdayCandidates(prisma, now, memberId);
-  return candidate ?? null;
+  return birthdayCandidate(prisma, now, memberId);
 }
 
 /**
@@ -208,17 +204,19 @@ export async function isWhatsAppBirthdayEligible(
  * same-plan renewal already marks this original EXPIRED; the NOT EXISTS also
  * catches a confirmed, deliberately scheduled next period of a different plan.
  */
-async function reminderCandidates(
+export async function isMembershipReminderEligible(
   prisma: QueryDatabase,
-  now: Date,
-  subscriptionId: string | null,
-  expectedExpiry: string | null,
-): Promise<WhatsAppExpiryCandidate[]> {
+  subscriptionId: string,
+  expectedExpiry: string,
+  now = new Date(),
+): Promise<MembershipReminderCandidate | null> {
   const expiryDate = whatsAppBusinessDate(now).add({ days: 3 }).toString();
   const rows = await prisma.runtime().query(
     prisma.raw.sql`
-    SELECT s.id AS "subscriptionId", s.member_id AS "memberId", u.first_name AS "firstName",
-      u.phone_normalized AS phone, s.ends_at::text AS "expectedExpiry",
+    SELECT s.member_id AS "memberId", u.first_name AS "firstName", u.phone_normalized AS phone,
+      s.plan_name_snapshot AS subject, m.whatsapp_consent AS consent,
+      EXISTS(SELECT 1 FROM payments p WHERE p.subscription_id=s.id AND p.member_id=s.member_id
+        AND p.purpose='MEMBERSHIP' AND p.status='PAID' AND p.paid_at IS NOT NULL) AS paid,
       (CASE WHEN s.paid_period_starts_at IS NOT NULL
         THEN (s.ends_at AT TIME ZONE ${GYM_TIME_ZONE})::date-1
         ELSE (s.ends_at AT TIME ZONE ${GYM_TIME_ZONE})::date END)::text AS "expiryDate"
@@ -229,11 +227,8 @@ async function reminderCandidates(
       AND (CASE WHEN s.paid_period_starts_at IS NOT NULL
         THEN (s.ends_at AT TIME ZONE ${GYM_TIME_ZONE})::date-1
         ELSE (s.ends_at AT TIME ZONE ${GYM_TIME_ZONE})::date END) = ${expiryDate}::date
-      AND (${subscriptionId === null} OR s.id = ${subscriptionId ?? "00000000-0000-0000-0000-000000000000"}::uuid)
-      AND (${expectedExpiry === null} OR s.ends_at = ${expectedExpiry ?? now.toISOString()}::timestamptz)
+      AND s.id = ${subscriptionId}::uuid AND s.ends_at = ${expectedExpiry}::timestamptz
       AND m.archived_at IS NULL AND u.status = 'ACTIVE' AND u.role = 'MEMBER'
-      AND (m.whatsapp_consent->>'membershipExpiry') = 'true'
-      AND (m.whatsapp_consent->>'phone') = u.phone_normalized
       AND NOT EXISTS (
         SELECT 1 FROM subscriptions renewal
         WHERE renewal.id <> s.id AND renewal.member_id = s.member_id
@@ -256,28 +251,19 @@ async function reminderCandidates(
               AND p.purpose = 'MEMBERSHIP' AND p.status = 'PAID' AND p.paid_at IS NOT NULL
           )
       )
-    ORDER BY s.id
   `
       .returnsRow({
-        subscriptionId: "pg/uuid@1",
         memberId: "pg/uuid@1",
         firstName: "pg/text@1",
-        phone: "pg/text@1",
-        expectedExpiry: "pg/text@1",
+        phone: { codecId: "pg/text@1", nullable: true },
         expiryDate: "pg/text@1",
+        subject: "pg/jsonb@1",
+        consent: "pg/jsonb@1",
+        paid: "pg/bool@1",
       })
       .build(),
   );
-  return rows
-    .filter((row) => normalizePhone(row.phone) !== null)
-    .map((row) => ({ ...row, expectedExpiry: toIso(row.expectedExpiry) }));
-}
-
-export function listWhatsAppReminderCandidates(
-  prisma: QueryDatabase,
-  now = new Date(),
-): Promise<WhatsAppExpiryCandidate[]> {
-  return reminderCandidates(prisma, now, null, null);
+  return rows[0] ?? null;
 }
 
 /** Used immediately before delivery, independent of Nest modules or scheduling. */
@@ -286,17 +272,16 @@ export async function isWhatsAppReminderEligible(
   subscriptionId: string,
   expectedExpiry: string,
   now = new Date(),
-): Promise<Pick<
-  WhatsAppExpiryCandidate,
-  "memberId" | "firstName" | "phone" | "expiryDate"
-> | null> {
-  const [candidate] = await reminderCandidates(
+): Promise<(WhatsAppMemberCandidate & { expiryDate: string }) | null> {
+  const candidate = await isMembershipReminderEligible(
     prisma,
-    now,
     subscriptionId,
     expectedExpiry,
+    now,
   );
-  return candidate
+  return candidate?.paid &&
+    candidate.phone &&
+    hasWhatsAppConsent(candidate.consent, candidate.phone, "membership-expiry")
     ? {
         memberId: candidate.memberId,
         firstName: candidate.firstName,

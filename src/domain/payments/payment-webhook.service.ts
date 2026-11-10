@@ -40,7 +40,7 @@ export type WebhookOutcome =
  *   3. load the obligation from OUR database     — what was actually owed?
  *   4. ask the provider what happened (`verify`) — a claim is not proof
  *   5. compare the provider's amount and currency with ours
- *   6. settle in one short transaction, then announce
+ *   6. settle and apply business effects in one short transaction
  *
  * Nothing in this file reads an amount, a currency or a "paid" flag from the
  * request. A callback can say anything; it only ever moves a payment to PAID if
@@ -93,9 +93,14 @@ export class PaymentWebhookService {
     });
 
     if (duplicate) {
-      // The provider retried a callback we already handled. Harmless by design.
-      this.logger.debug(`Duplicate ${provider.name} webhook ${event.providerEventId} ignored`);
-      return { outcome: 'duplicate' };
+      const recorded = await this.prisma.orm.public.PaymentEvents
+        .where({ id: eventId }).select('status').first();
+      // An interrupted callback is still open. A provider retry must be able
+      // to finish it after verification or its settlement transaction failed.
+      if (recorded?.status !== 'RECEIVED') {
+        this.logger.debug(`Duplicate ${provider.name} webhook ${event.providerEventId} ignored`);
+        return { outcome: 'duplicate' };
+      }
     }
 
     if (!paymentId || !providerReference) {
@@ -167,7 +172,7 @@ export class PaymentWebhookService {
       });
     } catch (error) {
       // The provider could not confirm. Leave the event open (RECEIVED, not
-      // processed) so reconciliation retries it, and answer 503 so the provider
+      // processed), and answer 503 so the provider
       // delivers again rather than assuming we handled it.
       this.logger.error(
         `Could not verify ${provider.name} transaction ${providerReference}: ` +
@@ -212,8 +217,6 @@ export class PaymentWebhookService {
           providerReference,
         });
 
-        await this.payments.markEventProcessed(tx, eventId, 'PROCESSED');
-
         if (settled.changed) {
           await this.audit.record(
             {
@@ -231,6 +234,19 @@ export class PaymentWebhookService {
             tx,
           );
         }
+
+        await this.events.emitSettled({
+          paymentId,
+          purpose: settled.payment.purpose,
+          memberId: settled.payment.memberId,
+          subscriptionId: settled.payment.subscriptionId,
+          enrollmentId: settled.payment.enrollmentId,
+          provider: provider.name,
+          amountMinor: settled.payment.amountMinor,
+          currencyCode: settled.payment.currencyCode,
+          settledAt: new Date(),
+        }, tx);
+        await this.payments.markEventProcessed(tx, eventId, 'PROCESSED');
 
         return settled;
       });
@@ -250,20 +266,6 @@ export class PaymentWebhookService {
       // a new event id; the guarded UPDATE did.
       return { outcome: 'already_settled' };
     }
-
-    /* ---- 7. Announce, AFTER the commit ---------------------------------- */
-
-    await this.events.emitSettled({
-      paymentId,
-      purpose: payment.purpose,
-      memberId: payment.memberId,
-      subscriptionId: payment.subscriptionId,
-      enrollmentId: payment.enrollmentId,
-      provider: provider.name,
-      amountMinor: payment.amountMinor,
-      currencyCode: payment.currencyCode,
-      settledAt: new Date(),
-    });
 
     this.logger.log(
       `Settled payment ${paymentId} via ${provider.name} (${providerReference})`,
@@ -305,7 +307,8 @@ export class PaymentWebhookService {
     status: 'PROCESSED' | 'IGNORED' | 'REJECTED',
     reason: string,
   ): Promise<void> {
-    await this.prisma.orm.public.PaymentEvents.where({ id: eventId }).update({
+    await this.prisma.orm.public.PaymentEvents.where({ id: eventId })
+      .where((event) => event.status.eq('RECEIVED')).updateAndCount({
       status,
       processedAt: asTimestamp<TimestamptzString<6>>(new Date()),
       rejectionReason: asVarchar<128>(reason.slice(0, 128)),

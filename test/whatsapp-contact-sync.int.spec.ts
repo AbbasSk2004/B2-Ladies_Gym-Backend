@@ -17,6 +17,19 @@ import {
   type TestContext,
 } from "./helpers/test-app";
 
+const acceptedDrains: Promise<unknown>[] = [];
+jest.unstable_mockModule("@prisma/compute", () => ({
+  waitUntil: (promise: Promise<unknown>) => {
+    acceptedDrains.push(promise);
+  },
+}));
+
+async function settleAcceptedDrains(): Promise<void> {
+  while (acceptedDrains.length > 0) {
+    await Promise.all(acceptedDrains.splice(0));
+  }
+}
+
 const WABA = "12345678901";
 const NUMBER = "12345678902";
 const CONTACT = "96171111111";
@@ -71,7 +84,6 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
   beforeAll(async () => {
     ctx = await createTestApp();
     const config = ctx.app.get<AppConfig>(APP_CONFIG);
-    config.jobs.enabled = false;
     config.whatsapp.appSecret = "synthetic-secret";
     config.whatsapp.webhookVerifyToken = "synthetic-verify";
     config.whatsapp.signupVerificationEnabled = false;
@@ -80,6 +92,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
     conversations = ctx.app.get(WhatsAppConversationsService);
   });
   beforeEach(async () => {
+    await settleAcceptedDrains();
     jest.restoreAllMocks();
     await resetDatabase(ctx.prisma);
     await ctx.prisma.orm.public.WhatsAppConnections.create({
@@ -93,6 +106,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
     });
   });
   afterAll(async () => {
+    await settleAcceptedDrains();
     jest.restoreAllMocks();
     await ctx?.close();
   });
@@ -123,8 +137,31 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
     await inbox.accept(
       normalizeWhatsAppEvents(envelope(state, waba, phone, extra)),
     );
+    await settleAcceptedDrains();
     await inbox.processPending();
   };
+
+  it("processes an accepted contact change through its registered drain without a manual worker call", async () => {
+    const processing = jest.spyOn(inbox, "processPending");
+    const events = normalizeWhatsAppEvents(envelope([contact()]));
+    await inbox.accept(events);
+    await settleAcceptedDrains();
+    expect(processing).toHaveBeenCalledTimes(1);
+    expect(processing.mock.calls[0]?.[0]).toMatchObject({
+      eventKeys: events.map((event) => event.eventKey),
+      maxEvents: 50,
+    });
+    expect(await rows()).toEqual([
+      expect.objectContaining({
+        contact_id: CONTACT,
+        display_name: "Synthetic Contact",
+      }),
+    ]);
+    expect((await ctx.prisma.orm.public.WhatsAppInbox.all())[0]).toMatchObject({
+      status: "PROCESSED",
+      attempts: 1,
+    });
+  });
   const requeue = async (reverse = false) => {
     // Only the existing synthetic archive is replayed through the normal worker.
     await ctx.prisma.runtime().execute(
@@ -202,6 +239,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
   it("deduplicates concurrent delivery and safe archive replay in reversed arrival order", async () => {
     const initial = normalizeWhatsAppEvents(envelope([contact()]));
     await Promise.all([inbox.accept(initial), inbox.accept(initial)]);
+    await settleAcceptedDrains();
     await Promise.all([inbox.processPending(), inbox.processPending()]);
     expect(await rows()).toHaveLength(1);
     expect(await ctx.prisma.orm.public.WhatsAppInbox.all()).toHaveLength(1);
@@ -266,6 +304,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
         normalizeWhatsAppEvents(envelope([contact("remove", "1700000001")])),
       ),
     ]);
+    await settleAcceptedDrains();
     await Promise.all([inbox.processPending(), inbox.processPending()]);
     expect(await rows()).toEqual([
       expect.objectContaining({
@@ -350,6 +389,11 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
     await deliver([contact()]);
     const previous = await rows();
     const sync = (await connection.getStatus()).connection?.sync;
+    jest
+      .spyOn(connection, "processChange")
+      .mockRejectedValueOnce(
+        new Error("synthetic database failure with private contact data"),
+      );
     await inbox.accept(
       normalizeWhatsAppEvents(
         envelope([
@@ -358,11 +402,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
         ]),
       ),
     );
-    jest
-      .spyOn(connection, "processChange")
-      .mockRejectedValueOnce(
-        new Error("synthetic database failure with private contact data"),
-      );
+    await settleAcceptedDrains();
     await inbox.processPending();
     expect(await rows()).toEqual(previous);
     expect((await connection.getStatus()).connection?.sync).toEqual(sync);
@@ -409,7 +449,14 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
   });
 
   it("prevents a stale claim from writing or marking a replacement worker's event processed", async () => {
+    // Keep this event pending so the manual recovery call below can exercise
+    // replacement ownership after the automatic drain has settled.
+    const automatic = jest
+      .spyOn(inbox, "processPending")
+      .mockResolvedValueOnce(undefined);
     await inbox.accept(normalizeWhatsAppEvents(envelope([contact()])));
+    await settleAcceptedDrains();
+    automatic.mockRestore();
     const runTransaction = ctx.prisma.runInTransaction.bind(ctx.prisma);
     jest
       .spyOn(ctx.prisma, "runInTransaction")
@@ -550,6 +597,7 @@ describe("Persistent WhatsApp contact synchronization on PostgreSQL", () => {
       ],
     });
     await inbox.accept(events);
+    await settleAcceptedDrains();
     await inbox.processPending();
     expect((await conversations.conversations({})).items).toEqual([
       expect.objectContaining({

@@ -354,8 +354,8 @@ export class WhatsAppConnectionService {
           this.config.whatsapp.tokenEncryptionKey,
         ),
         webhookStorageReady: webhookReady,
-        workerEnabled: this.config.jobs.enabled,
-        workerLastRunAt: activity?.lastProcessedAt
+        processingMode: "EVENT_DRIVEN" as const,
+        lastProcessedAt: activity?.lastProcessedAt
           ? new Date(activity.lastProcessedAt).toISOString()
           : null,
         providerEligibility: "UNVERIFIED" as const,

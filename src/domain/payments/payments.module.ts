@@ -5,7 +5,6 @@ import { PaymentEvents } from './payment-events';
 import { PAYMENT_PROVIDER, type PaymentProvider } from './payment-provider';
 import { PaymentReconciliationService } from './payment-reconciliation.service';
 import { PaymentWebhookService } from './payment-webhook.service';
-import { PaymentJobs } from './payment.jobs';
 import { AdminPaymentsController, MyPaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { PaymentWebhookController } from './payments.webhook.controller';
@@ -20,7 +19,7 @@ import { WhishPaymentProvider } from './providers/whish-payment.provider';
  * controller needs. This module does NOT import `MembershipsModule`, even though
  * a settled payment must activate a membership — that edge is handled by
  * `PaymentEvents`, which keeps the dependency one-directional. See
- * `payment-events.ts` for why, and for what it costs.
+ * `payment-events.ts` for the shared settlement transaction.
  */
 @Module({
   imports: [MembersModule],
@@ -30,7 +29,6 @@ import { WhishPaymentProvider } from './providers/whish-payment.provider';
     PaymentEvents,
     PaymentWebhookService,
     PaymentReconciliationService,
-    PaymentJobs,
 
     /**
      * Every provider is constructed; the factory picks one.

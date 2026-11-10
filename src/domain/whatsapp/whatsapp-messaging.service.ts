@@ -16,17 +16,6 @@ import {
   WhatsAppGraphError,
 } from "./whatsapp-graph";
 
-export interface EnqueueWhatsAppMessage {
-  dedupeKey: string;
-  memberId: string;
-  kind: "birthday" | "membership-expiry";
-  recipient: string;
-  templateName: string;
-  parameters: string[];
-  subscriptionId?: string;
-  expectedExpiry?: string;
-}
-
 /** This integration supports plain text BODY parameters, in their approved order. */
 export function isUsableWhatsAppTemplate(
   template: Record<string, unknown>,
@@ -119,37 +108,6 @@ export class WhatsAppMessagingService {
     void work();
   }
 
-  async enqueue(input: EnqueueWhatsAppMessage): Promise<boolean> {
-    if (!this.config.whatsapp.automationsEnabled) return false;
-    const credentials = await this.connection.credentials();
-    if (!credentials?.automationsEnabled) return false;
-    const recipient = normalizePhone(input.recipient);
-    if (
-      !recipient ||
-      !input.templateName ||
-      input.dedupeKey.length > 128 ||
-      input.parameters.some(
-        (parameter) => typeof parameter !== "string" || parameter.length > 256,
-      )
-    )
-      return false;
-    const id = randomUUID();
-    const rows = await this.prisma.runtime().query(
-      this.prisma.raw.sql`
-      INSERT INTO whatsapp_outbox (id, dedupe_key, member_id, subscription_id, kind, recipient,
-        template_name, parameters, expected_expiry)
-      VALUES (${id}::uuid, ${input.dedupeKey}, ${input.memberId}::uuid, NULLIF(${input.subscriptionId ?? ""},'')::uuid,
-        ${input.kind}, ${recipient}, ${input.templateName}, ${JSON.stringify(input.parameters)}::jsonb,
-        NULLIF(${input.expectedExpiry ?? ""},'')::timestamptz)
-      ON CONFLICT (dedupe_key) DO NOTHING RETURNING id
-    `
-        .returnsRow({ id: "pg/uuid@1" })
-        .build(),
-    );
-    if (rows.length) this.signalPending();
-    return rows.length > 0;
-  }
-
   async enqueueReply(
     phone: string,
     eventKey: string,
@@ -186,18 +144,20 @@ export class WhatsAppMessagingService {
     return rows.length > 0;
   }
 
-  /** Scheduled by the existing application job infrastructure. Never opens a transaction over HTTP. */
+  /** Bounded event/manual processing. Provider HTTP calls stay outside transactions. */
   async processPending(
     now = new Date(),
     options: { limit?: number; deadlineAt?: number } = {},
   ): Promise<number> {
     // The production-only guard also prevents accidental real messages from local databases.
     if (this.config.env !== "production") return 0;
+    // Lease expiry uses the database clock that created the claim; business
+    // time supplied for due dates and eligibility cannot expire a live worker.
     await this.prisma.runtime().execute(
       this.prisma.raw.sql`
       UPDATE whatsapp_outbox SET status = 'UNKNOWN', last_error = 'Worker interrupted; reconcile delivery before resending',
         locked_until = NULL, claim_token = NULL
-      WHERE status = 'SENDING' AND locked_until < ${now.toISOString()}::timestamptz
+      WHERE status = 'SENDING' AND locked_until < now()
     `
         .affectedCount()
         .build(),

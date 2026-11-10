@@ -49,16 +49,16 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
         );
       }
     });
-    // Promptly handle a bounded fresh message/status batch after durable commit.
-    // Bulk contact/history changes and interrupted work stay available to recovery.
-    const eventKeys = events.filter((event) => event.kind !== "change").map((event) => event.eventKey);
+    // Every signed event kind is eligible for immediate processing after commit.
+    // The bounded drain also covers contact/history changes without a cron worker.
+    const eventKeys = events.map((event) => event.eventKey);
     if (eventKeys.length) {
       try {
         const { waitUntil } = await import("@prisma/compute");
-        const drain = this.processPending({ eventKeys, maxEvents: 3, deadlineAt: Date.now() + 3_000 }).then(() => this.messaging.signalPending()).catch(() => {
+        const drain = this.processPending({ eventKeys, maxEvents: 50, deadlineAt: Date.now() + 15_000 }).then(() => this.messaging.signalPending()).catch(() => {
           this.logger.error("WhatsApp accepted-event drain failed; durable events remain retryable");
         });
-        waitUntil(drain, { signal: AbortSignal.timeout(30_000) });
+        waitUntil(drain, { signal: AbortSignal.timeout(60_000) });
       } catch {
         // Acceptance already committed. A drain failure must not reject durable delivery.
         this.logger.error("WhatsApp accepted-event drain unavailable; durable events remain retryable");
@@ -306,20 +306,4 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
     });
   }
 
-  async cleanupPendingSignups(): Promise<void> {
-    await this.prisma.runtime().execute(
-      this.prisma.raw.sql`
-      DELETE FROM pending_signups WHERE consumed_at IS NOT NULL AND expires_at < now()-interval '7 days'
-    `
-        .affectedCount()
-        .build(),
-    );
-    await this.prisma.runtime().execute(
-      this.prisma.raw.sql`
-      DELETE FROM whatsapp_signup_attempts WHERE expires_at < now()-interval '7 days'
-    `
-        .affectedCount()
-        .build(),
-    );
-  }
 }

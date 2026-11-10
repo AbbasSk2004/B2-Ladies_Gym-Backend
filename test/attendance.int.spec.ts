@@ -140,14 +140,14 @@ describe('attendance & lockers (integration)', () => {
   const checkOut = (id: string, body: Record<string, unknown> = {}) =>
     admin('post', `/admin/attendance/${id}/check-out`).send(body);
 
-  /** One finished class with one confirmed place on it. */
-  async function finishedClassWithPlace() {
+  /** One class currently running with one confirmed place on it. */
+  async function classWithPlace() {
     const memberId = await createMember('+96171111111');
     const session = await ctx.prisma.orm.public.ClassSessions.create({
       title: { en: 'Pilates', ar: 'بيلاتس' },
       description: { en: 'Low impact', ar: 'هادئ' },
       coachLabel: { en: 'Coach', ar: 'مدربة' },
-      startsAt: asTimestamp<ClassSession['startsAt']>(new Date(Date.now() - 2 * 60 * 60 * 1000)),
+      startsAt: asTimestamp<ClassSession['startsAt']>(new Date(Date.now() - 15 * 60 * 1000)),
       durationMinutes: 55,
       enrollmentDeadline: asTimestamp<ClassSession['enrollmentDeadline']>(
         new Date(Date.now() - 3 * 60 * 60 * 1000),
@@ -494,12 +494,28 @@ describe('attendance & lockers (integration)', () => {
   });
 
   /* ================================================================== */
-  /* Class attendance, written by completion                             */
+  /* Class attendance, recorded at the door                              */
   /* ================================================================== */
 
   describe('class attendance at the door (§7)', () => {
+    it('rejects an ended class still stored as CONFIRMED without recording attendance or taking a key', async () => {
+      const { memberId, session, place } = await classWithPlace();
+      const key = await createKey('14');
+      await ctx.prisma.orm.public.ClassSessions.where({ id: session.id }).update({
+        startsAt: asTimestamp<ClassSession['startsAt']>(new Date(Date.now() - session.durationMinutes * 60_000)),
+      });
+
+      const response = await checkIn({ memberId, classSessionId: session.id, lockerKeyId: key.id });
+      expect(response.status).toBe(409);
+      expect(response.body.error).toMatchObject({ code: 'INVALID_STATE', message: 'That class has already ended' });
+      expect(mustExist(await ctx.prisma.orm.public.ClassEnrollments.first({ id: place.id }), 'enrollment').status).toBe('ACCEPTED');
+      expect((await ctx.prisma.orm.public.Attendance.aggregate((a) => ({ n: a.count() }))).n).toBe(0);
+      expect((await ctx.prisma.orm.public.LockerAssignments.aggregate((a) => ({ n: a.count() }))).n).toBe(0);
+      expect(mustExist(await ctx.prisma.orm.public.ClassSessions.first({ id: session.id }), 'session').status).toBe('CONFIRMED');
+    });
+
     it('records attendance when reception admits her, and nothing before that', async () => {
-      const { memberId, session, place } = await finishedClassWithPlace();
+      const { memberId, session, place } = await classWithPlace();
 
       // Nobody has been to the door yet.
       expect(
@@ -529,7 +545,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('never fabricates attendance for a member who did not come', async () => {
-      const { memberId, session, place } = await finishedClassWithPlace();
+      const { memberId, session, place } = await classWithPlace();
 
       // The class runs its course without her.
       await complete(session.id);
@@ -548,7 +564,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('cannot record the same place twice', async () => {
-      const { memberId, session } = await finishedClassWithPlace();
+      const { memberId, session } = await classWithPlace();
 
       const [first, second] = await Promise.all([
         checkIn({ memberId, classSessionId: session.id }),
@@ -565,7 +581,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('refuses to admit her to a class that has not been confirmed', async () => {
-      const { memberId, session } = await finishedClassWithPlace();
+      const { memberId, session } = await classWithPlace();
       await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).update({
         status: 'OPEN',
       });
@@ -578,7 +594,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('lets a covered member in without a class-level payment row', async () => {
-      const { memberId, session, place } = await finishedClassWithPlace();
+      const { memberId, session, place } = await classWithPlace();
 
       /**
        * The case the brief calls out: her membership paid for the class, so no
@@ -594,7 +610,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('refuses an uncovered place that has not been paid for', async () => {
-      const { memberId, session, place } = await finishedClassWithPlace();
+      const { memberId, session, place } = await classWithPlace();
       await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).update({
         coveredByPlan: false,
       });
@@ -617,7 +633,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('admits her once the cash has actually been taken', async () => {
-      const { memberId, session, place } = await finishedClassWithPlace();
+      const { memberId, session, place } = await classWithPlace();
       await ctx.prisma.orm.public.ClassEnrollments.where((row) => row.id.eq(place.id)).update({
         coveredByPlan: false,
       });
@@ -636,7 +652,7 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('keeps one physical visit across two classes on the same day', async () => {
-      const { memberId, session } = await finishedClassWithPlace();
+      const { memberId, session } = await classWithPlace();
       const second = await ctx.prisma.orm.public.ClassSessions.create({
         title: { en: 'Yoga', ar: 'يوغا' },
         description: { en: 'Calm', ar: 'هادئ' },
@@ -682,10 +698,10 @@ describe('attendance & lockers (integration)', () => {
     });
 
     it('refuses to admit her to a class she has no place on', async () => {
-      // A member with no reservation at all — finishedClassWithPlace already
+      // A member with no reservation at all — classWithPlace already
       // used the usual number for the member who does hold one.
       const memberId = await createMember('+96173333333');
-      const { session } = await finishedClassWithPlace();
+      const { session } = await classWithPlace();
 
       const response = await checkIn({ memberId, classSessionId: session.id });
       expect(response.status).toBe(409);

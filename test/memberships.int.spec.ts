@@ -420,13 +420,11 @@ describe('memberships (integration)', () => {
       const visit = await checkIn(previous!.id).expect(201);
       await request(ctx.app.getHttpServer()).post(`${API}/admin/attendance/${visit.body.id}/check-out`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).send({}).expect(200);
-      expect(await memberships.expireDue()).toBe(0);
 
       // Advance to the actual exclusive boundary without modifying either paid cycle.
       const boundary = new Date(previous!.endsAt!);
       jest.setSystemTime(new Date(boundary.getTime() - 1));
       expect((await memberships.currentForMember(member.memberId))!.id).toBe(previous!.id);
-      expect(await memberships.expireDue()).toBe(0);
       jest.setSystemTime(boundary);
       // The previous admin session has naturally expired during this month.
       const login = await request(ctx.app.getHttpServer()).post(`${API}/admin/auth/login`)
@@ -436,7 +434,6 @@ describe('memberships (integration)', () => {
       expect((await pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' })).access.mode).toBe('NONE');
       await checkIn(previous!.id).expect(409);
       await checkIn(scheduled!.id).expect(201);
-      expect(await memberships.expireDue()).toBe(1);
       expect((await ctx.prisma.orm.public.Subscriptions.first({ id: scheduled!.id }))!.status).toBe('ACTIVE');
     });
 
@@ -624,7 +621,7 @@ describe('memberships (integration)', () => {
   /* Expiry                                                              */
   /* ================================================================== */
 
-  describe('expiry job', () => {
+  describe('expiration dates', () => {
     async function makeActiveMembership(phone: string, expiresOn: string, normalized = false) {
       const member = await signUpMember(phone);
       const created = await requestMembership(member.cookies);
@@ -646,53 +643,15 @@ describe('memberships (integration)', () => {
       return { ...member, subscriptionId };
     }
 
-    it('lapses a membership whose period has ended', async () => {
-      const { subscriptionId } = await makeActiveMembership(
-        '+96171111131',
-        '2026-10-09',
-      );
-
-      const affected = await memberships.expireDue();
-      expect(affected).toBe(1);
-
-      const after = await ctx.prisma.orm.public.Subscriptions.first({ id: subscriptionId });
-      expect(after).not.toBeNull();
-      expect(after!.status).toBe('EXPIRED');
-    });
-
     it('leaves a membership valid throughout its legacy expiration date', async () => {
       const { subscriptionId } = await makeActiveMembership('+96171111132', '2026-10-10');
       const stored = await ctx.prisma.orm.public.Subscriptions.first({ id: subscriptionId });
       expect(new Date(stored!.endsAt!).getTime()).toBeLessThan(Date.now());
       expect(isSubscriptionUsable(stored!)).toBe(true);
 
-      expect(await memberships.expireDue()).toBe(0);
     });
 
-    it('is idempotent — a second run changes nothing', async () => {
-      await makeActiveMembership('+96171111133', '2026-10-09');
-
-      expect(await memberships.expireDue()).toBe(1);
-      expect(await memberships.expireDue()).toBe(0);
-    });
-
-    it('emits exactly one expiry notification however many times it runs', async () => {
-      const { memberId } = await makeActiveMembership(
-        '+96171111134',
-        '2026-10-09',
-      );
-
-      await memberships.expireDue();
-      await memberships.expireDue();
-      await memberships.expireDue();
-
-      const notifications = (await ctx.prisma.orm.public.Notifications
-        .where((row) => and(row.memberId.eq(memberId), row._type.eq('MEMBERSHIP_EXPIRED')))
-        .aggregate((aggregate) => ({ n: aggregate.count() }))).n;
-      expect(notifications).toBe(1);
-    });
-
-    it.each([false, true])('reports lapse exactly at Beirut midnight before the job runs (paid snapshot: %s)', async (normalized) => {
+    it.each([false, true])('reports lapse exactly at Beirut midnight before task dispatch (paid snapshot: %s)', async (normalized) => {
       const { cookies, subscriptionId } = await makeActiveMembership(
         '+96171111135',
         '2026-10-10',
@@ -706,13 +665,11 @@ describe('memberships (integration)', () => {
       expect(duringFinalDate.body.expiresOn).toBe('2026-10-10');
       expect(duringFinalDate.body.endsAt).toBe(boundary.toISOString());
       expect(duringFinalDate.body.isLapsed).toBe(false);
-      expect(await memberships.expireDue()).toBe(0);
 
       jest.setSystemTime(new Date(boundary.getTime() - 1));
       expect((await current()).body.isLapsed).toBe(false);
-      expect(await memberships.expireDue()).toBe(0);
 
-      // The job has NOT run. The stored status still says ACTIVE.
+      // No task has been dispatched. The stored status still says ACTIVE.
       jest.setSystemTime(boundary);
       const response = await current();
 
@@ -722,31 +679,8 @@ describe('memberships (integration)', () => {
       expect(response.body.daysRemaining).toBe(0);
       const stored = await ctx.prisma.orm.public.Subscriptions.first({ id: subscriptionId });
       expect(isSubscriptionUsable(stored!, boundary)).toBe(false);
-      expect(await memberships.expireDue()).toBe(1);
-      expect(await memberships.expireDue()).toBe(0);
     });
 
-    it('warns a member whose membership is about to end', async () => {
-      const { memberId } = await makeActiveMembership(
-        '+96171111136',
-        '2026-10-12',
-      );
-
-      expect(await memberships.remindExpiring()).toBe(1);
-
-      const notifications = (await ctx.prisma.orm.public.Notifications
-        .where((row) => and(row.memberId.eq(memberId), row._type.eq('MEMBERSHIP_EXPIRING')))
-        .aggregate((aggregate) => ({ n: aggregate.count() }))).n;
-      expect(notifications).toBe(1);
-
-      // Re-running does not duplicate it.
-      await memberships.remindExpiring();
-      expect(
-        (await ctx.prisma.orm.public.Notifications
-          .where((row) => and(row.memberId.eq(memberId), row._type.eq('MEMBERSHIP_EXPIRING')))
-          .aggregate((aggregate) => ({ n: aggregate.count() }))).n,
-      ).toBe(1);
-    });
   });
 
   /* ================================================================== */

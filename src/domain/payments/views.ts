@@ -97,14 +97,3 @@ export interface AdminPaymentView extends PaymentView {
   subscriptionStatus: MembershipStatus | null;
   enrollmentStatus: EnrollmentStatus | null;
 }
-
-export interface ReconciliationReport {
-  /** Provider says PAID, our database did not: settled on this run. */
-  settledFromProvider: number;
-  /** PAID with an entitlement that had not been activated: repaired. */
-  repairedEntitlements: number;
-  /** Attempts left open past the abandonment window: closed. */
-  abandonedAttempts: number;
-  /** Payments examined but already consistent. */
-  unchanged: number;
-}

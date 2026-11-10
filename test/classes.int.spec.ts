@@ -10,7 +10,6 @@ import {
   type Subscription,
 } from '../src/core/prisma/types';
 import { MOCK_SIGNATURE_HEADER, MockPaymentProvider } from '../src/domain/payments/providers/mock-payment.provider';
-import { ClassesService } from '../src/domain/classes/classes.service';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
@@ -34,13 +33,11 @@ function mustExist<T>(row: T | null, label: string): T {
 describe('classes (integration)', () => {
   let ctx: TestContext;
   let mock: MockPaymentProvider;
-  let classes: ClassesService;
   let adminCookies: string[];
 
   beforeAll(async () => {
     ctx = await createTestApp();
     mock = ctx.app.get(MockPaymentProvider);
-    classes = ctx.app.get(ClassesService);
   });
 
   afterAll(async () => {
@@ -1331,84 +1328,6 @@ describe('classes (integration)', () => {
           'payment',
         ).status,
       ).toBe('PAID');
-    });
-  });
-
-  /* ================================================================== */
-  /* Completion job (Q16)                                                */
-  /* ================================================================== */
-
-  describe('completion sweep', () => {
-    it('closes a session whose time has passed, and records no attendance', async () => {
-      const member = await signUpMember('+96171111111');
-      const plan = await paidPlan();
-      await giveSubscription(member.memberId, plan);
-
-      const session = await createSession({
-        status: 'CONFIRMED',
-        startsAt: new Date(Date.now() - 3 * 60 * 60 * 1000),
-        durationMinutes: 60,
-      });
-
-      const requested = await enroll(member.cookies, session.id);
-      expect(requested.status).toBe(409); // STARTED — she cannot book a past class
-
-      // Place her directly, as a booking made before the session ran.
-      const enrollment = await ctx.prisma.orm.public.ClassEnrollments.create({
-        sessionId: session.id,
-        memberId: member.memberId,
-        status: 'ACCEPTED',
-        coveredByPlan: true,
-        source: 'ADMIN',
-        confirmedAt: asTimestamp<NonNullable<ClassEnrollment['confirmedAt']>>(
-          new Date(Date.now() - 4 * 60 * 60 * 1000),
-        ),
-      });
-
-      const completed = await classes.completeDue();
-      expect(completed).toBe(1);
-
-      const after = mustExist(
-        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
-        'session',
-      );
-      expect(after.status).toBe('COMPLETED');
-      expect(after.completedAt).not.toBeNull();
-
-      /**
-       * §7: a session ending says the session ended, not that anyone attended.
-       * Whether she turned up is reception's observation at the door, and no
-       * clock can tell the difference between the woman who came and the woman
-       * who paid and stayed home.
-       */
-      const place = mustExist(
-        await ctx.prisma.orm.public.ClassEnrollments
-          .where((row) => row.id.eq(enrollment.id))
-          .first(),
-        'enrollment',
-      );
-      expect(place.status).toBe('ACCEPTED');
-      expect(place.status).not.toBe('ATTENDED');
-      expect(place.status).not.toBe('NO_SHOW');
-
-      // And nothing was written on her behalf.
-      const visits = await ctx.prisma.orm.public.Attendance
-        .where((row) => row.classSessionId.eq(session.id))
-        .aggregate((a) => ({ n: a.count() }));
-      expect(visits.n).toBe(0);
-    });
-
-    it('leaves a session that has not finished alone, and is re-runnable', async () => {
-      const session = await createSession({ status: 'OPEN', startsAt: new Date(Date.now() + DAY) });
-
-      expect(await classes.completeDue()).toBe(0);
-      expect(await classes.completeDue()).toBe(0);
-
-      const after = mustExist(
-        await ctx.prisma.orm.public.ClassSessions.where((row) => row.id.eq(session.id)).first(),
-        'session',
-      );
-      expect(after.status).toBe('OPEN');
     });
   });
 

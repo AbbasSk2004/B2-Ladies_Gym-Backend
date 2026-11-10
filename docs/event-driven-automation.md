@@ -1,12 +1,12 @@
 # Event-created birthday and membership tasks
 
-The implementation prepares future business occurrences in `automation_tasks` and materializes outbound messages in the existing `whatsapp_outbox`. The task table records future dates, cancellations, claims and delivery completion; it is not a second message sender. `AutomationModule` registers no timer or cron job.
+The implementation prepares future business occurrences in `automation_tasks` and materializes outbound messages in the existing `whatsapp_outbox`. The task table records future dates, cancellations, claims and delivery completion; it is not a second message sender. The November 10 cleanup removed the backend's legacy scheduled jobs, polling recovery, scheduler registration and lifetime Compute guard. `JOBS_ENABLED` is no longer an application setting.
 
-`AUTOMATION_TASKS_ENABLED` defaults to `false`. Disabled task hooks, bootstrap and dispatcher return before querying task tables. Existing membership expiry/reminder jobs retain their legacy recovery behavior until this flag is enabled. Enabling it is a cutover action: a reliable execution trigger, migration and bootstrap must be verified first.
+`AUTOMATION_TASKS_ENABLED` defaults to `false`. Disabled task hooks, bootstrap and dispatcher return before querying task tables. There is no legacy expiry/reminder fallback. The user explicitly deferred external scheduling: task execution and bootstrap currently have manual authenticated admin entry points only. Storing a future instant or enabling this flag does not wake the backend or execute a task automatically.
 
 ## Business dates and purchased periods
 
-- Birthday and membership WhatsApp reminders run at **08:00 Asia/Beirut**, stored as UTC instants together with their local calendar date and IANA timezone. Temporal applies Lebanon's daylight-saving transitions.
+- Birthday and membership WhatsApp reminder tasks have an intended occurrence at **08:00 Asia/Beirut**, stored as UTC instants together with their local calendar date and IANA timezone. Temporal applies Lebanon's daylight-saving transitions. Automatic delivery at that instant remains unavailable while external scheduling is deferred.
 - February 29 birthdays retain the existing policy: **March 1 in a non-leap year**, February 29 in a leap year.
 - Entering or changing a birthday after today's 08:00 schedules the next legitimate future occurrence. It does not issue a late automatic greeting.
 - A member receives at most one delivered birthday greeting per business year, including delivery history already present in the legacy outbox. Changing a future birthday cancels pending occurrences; completed delivery history is retained.
@@ -17,7 +17,7 @@ The implementation prepares future business occurrences in `automation_tasks` an
 
 `subscriptions.paid_period_starts_at` is a nullable snapshot of the new purchased allowance cycle. Its presence also distinguishes newly normalized exclusive-midnight ends from legacy inclusive end dates. Every legacy `ends_at`, including an end exactly at local midnight, retains its full local expiration date. This avoids interpreting a legacy midnight purchase as a new exclusive boundary and shortening its final day. Existing data is not rewritten.
 
-Membership access uses authoritative start and effective end at each decision, independently of scheduled reconciliation. Subscription views expose both canonical exclusive `endsAt` and inclusive `expiresOn`. Rows previously marked `EXPIRED` remain expired; any historical data correction needs a separate reviewed action.
+Membership access uses authoritative start and effective end at each decision, independently of task execution. Subscription views expose both canonical exclusive `endsAt` and inclusive `expiresOn`. Rows previously marked `EXPIRED` remain expired; any historical data correction needs a separate reviewed action.
 
 ## Task lifecycle and transactions
 
@@ -37,7 +37,15 @@ At execution, current account/archive status, normalized destination, phone-boun
 
 ## Activation and bounded bootstrap
 
-No scheduler is selected or activated by this implementation. Prisma Compute scale-to-zero cannot guarantee an in-process timer. The authenticated admin dispatcher is a manual operational tool, not a reliable future wake-up mechanism. Select and test a reliable trigger before enabling cutover.
+External scheduling was explicitly deferred by the user after removing the legacy code. No external scheduler, backend clock or automatic recovery sweep is configured. Prisma Compute can sleep between requests. The authenticated admin dispatcher is a manual operational tool, not a reliable future wake-up mechanism.
+
+The current admin routes retain the admin audience, role, CSRF and rate-limit guards:
+
+- `POST /api/v1/admin/whatsapp/tasks/bootstrap`: optional `limit` from 1 to 100 and optional UUID `afterId`; creates future occurrences in keyset pages when the task flag is enabled.
+- `POST /api/v1/admin/whatsapp/tasks/dispatch`: optional `limit` from 1 to 50, default 20; processes due tasks once when the task flag is enabled.
+- `POST /api/v1/admin/whatsapp/events/process`: optional `inboxLimit` from 1 to 50, default 20, and `outboxLimit` from 1 to 20, default 3; explicitly processes a bounded inbox batch and then an outbox batch. Each stage has a 15-second budget. This also provides manual recovery for interrupted or retryable WhatsApp work.
+
+Fresh signed webhook events and newly queued messages still trigger bounded event processing. Persisted inbox/outbox retries can be processed by a later event or explicit manual processing. Future business tasks require explicit manual due dispatch while external scheduling is deferred. The historical `job_locks` table remains inert in the database; this cleanup removes its runtime users without a schema migration.
 
 The generated migration is `migrations/app/20261110T1408_event_driven_automation`. It chains from the existing contact-directory contract `59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9` to `d322833f998b918f22db86b651855b3f414ed76e97ab60a31485e89e04b1edc2`. Its 11 operations are additive: the task table with checks, the nullable paid-period snapshot, two unique constraints, four indexes (including partial due/expired-lease indexes) and three foreign keys. It was generated offline and independently checked against all seven graph-package hashes.
 
@@ -49,15 +57,15 @@ The schema prerequisite is now satisfied in both databases. The new application 
 
 Existing members need a one-time explicit bootstrap because disabled hooks did not create future tasks. `AutomationService.bootstrapMembers(limit, afterId)` uses an ordered UUID keyset page, visits at most 100 members per call, and refreshes each member in a separate transaction. It returns `{ visited, nextAfterId, hasMore }`. Pass `nextAfterId` to the next call while `hasMore` is true. Restarting from a null cursor is idempotent. Bootstrap registers no recurring scan and must not run on startup or as a daily job.
 
-Activation sequence:
+Future automatic activation, when separately requested:
 
 1. Review the completed development/production additive migration verification, then deploy the reviewed application through the separately authorized release process.
-2. Test the selected wake-up trigger and durable outbox recovery with task activation still controlled.
-3. Enable task cutover in a controlled window, run all bounded bootstrap pages, and confirm expected birthday/reminder/expiry coverage before leaving the system unattended.
-4. Invoke a bounded due dispatch and verify outbox delivery callbacks create the next birthday occurrence. Check legacy jobs are skipped only after replacement is verified.
+2. Select and verify an external wake-up trigger and durable delivery recovery. That infrastructure is deferred and is not part of the current cleanup.
+3. Enable task cutover in a controlled window, run all bounded bootstrap pages, and confirm expected birthday/reminder/expiry coverage before relying on unattended execution.
+4. Invoke a bounded due dispatch and verify outbox delivery callbacks create the next birthday occurrence. The legacy jobs have already been removed.
 
 The manual bootstrap and dispatcher are disabled by default and were not executed against development or production data during implementation.
 
-## Verification
+## Historical implementation verification
 
-Focused unit coverage verifies DST transitions, the existing leap-day policy, full expiration dates for legacy midnight records, exact midnight versus late purchases, preserved renewal duration, consent and existing search behavior. Integration coverage runs real PostgreSQL queries in a generated disposable schema on `localhost` test database, then drops that schema and closes its pools. It verifies event idempotency, concurrent claims, legacy outbox reuse, delivered/read recurrence, failed/SENT/UNKNOWN behavior, profile-edit versus delivery locking, cancellation, retry leases, bounded batches, paid consecutive renewal suppression, bootstrap pagination/restart and disabled zero-query behavior. It also exercises the actual durable sender with mocked Meta/connection credentials: legacy/new midnight reminders, callback transaction rollback, conflicting parallel message ownership and delayed birthday delivery after cancellation. No migration is applied by these tests and no server is started.
+The original task implementation's focused unit coverage verified DST transitions, the existing leap-day policy, full expiration dates for legacy midnight records, exact midnight versus late purchases, preserved renewal duration, consent and existing search behavior. Its integration coverage ran real PostgreSQL queries in a generated disposable schema on a `localhost` test database, then dropped that schema and closed its pools. It verified event idempotency, concurrent claims, legacy outbox reuse, delivered/read recurrence, failed/SENT/UNKNOWN behavior, profile-edit versus delivery locking, cancellation, retry leases, bounded batches, paid consecutive renewal suppression, bootstrap pagination/restart and disabled zero-query behavior. It also exercised the durable sender with mocked Meta/connection credentials: legacy/new midnight reminders, callback transaction rollback, conflicting parallel message ownership and delayed birthday delivery after cancellation. These are retained implementation results, not a claim that an external trigger or unattended recovery has been verified.

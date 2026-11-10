@@ -1,7 +1,6 @@
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { and } from '@prisma/orm-postgres/orm-client';
-import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
-import { APP_CONFIG, type AppConfig } from '../../core/config/app-config';
+import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
@@ -17,9 +16,7 @@ import { matchingMemberIds } from '../members/member-search';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-events';
 import { PaymentsService } from '../payments/payments.service';
-import { WhatsAppMessagingService } from '../whatsapp/whatsapp-messaging.service';
-import { listWhatsAppBirthdayCandidates, listWhatsAppReminderCandidates, whatsAppBusinessDate } from './membership-whatsapp';
-import { activationPeriod, effectiveSubscriptionEnd, isSubscriptionUsable, subscriptionEndAfter, subscriptionEndDue, type MembershipStartTiming } from './subscription-period';
+import { activationPeriod, effectiveSubscriptionEnd, isSubscriptionUsable, subscriptionEndAfter, type MembershipStartTiming } from './subscription-period';
 import { AutomationService } from '../automation/automation.service';
 import { expirationDate } from '../automation/automation-time';
 
@@ -99,9 +96,7 @@ export class MembershipsService implements OnModuleInit {
     private readonly notifications: NotificationsService,
     private readonly audit: AuditService,
     private readonly paymentEvents: PaymentEvents,
-    private readonly whatsapp: WhatsAppMessagingService,
     private readonly automation: AutomationService,
-    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   /* ------------------------------------------------------------------ */
@@ -119,23 +114,23 @@ export class MembershipsService implements OnModuleInit {
    * live in `activate`, and it is idempotent, so a replayed or duplicate
    * announcement is a no-op rather than a second period.
    *
-   * If this throws, `PaymentEvents` logs it and reconciliation re-announces the
-   * settlement on its next run. A membership that was paid for must not be able
-   * to stay inactive because one listener failed once.
+    * Activation shares the settlement transaction. A failure rolls both changes
+    * back and leaves the provider callback available to retry.
    */
   onModuleInit(): void {
-    this.paymentEvents.onSettled((event) => this.onPaymentSettled(event));
+    this.paymentEvents.onSettled((event, tx) => this.onPaymentSettled(event, tx));
     this.paymentEvents.onRefunded(async (event, tx) => {
       if (event.subscriptionId) await this.cancelInTransaction(tx, event.subscriptionId, event.actor);
     });
   }
 
-  private async onPaymentSettled(event: PaymentSettledEvent): Promise<void> {
+  private async onPaymentSettled(event: PaymentSettledEvent, tx?: TxContext): Promise<void> {
     if (event.purpose !== 'MEMBERSHIP' || !event.subscriptionId) return;
 
-    await this.prisma.runInTransaction(async (tx) => {
-      await this.activate(tx, event.subscriptionId as string, null);
-    });
+    if (tx) await this.activate(tx, event.subscriptionId, null);
+    else await this.prisma.runInTransaction((transaction) =>
+      this.activate(transaction, event.subscriptionId as string, null),
+    );
   }
 
   /* ------------------------------------------------------------------ */
@@ -619,31 +614,6 @@ export class MembershipsService implements OnModuleInit {
       this.confirmCashInTransaction(tx, paymentId, actor),
     );
 
-    /**
-     * A class place is confirmed through the same announcement the online path
-     * uses, so both ways of paying for a class converge on one piece of logic.
-     *
-     * Without this, cash taken at the desk would mark the payment PAID and leave
-     * the place `APPROVED` — the member would have paid and still not be booked.
-     * Emitted after the commit, like every other settlement.
-     *
-     * A membership is deliberately NOT announced here: its activation already
-     * happened inside the transaction above, where it belongs.
-     */
-    if (settled.enrollmentId) {
-      await this.paymentEvents.emitSettled({
-        paymentId: settled.id,
-        purpose: settled.purpose,
-        memberId: settled.memberId,
-        subscriptionId: settled.subscriptionId,
-        enrollmentId: settled.enrollmentId,
-        provider: settled.provider,
-        amountMinor: settled.amountMinor,
-        currencyCode: settled.currencyCode,
-        settledAt: new Date(),
-      });
-    }
-
     return settled.subscriptionId ? { subscriptionId: settled.subscriptionId } : null;
   }
 
@@ -652,6 +622,19 @@ export class MembershipsService implements OnModuleInit {
 
     if (result.subscriptionId) {
       await this.activate(tx, result.subscriptionId, actor.userId);
+    }
+    if (result.enrollmentId) {
+      await this.paymentEvents.emitSettled({
+        paymentId: result.id,
+        purpose: result.purpose,
+        memberId: result.memberId,
+        subscriptionId: result.subscriptionId,
+        enrollmentId: result.enrollmentId,
+        provider: result.provider,
+        amountMinor: result.amountMinor,
+        currencyCode: result.currencyCode,
+        settledAt: new Date(),
+      }, tx);
     }
 
     await this.audit.record(
@@ -687,6 +670,16 @@ export class MembershipsService implements OnModuleInit {
     if (!subscription) throw errors.notFound('subscription');
     if (subscription.status === 'CANCELLED') return;
 
+    // Settlement and refund lock the payment before touching its subscription.
+    // Use that same order so cancellation cannot hold the subscription while
+    // waiting for a callback that is already activating it.
+    await tx.orm.public.Payments
+      .where((payment) => payment.subscriptionId.eq(subscriptionId))
+      .select('id')
+      .orderBy((payment) => payment.id.asc())
+      .forUpdate()
+      .all();
+
     await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
       status: 'CANCELLED',
       updatedAt: asTimestamp<TimestamptzString<6>>(now),
@@ -717,130 +710,6 @@ export class MembershipsService implements OnModuleInit {
       tx,
     );
   }
-
-  /* ------------------------------------------------------------------ */
-  /* Expiry — a scheduled job, never a side effect of a read             */
-  /* ------------------------------------------------------------------ */
-
-  /**
-   * Expires lapsed memberships.
-   *
-   * Rows are locked and rechecked inside the transaction, so cancellation or
-   * activation cannot race the expiry notifications. The advisory lock lives
-   * in the job wrapper; a missed run is caught by the next one.
-   */
-  async expireDue(now: Date = new Date()): Promise<number> {
-    const count = await this.prisma.runInTransaction(async (tx) => {
-      const due = await tx.orm.public.Subscriptions
-        .where((subscription) =>
-          and(
-            subscription.status.eq('ACTIVE'),
-            subscriptionEndDue(this.prisma.raw, subscription.endsAt, now, subscription.paidPeriodStartsAt),
-          ),
-        )
-        .select('id', 'memberId', 'planNameSnapshot')
-        .orderBy((subscription) => subscription.id.asc())
-        .forUpdate()
-        .all();
-      if (due.length === 0) return 0;
-
-      await tx.orm.public.Subscriptions
-        .where((subscription) => subscription.id.in(due.map((d) => d.id)))
-        .updateAll({
-          status: 'EXPIRED',
-          updatedAt: asTimestamp<TimestamptzString<6>>(now),
-        });
-
-      for (const subscription of due) {
-        await this.notifications.push(tx, {
-          memberId: subscription.memberId,
-          type: 'MEMBERSHIP_EXPIRED',
-          dedupeKey: subscription.id,
-          data: {
-            subscriptionId: subscription.id,
-            subject: subscription.planNameSnapshot as InputJsonValue,
-          },
-        });
-      }
-      return due.length;
-    });
-
-    if (count > 0) this.logger.log(`Expired ${count} membership(s)`);
-    return count;
-  }
-
-  /** Warns members whose membership ends within the warning window. */
-  async remindExpiring(now: Date = new Date()): Promise<number> {
-    const horizon = new Date(now.getTime() + EXPIRY_WARNING_DAYS * MS_PER_DAY);
-
-    return this.prisma.runInTransaction(async (tx) => {
-      // Select and lock inside the notification transaction, so a renewal
-      // committed before this read cannot leave a reminder for the old period.
-      const expiring = await tx.orm.public.Subscriptions
-        .where((subscription) =>
-          and(
-            subscription.status.eq('ACTIVE'),
-            subscription.startsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
-            subscriptionEndAfter(this.prisma.raw, subscription.endsAt, now, subscription.paidPeriodStartsAt),
-            subscriptionEndDue(this.prisma.raw, subscription.endsAt, horizon, subscription.paidPeriodStartsAt),
-          ),
-        )
-        .select('id', 'memberId', 'planNameSnapshot', 'endsAt')
-        .orderBy((subscription) => subscription.id.asc())
-        .forUpdate()
-        .all();
-      for (const subscription of expiring) {
-        await this.notifications.push(tx, {
-          memberId: subscription.memberId,
-          type: 'MEMBERSHIP_EXPIRING',
-          dedupeKey: subscription.id,
-          data: {
-            subscriptionId: subscription.id,
-            subject: subscription.planNameSnapshot as InputJsonValue,
-          },
-        });
-      }
-      return expiring.length;
-    });
-  }
-
-  /** Queue eligible business messages through the one durable outbound channel. */
-  async queueWhatsAppAutomations(now: Date = new Date()): Promise<number> {
-    const settings = this.config.whatsapp;
-    if (!settings.automationsEnabled) return 0;
-
-    let queued = 0;
-    if (settings.birthdayTemplateName) {
-      const year = whatsAppBusinessDate(now).year;
-      for (const member of await listWhatsAppBirthdayCandidates(this.prisma, now)) {
-        if (await this.whatsapp.enqueue({
-          dedupeKey: `birthday:${member.memberId}:${year}`,
-          memberId: member.memberId,
-          recipient: member.phone,
-          kind: 'birthday',
-          templateName: settings.birthdayTemplateName,
-          parameters: [member.firstName],
-        })) queued++;
-      }
-    }
-    if (settings.membershipExpiryTemplateName) {
-      for (const membership of await listWhatsAppReminderCandidates(this.prisma, now)) {
-        if (await this.whatsapp.enqueue({
-          dedupeKey: `membership-expiry:${membership.subscriptionId}:3-days`,
-          memberId: membership.memberId,
-          recipient: membership.phone,
-          kind: 'membership-expiry',
-          subscriptionId: membership.subscriptionId,
-          expectedExpiry: membership.expectedExpiry,
-          templateName: settings.membershipExpiryTemplateName,
-          parameters: [membership.firstName, membership.expiryDate],
-        })) queued++;
-      }
-    }
-    return queued;
-  }
-
-  /* ------------------------------------------------------------------ */
 
   private toView(
     subscription: {

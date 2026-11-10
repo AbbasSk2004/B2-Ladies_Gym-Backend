@@ -2,6 +2,21 @@
 
 Prepared on **2 November 2026**, using the gym's `Asia/Beirut` business calendar.
 
+> **November 10 current execution model:** the legacy backend cron jobs,
+> polling recovery, `JOBS_ENABLED` configuration and lifetime Prisma Compute
+> guard were removed. The user explicitly deferred external scheduling.
+> `AUTOMATION_TASKS_ENABLED` defaults to `false`; task bootstrap and due dispatch
+> have manual authenticated admin entry points only. Fresh WhatsApp events and
+> newly queued messages retain bounded event processing, and
+> `POST /api/v1/admin/whatsapp/events/process` supplies bounded manual inbox/outbox
+> recovery. Payment settlement and its subscribed membership/class effects now
+> commit together; `POST /api/v1/admin/payments/:id/reconcile` checks one known
+> payment rather than running a broad recovery sweep. The historical `job_locks`
+> table is retained inert without a schema migration. This update supersedes the
+> earlier scheduling architecture and guard descriptions below; recorded
+> migration and test results remain historical evidence. See the current
+> [task execution documentation](event-driven-automation.md).
+
 The local implementation connects the existing account, membership, payment, notification and scheduling domains to one database-backed WhatsApp integration. Signed webhook events are committed before acknowledgement. Member verification uses an incoming prefilled WhatsApp message, and business-initiated messages require explicit consent, approved templates and two activation controls.
 
 **Local implementation and verification are complete, and the reviewed migration has been applied to the production database. Application deployment and real Meta onboarding have not been performed.** The final backend regression run passed 36 suites and 616 tests. Production migration status is up to date, the schema matches the new contract, existing record counts are unchanged, and the deployed API readiness check returned HTTP 200. Messaging remains inactive until the code is deployed and the manual connection, template, consent and activation steps below are completed.
@@ -58,9 +73,18 @@ These compatibility slots remain accepted by configuration validation. The outbo
 | `WHATSAPP_BIRTHDAY_TEMPLATE_NAME`          | Exact approved birthday template name                                            | Birthday automation                                                            | No      | Approved template in the connected WABA's WhatsApp Manager; no invented/default name        |
 | `WHATSAPP_MEMBERSHIP_EXPIRY_TEMPLATE_NAME` | Exact approved expiry reminder template name                                     | Expiry automation                                                              | No      | Approved template in the connected WABA's WhatsApp Manager; no invented/default name        |
 | `WHATSAPP_TEMPLATE_LANGUAGE`               | Exact approved template language code                                            | Template delivery                                                              | No      | The configured language of both approved templates in Meta                                  |
-| `JOBS_ENABLED`                             | Enables the existing Nest scheduled-job infrastructure                           | Processing inbox/outbox and running the daily membership job                   | No      | Existing application setting; production needs `true` **and a reliable scheduling runtime** |
+| `AUTOMATION_TASKS_ENABLED`                 | Enables creation and explicit manual processing of future business tasks         | Controlled manual task bootstrap/dispatch; future automatic execution is deferred | No    | Operator feature flag; defaults to `false`; it does not install or activate a wake-up trigger |
 
 The existing `NODE_ENV=production` setting is also necessary for actual outbound delivery: the messaging worker refuses to send from development or test. Retain the established `API_URL`, database, CORS, cookies, authentication and payment settings. Those settings are not replaced by this integration.
+
+`JOBS_ENABLED` is obsolete and is no longer read by the application. There is
+no scheduled inbox/outbox sweep. The protected manual
+`POST /api/v1/admin/whatsapp/events/process` accepts optional `inboxLimit`
+(1-50, default 20) and `outboxLimit` (1-20, default 3), with a 15-second budget
+for each stage. Retries remain durable in the existing inbox/outbox and can be
+processed on a later event or through this explicit operation. Automatic
+birthday/reminder execution remains deferred even if message feature flags are
+enabled.
 
 Template BODY parameters must match the approved definition:
 
@@ -183,7 +207,7 @@ All provider interactions exercised by tests use mocks. **No real WhatsApp messa
 | Repeated/concurrent outbound processing occurs                                            | Unique key and atomic claim prevent duplicate provider submissions                                                               | Messaging integration suite                 |
 | Provider response is ambiguous or worker dies after submission                            | Delivery becomes `UNKNOWN`; no automatic resend                                                                                  | Messaging integration suite                 |
 
-## 4. Initial audit and reused architecture
+## 4. Historical initial audit and reused architecture
 
 The workspace contained two existing repositories: a NestJS 11 backend and a Next.js 16 frontend. Both had unfinished local WhatsApp changes. Those changes were inspected and extended within the existing architecture; no commit, push or automatic deployment was performed.
 
@@ -196,7 +220,7 @@ The implementation reuses:
 - `MemberAccountsService` for identity normalization, uniqueness, password preparation and account/member/credential/audit creation.
 - `IdentityService` and `SessionService` for signup completion, profile preferences and existing member session cookies.
 - The existing membership activation rules, snapshotted plan period and payment approval logic when deciding whether renewal is confirmed.
-- `MembershipJobs`, `@nestjs/schedule`, `PrismaService` and the existing `job_locks` leases for scheduling and work coordination.
+- At the time of the original implementation: `MembershipJobs`, `@nestjs/schedule`, `PrismaService` and `job_locks` leases for scheduled work. The jobs, schedule dependency and lease runtime users were removed on November 10; the database table is retained inert.
 - Existing admin guards, CSRF protection, request validation, API proxy/client conventions, admin primitives and portal copy/localization.
 
 No Redis, BullMQ, microservice, additional cron library, parallel verification domain, replacement membership lifecycle or duplicate notification controller was introduced. WhatsApp infrastructure owns transport persistence; the membership helper owns gym eligibility decisions. The helper is independent of the Nest module graph, avoiding a circular membership/WhatsApp dependency.
@@ -264,13 +288,20 @@ Contact events without an authoritative completion/progress marker establish tha
 
 ## 7. Birthday and expiry business logic
 
+This section records the original November 2 eligibility implementation. Its
+daily job and legacy queue-creation paths were removed on November 10. Current
+event-created tasks store intended birthday/reminder occurrences at **08:00
+Asia/Beirut**, with no automatic execution while external scheduling is
+deferred. The current purchased-period, recurrence and cancellation rules are
+documented in [event-driven-automation.md](event-driven-automation.md).
+
 ### Birthday greeting
 
-The existing daily membership reminder job at **09:00 `Asia/Beirut`** also queues birthdays. It evaluates the local calendar date using `Temporal`, including Beirut daylight-saving boundaries. It selects non-archived members with active member accounts, a matching birthday, a valid phone and birthday consent bound to that phone. Membership status is not a birthday eligibility requirement.
+The original daily membership reminder job at **09:00 `Asia/Beirut`** also queued birthdays; that job has been removed. Its eligibility logic evaluated the local calendar date using `Temporal`, including Beirut daylight-saving boundaries, and selected non-archived members with active member accounts, a matching birthday, a valid phone and birthday consent bound to that phone. Membership status was not a birthday eligibility requirement and remains unnecessary for current birthday tasks.
 
 For a February 29 birthday, the policy is February 29 in leap years and **March 1 in non-leap years**. Missing or invalid dates and invalid/unavailable recipients are skipped.
 
-`birthday:{memberId}:{year}` is the stable annual outbound deduplication key. The unique constraint and atomic outbound claim prevent repeat sends across daily/manual runs and concurrent workers. Before delivery the service rechecks today's date, the queued year, the current member status, consent and phone. A delayed birthday or changed phone is suppressed.
+`birthday:{memberId}:{year}` was the original annual outbound deduplication key and is still recognized as legacy delivery history. Current task keys also distinguish a changed future birthday's month/day; see the task documentation. The unique constraint and atomic outbound claim prevent repeat sends. Before delivery the service rechecks today's date, the queued year, the current member status, consent and phone. A delayed birthday or changed phone is suppressed.
 
 ### Expiry reminder and exact renewal query
 
@@ -384,7 +415,11 @@ Signed delivery/read events can reconcile an `UNKNOWN` submission through the Me
 
 `BLOCKED`, `SUPPRESSED` and `UNKNOWN` rows are excluded from automatic worker claims. Correcting a template or toggling activation does not automatically retry an already blocked row; any deliberate recovery requires operator review of its eligibility and delivery evidence.
 
-## 9. Executed tests and build checks
+## 9. Historical executed tests and build checks
+
+These results record the original implementation before the November 10
+legacy-job cleanup. They preserve verification evidence; references to the
+former runtime guard or scheduled-job test setup are superseded.
 
 | Check                                                        | Recorded result                                                                                               |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
@@ -397,7 +432,7 @@ Signed delivery/read events can reconcile an `UNKNOWN` submission through the Me
 | Complete backend regression suite                            | **PASS: 36 suites, 616 tests**                                                                                |
 | Backend TypeScript checking, including Compute configuration | **PASS: final application and Compute checks**                                                                |
 | Standard backend build                                       | **PASS: final Nest build**                                                                                    |
-| Prisma Compute bundle build                                  | **PASS: final bundle, including supported keep-awake runtime**                                                |
+| Prisma Compute bundle build                                  | **PASS: recorded original bundle included the then-supported guard; lifetime guard removed November 10**      |
 | Full backend ESLint                                          | **PASS: zero errors**, after adding the missing ESLint 9 flat config and seven small baseline cleanups        |
 | Relevant new WhatsApp source/test formatting                 | **PASS: targeted Prettier checks**                                                                            |
 | Frontend type checking, lint, unit suite and build           | **PASS: 66 unit tests, type checking and Next build; zero lint errors and four existing unrelated warnings**  |
@@ -408,11 +443,20 @@ A full default Prettier audit found 149 legacy source/test files needing formatt
 
 The frontend build completed successfully while the local backend was stopped. It emitted content-fetch errors for `localhost:3001`, so this result establishes a successful build rather than live content or visual verification. The four lint warnings are pre-existing and unrelated to WhatsApp.
 
-An intermittent mixed-batch test race was traced to `.env` enabling jobs: a real minute cron could claim test events during a manually invoked worker. The integration suite disables uncontrolled scheduling, and the shared test setup must keep scheduled jobs disabled while tests invoke workers explicitly. Test fixtures and temporary listeners are cleaned up by the existing harness; no frontend/backend server remains running from the targeted verification.
+An original mixed-batch test race was traced to `.env` enabling jobs: a minute
+cron could claim test events during a manually invoked worker. That runtime and
+its job configuration were removed on November 10, so disabling scheduled jobs
+is no longer a test prerequisite. The recorded targeted verification cleaned
+its fixtures and temporary listeners and left no frontend/backend server
+running.
 
-## 10. Source files and responsibilities
+## 10. Historical source files and responsibilities
 
-Paths in this section are relative to the backend or frontend repository. Existing work was extended; the table does not claim that pre-existing implementations were created from scratch.
+Paths in this section are relative to the backend or frontend repository and
+record the original implementation. Removed job files and their earlier
+responsibilities are marked below; use the current source for present module
+wiring. Existing work was extended; the table does not claim that pre-existing
+implementations were created from scratch.
 
 ### Backend shared foundation and schema
 
@@ -420,10 +464,10 @@ Paths in this section are relative to the backend or frontend repository. Existi
 | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `.env.example`                                                                            | Exact configuration names, safe disabled defaults and template parameter documentation                   |
 | `src/main.ts`                                                                             | Bounded 16 MB raw webhook parser, 512 KB browser limits and application return for the Compute adapter   |
-| `compute/server.ts`                                                                       | Supported application-lifetime keep-awake guard when the existing scheduler is enabled; shutdown release |
+| `compute/server.ts`                                                                       | Original application-lifetime guard removed November 10; API can sleep between requests                  |
 | `package.json`, `package-lock.json`                                                       | Supported `@prisma/compute` runtime dependency and reproducible dependency lock                          |
 | `src/core/config/app-config.ts`                                                           | Centralized validated WhatsApp configuration, feature flags and encryption-key checks                    |
-| `src/core/jobs/job-locks.ts`                                                              | Existing durable lease keys extended for inbox/outbox responsibilities                                   |
+| `src/core/jobs/job-locks.ts`                                                              | Historical lease keys; runtime helper removed November 10, database table retained inert                |
 | `src/core/util/dates.ts`                                                                  | Shared `Asia/Beirut` timezone constant                                                                   |
 | `src/domain/attendance/attendance-time.ts`                                                | Reuses/re-exports the shared timezone without changing attendance rules                                  |
 | `prisma/contract.prisma`                                                                  | Minimal authoritative models, relations, constraints, indexes and member consent column                  |
@@ -444,7 +488,7 @@ Paths in this section are relative to the backend or frontend repository. Existi
 | `src/domain/whatsapp/whatsapp-graph.ts`              | Provider requests, timeout/error redaction, pagination and safe retry classification                                         |
 | `src/domain/whatsapp/whatsapp-connection.service.ts` | Code exchange, authoritative asset verification, encrypted token, WABA subscription, sync and admin activation               |
 | `src/domain/whatsapp/whatsapp-admin.controller.ts`   | Existing protected-admin patterns for status, attempts, completion, synchronization and activation                           |
-| `src/domain/whatsapp/whatsapp.jobs.ts`               | Inbox/outbox/cleanup work through the existing scheduler and lease infrastructure                                            |
+| `src/domain/whatsapp/whatsapp.jobs.ts`               | Historical inbox/outbox/cleanup scheduler; file removed November 10                                                          |
 | `src/domain/whatsapp/whatsapp.module.ts`             | One WhatsApp module; wires durable acceptor and exports the outbound service                                                 |
 
 ### Backend identity and gym business logic
@@ -457,7 +501,7 @@ Paths in this section are relative to the backend or frontend repository. Existi
 | `src/domain/identity/dto/auth.dto.ts`            | Poll/preference request validation; birthday remains optional                                                           |
 | `src/domain/memberships/membership-whatsapp.ts`  | Pure calendar/consent/renewal eligibility and SQL helpers reused before actual delivery                                 |
 | `src/domain/memberships/memberships.service.ts`  | Queues eligible birthday/expiry messages with stable keys and recipient/expiry snapshots                                |
-| `src/domain/memberships/membership.jobs.ts`      | Adds automation queueing to the existing 09:00 daily job                                                                |
+| `src/domain/memberships/membership.jobs.ts`      | Historical 09:00 daily queueing job; file removed November 10                                                             |
 | `src/domain/memberships/memberships.module.ts`   | Imports the existing WhatsApp module for the outbound channel                                                           |
 | `src/core/auth/session.service.ts`               | Transaction-aware session creation makes browser claim and session persistence atomic; removes one unused crypto import |
 
@@ -503,7 +547,12 @@ Unrelated pre-existing workspace edits are not implementation deliverables merel
 2. Configure the production callback secret/token, App ID, configuration ID, `v26.0` and backed-up encryption key in Prisma Console. Keep both WhatsApp feature flags `false` initially. Do not replace existing secrets blindly.
 3. **Wait for the user's application deployment instruction.** A database migration does not deploy the backend/frontend code. Use the established deployment procedure; do not commit or push as a substitute for approval.
 4. After the authorized release, verify health/readiness and the exact public callback. Test GET's plain-text challenge and a controlled correctly signed POST whose events are durably present. A GET-only success is insufficient.
-5. Deploy the provided Compute scheduling guard and retain `JOBS_ENABLED=true`. `compute/server.ts` uses the supported `@prisma/compute` `KeepAwakeGuard` for the enabled scheduler's application lifetime and releases it on HTTP-server close or shutdown signals. This preserves the existing Nest scheduler during idle periods and increases Compute uptime/cost. Setting `JOBS_ENABLED=false` allows scale-to-zero and disables workers and calendar automations. Verify the deployed instance remains active through an idle scheduling interval before enabling messages.
+5. Verify bounded event processing and the authenticated manual inbox/outbox
+   recovery endpoint. Keep `AUTOMATION_TASKS_ENABLED=false` by default. There is
+   no backend clock or lifetime guard to deploy, and `JOBS_ENABLED` is obsolete.
+   External scheduling is deferred at the user's request; do not rely on
+   unattended birthday/reminder delivery. Manual task bootstrap and due
+   dispatch remain available in a controlled task-enabled window.
 6. In Meta's existing app, set the callback URL to `https://api.b2-ladies-gym.com/api/whatsapp/webhook` and the identical configured Verify Token. After durable POST acceptance is deployed and verified, retain unrelated subscriptions and subscribe these required fields:
 
    | Field                | Target state |
@@ -519,7 +568,12 @@ Unrelated pre-existing workspace edits are not implementation deliverables merel
 9. Begin initial synchronization immediately within Meta's 24-hour window and keep the WhatsApp Business App open during the sync. Inspect real history/contact request and batch progress. A contact update marked receiving or an ambiguous request must be reconciled rather than reported as a completed full import.
 10. Review and obtain approval for the exact birthday/expiry templates and matching language/parameter order. Gather explicit member notification choices. Do not send test messages to real members as part of development verification.
 11. Once the connection, token, durable endpoint and reliable workers pass operational checks, enable `WHATSAPP_SIGNUP_VERIFICATION_ENABLED` if the gym chooses to activate the agreed verification flow. Keep ordinary signup behavior available through the established flag until this point.
-12. Only after all messaging prerequisites pass, enable the global automation flag and have the admin explicitly enable the connection's automation control. A new/reconnected account starts with that control disabled. Inspect queue/delivery results and reconcile `UNKNOWN` outcomes before any deliberate resend.
+12. Keep automatic birthday/reminder activation deferred until a separately
+    requested external trigger and durable recovery path are verified. The
+    global message flag and the connection's admin control do not themselves
+    execute future tasks. A new/reconnected account starts with that control
+    disabled. Inspect manually processed queue/delivery results and reconcile
+    `UNKNOWN` outcomes before any deliberate resend.
 
 No automatic Meta app publishing, real signup, real messages, phone registration/migration, DNS change, GitHub commit/push or application deployment is part of the completed local work.
 
@@ -542,7 +596,7 @@ No automatic Meta app publishing, real signup, real messages, phone registration
 | Production preflight/backup/migration | PASS: fresh verified backup, no drift, reviewed migration applied, new schema verified and API ready              |
 | Full regression/final builds          | PASS: 36 backend suites / 616 tests, 66 frontend unit tests, types, lint and builds                               |
 | Production deployment                 | Not performed; requires user instruction                                                                          |
-| Reliable Prisma Compute scheduling    | Supported lifetime guard implemented and bundled; deploy and confirm idle operation before activation             |
+| Reliable timed execution              | External scheduler explicitly deferred; legacy backend jobs/lifetime guard removed; manual task operations only   |
 | Meta webhook subscriptions            | Manual action after deployed durable endpoint is ready                                                            |
 | Meta App Review/publishing            | Manual production-account eligibility/action; not performed                                                       |
 | Ready for real activation             | No — remaining production and Meta prerequisites must be completed                                                |

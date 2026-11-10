@@ -19,7 +19,7 @@ point of departure and summarised under [Decisions](#decisions).
 | 1 | Foundation: config, Prisma, validation, security middleware, error contract, health | **done, running** |
 | 2 | Schema, migrations, invariants, seed | **done, applied** |
 | 3 | Auth: signup, login, logout, sessions, guards, CSRF, rate limits, password reset | **done, tested** |
-| 4 | Members, catalogue, memberships, snapshots, renewal, expiry jobs | **done, tested** |
+| 4 | Members, catalogue, memberships, snapshots, renewal, expiry decisions and manual future tasks | **done, tested — external scheduling deferred** |
 | 5 | Payments: attempts, idempotency, Whish, webhooks, reconciliation | **done, tested — Whish adapter deferred** |
 | 6 | Classes, enrolment, entitlement, capacity, coach decisions | **done, tested** |
 | 7 | Attendance, lockers | **done, tested** |
@@ -28,8 +28,17 @@ point of departure and summarised under [Decisions](#decisions).
 | 10 | Frontend seam swap | not started |
 | 11 | End-to-end verification | not started |
 
-**303 tests (93 unit + 210 integration), 17 suites.** Run `npm test`. The integration suites share one
+**Historical foundation verification: 303 tests (93 unit + 210 integration), 17 suites.** This count predates later features and the November 10 legacy-job removal. Run `npm test`. The integration suites share one
 database, so run them serially: `npx jest --runInBand` (`npm run test:integration`).
+
+The November 10 cleanup removed backend cron jobs, polling recovery,
+`JOBS_ENABLED` and the lifetime Prisma Compute guard. External scheduling is
+explicitly deferred. `AUTOMATION_TASKS_ENABLED` defaults to `false`; its future
+task records do not execute themselves. Bounded bootstrap and due dispatch are
+manual admin operations. Fresh WhatsApp events still trigger processing, and
+`POST /api/v1/admin/whatsapp/events/process` provides bounded manual inbox/outbox
+recovery. The historical `job_locks` table is retained inert without a schema
+migration. See [task execution and manual operations](docs/event-driven-automation.md).
 
 ### The class lifecycle, corrected
 
@@ -62,7 +71,7 @@ to `ACCEPTED` — the single fact all three shared. `CANCELLED`, `ATTENDED` and
 | `admin-password.unit.spec.ts` | Production bootstrap rejects known defaults and weak secrets |
 | `payments.int.spec.ts` | Signed settlement, webhook replay, forged and tampered signatures, amount/currency mismatch, attempt retry, idempotency, reconciliation both directions |
 | `payments.unit.spec.ts` | Signature verification (constant-time, raw bytes, malformed input), amount comparison incl. large exponent-0 values, the mock provider's status mapping |
-| `classes.int.spec.ts` | The §33 flow end to end, price precedence, snapshot authority, allowance cycle, capacity race, duplicates, eligibility reasons, session lifecycle, online class payment, completion sweep |
+| `classes.int.spec.ts` | The §33 flow end to end, price precedence, snapshot authority, allowance cycle, capacity race, duplicates, eligibility reasons, session lifecycle, online class payment, explicit completion |
 | `class-decision.unit.spec.ts` | The coach recommendation at every boundary, and that it recommends nothing unless the session is open |
 | `attendance.int.spec.ts` | Active-plan admission, time validation, Beirut history filtering, atomic locker swaps/releases, visit edit/delete, and class admission |
 | `phase8.int.spec.ts` | The programme, the daily weigh-in and the notification feed: every write scoped to the caller, a foreign id indistinguishable from a missing one, and the two places the database — not the service — decides the outcome |
@@ -76,12 +85,11 @@ to `ACCEPTED` — the single fact all three shared. `CANCELLED`, `ATTENDED` and
 - **Renewals chain, not overlap.** A renewal starts where the current period
   ends, and the previous subscription is expired first — the partial unique
   index makes the reverse order impossible.
-- **A late job cannot mislead.** `isLapsed` and `isExpiringSoon` are derived on
-  every read, so a membership whose period ended before the next sweep still
-  reports as lapsed rather than lending false confidence.
-- **Jobs are re-runnable.** The expiry sweep is a conditional UPDATE and the
-  notification uniqueness is in the database, so three consecutive runs produce
-  one notification.
+- **Access follows the purchased period.** `isLapsed` and `isExpiringSoon` are
+  derived on every read, so membership access and display remain correct while
+  future task execution is deferred.
+- **Manual task dispatch is re-runnable.** Task claims, conditional state changes
+  and database notification uniqueness prevent duplicate completion effects.
 - **Member id never comes from the request.** Member-scoped routes resolve it
   from the session; sending a `memberId` is rejected 422 by the whitelist.
 - **A signed webhook saying "paid" is not enough.** The provider's own status
@@ -96,11 +104,11 @@ to `ACCEPTED` — the single fact all three shared. `CANCELLED`, `ATTENDED` and
   or `bigint`; a test covers a value above `Number.MAX_SAFE_INTEGER`.
 - **A reconciliation repair cannot be laxer than the live path.** The amount and
   currency comparison is one exported function used by the webhook handler and
-  the sweep, so the two cannot drift apart.
+  the targeted admin reconciliation path, so the two cannot drift apart.
 - **A class place is confirmed by whichever way it was paid for.** Cash at the
   desk and a verified online payment converge on the same `PaymentSettled`
-  announcement, so the place is booked either way and reconciliation repairs it
-  either way.
+  subscribers in the settlement transaction. A failed subscriber rolls back
+  settlement, and targeted reconciliation can repair a known historical gap.
 - **Capacity survives concurrency.** Two members requesting the last place at the
   same moment get one `201` and one `409`, proved under a session row lock rather
   than a count.
@@ -346,7 +354,7 @@ guarantees Prisma's schema language cannot express:
 
 ## Transactions
 
-Five operations are atomic, and the rule that matters applies to all of them:
+The rule that matters applies to every atomic operation:
 
 > **No transaction ever contains a network call.** Provider requests happen
 > before or after, never inside. A transaction held open across a Whish round
@@ -358,13 +366,13 @@ Five operations are atomic, and the rule that matters applies to all of them:
 | Membership activation | payment state + subscription + superseded periods + audit |
 | Class enrolment | row lock on session + capacity + enrolment + payment obligation |
 | Cash settlement | guarded payment update + downstream activation + audit |
-| Online settlement | payment event + guarded payment update + attempt close + audit |
+| Online settlement | payment event + guarded payment update + attempt close + subscribed membership/class effects + audit |
 | Taking a class place | session row lock + eligibility + capacity count + enrollment + obligation |
 | Check-in / check-out | attendance + locker assignment / release |
 
-Online settlement is the one operation whose *entitlement* activation is a
-**second** transaction rather than the same one — see
-[Payments](#payments) for why, and for what closes the gap.
+Online settlement and its subscribed entitlement effects commit in the same
+transaction. Subscriber failure rolls the settlement back, so callback retry
+can safely repeat the operation.
 
 ---
 
@@ -382,8 +390,7 @@ webhook arrives
   → load the obligation from OUR database
   → ask the provider (verify) — a claim is not proof
   → compare provider amount + currency with stored amount + currency
-  → one short transaction: event, payment, attempt, audit
-  → announce the settlement
+  → one short transaction: event, payment, attempt, subscribed business effects, audit
 ```
 
 Three rules hold everywhere:
@@ -404,26 +411,29 @@ The interface has no `settle()` or `approve()`. The application cannot be asked
 to settle money — it can only be told about a settlement that already happened
 elsewhere.
 
-### Why settlement and activation are two transactions
+### Settlement and activation share one transaction
 
 `memberships` needs `payments` to create an obligation; `payments` would need
-`memberships` to activate one. Rather than a circular module dependency,
-`payments` announces a `PaymentSettled` event and `memberships` subscribes
+`memberships` to activate one. The existing event boundary avoids that circular
+module dependency: `payments` emits a `PaymentSettled` event and the membership
+and enrollment subscribers apply their effects using the same transaction
 (`src/domain/payments/payment-events.ts`).
 
-The honest cost: there is a window where a payment is `PAID` and its
-subscription is not yet `ACTIVE`. That window is not ignored — it is what
-reconciliation exists for, and it has to exist anyway, because a provider can
-settle a payment while the process is down.
+The November 10 cleanup removed the former two-transaction activation gap and
+broad background reconciliation. A failed subscriber now rolls back payment
+settlement. If a provider settles while the API is unavailable, its callback
+retry or an explicit admin check of that payment can complete the same guarded
+settlement path.
 
-`PaymentReconciliationService` converges from **both** directions:
+`POST /api/v1/admin/payments/:id/reconcile` verifies and repairs the UUID
+selected by the administrator. It does not scan all payments:
 
 | Situation | Detected by | Repair |
 |-----------|-------------|--------|
-| Provider says PAID, we say PENDING | poll `verify()` on payments older than 5 min | settle through the same guarded path and comparison as the webhook |
-| We say PAID, entitlement not active | query PAID payments with a pending subscription | re-announce the settlement; `activate` is idempotent |
+| Provider says PAID, we say PENDING | Explicit verification of that payment's known provider reference | Same guarded amount/currency comparison and atomic settlement/subscriber transaction |
+| We say PAID, historical entitlement effects need repair | Explicit admin request for that payment | Reapply the idempotent settlement subscribers in one transaction |
 
-Every sweep settlement goes through the *same* amount/currency comparison as the
+Every targeted provider settlement goes through the *same* amount/currency comparison as the
 live path — a repair cannot settle something the webhook would have refused. A
 mismatch is escalated to the log for manual review, never settled.
 
@@ -548,8 +558,8 @@ over capacity while every member-facing path is correct.
 
 ### The minimum is a floor, not a hint
 
-Confirming a class below `minParticipants` is a `409`, from the endpoint and from
-the sweep alike. Without it "the class needs four people" is advice the server does
+Confirming a class below `minParticipants` is a `409` from the explicit state
+transition endpoint. Without it "the class needs four people" is advice the server does
 not stand behind, and a class runs with one woman in it. The count is of *accepted*
 places — everybody holding a seat, paid or not, because nobody has been asked to
 pay before the class is confirmed. Cancelled places are not counted, so a
@@ -568,18 +578,21 @@ confirms, cancels or completes a session, through a dedicated endpoint so it
 cannot happen as a side effect of editing a title. `SPLIT` is surfaced because
 the frontend suggests it; split groups are not implemented (§38 defers them).
 
-### What the completion sweep does — and does not do
+### Class completion is explicit
 
-A session whose end time has passed is closed. That is a fact, not a judgement.
+A session's time window determines whether a new place or check-in is allowed.
+Its stored lifecycle status changes through the explicit admin state endpoint;
+there is no completion sweep. After the session has run, an admin can mark it
+`COMPLETED`.
 
-Closing it records **nothing** about anybody. A session ending says the session
+Completing it records **nothing** about anybody. A session ending says the session
 ended, not that anyone attended — and no clock can tell the difference between the
 member who came and the member who paid and stayed home. Attendance is an
 observation a person makes at the door (§7), and it is written in exactly one
 place: the class check-in.
 
-It is idempotent: a session already `COMPLETED` is not a candidate, and the
-conditional update matches nothing on a second run.
+The state transition does not infer `ATTENDED` or `NO_SHOW` for an enrollment.
+Existing terminal states remain protected by the lifecycle rules.
 
 ---
 

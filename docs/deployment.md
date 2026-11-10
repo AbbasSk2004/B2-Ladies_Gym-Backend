@@ -38,7 +38,7 @@ describes what to do; it does not claim anything below has already been done.
 
 Connection pool size (`DATABASE_CONNECTION_LIMIT`, `DATABASE_POOL_TIMEOUT`),
 session lifetimes, Argon2 parameters, reset-code policy, throttling
-(`THROTTLE_ENABLED`), jobs (`JOBS_ENABLED`), CSRF header name and value
+(`THROTTLE_ENABLED`), CSRF header name and value
 (`CSRF_HEADER_NAME` / `CSRF_HEADER_VALUE`), and `TRUST_PROXY_HOPS`.
 
 Two have a default whose value carries real consequence, and both are worth
@@ -360,7 +360,24 @@ Neither change alters behaviour, and both are covered by tests:
   verify. **No member's stored password is invalidated.** Argon2id parameters
   (m=19456, t=2, p=1) and the PHC string format are unchanged.
 
-### 9.2 Job locking was rewritten, not merely patched
+### 9.2 Historical job-locking rewrite — superseded November 10
+
+The November 10 cleanup removed the backend's cron jobs, polling recovery,
+`JOBS_ENABLED` setting and lifetime Compute guard. External scheduling is
+explicitly deferred. The former job-lock runtime helpers and their dedicated
+tests were removed; the historical `job_locks` database table remains inert,
+so this cleanup requires no schema migration. The account of the earlier
+pooling fix below is retained as migration history, not a deployment step.
+
+`AUTOMATION_TASKS_ENABLED` remains `false` by default. Task bootstrap and due
+dispatch are authenticated manual admin operations; see
+[event-driven-automation.md](event-driven-automation.md). WhatsApp recovery is
+available through the bounded `POST /api/v1/admin/whatsapp/events/process`
+operation. There is no automatic background recovery when the API is idle.
+Payment settlement now commits its subscribed membership/class effects in the
+same database transaction. Operators can verify and repair one known payment
+through `POST /api/v1/admin/payments/:id/reconcile`; the broad payment sweep
+has been removed. The separate GitHub database-backup schedule is unchanged.
 
 The scheduled jobs used `pg_try_advisory_lock` / `pg_advisory_unlock`. That is
 **broken against a transaction-pooled connection**, which is what Prisma
@@ -374,7 +391,7 @@ nothing reports a problem.**
 Wrapping the job in one transaction is not an option either: jobs send email and
 call the payment provider, and no transaction here may contain a network call.
 
-The replacement is a durable lease in `job_locks`, acquired and released by
+The replacement at that time was a durable lease in `job_locks`, acquired and released by
 single self-contained statements, so it is correct under any pooling mode:
 
 - **Self-healing.** The lease carries `expires_at`, so a process that dies
@@ -382,8 +399,9 @@ single self-contained statements, so it is correct under any pooling mode:
 - **Holder-scoped release.** A release deletes only its own row, so a job that
   overran its lease cannot delete a lock a *second* instance legitimately took.
 
-`test/job-locking.int.spec.ts` covers acquisition, contention (ten concurrent
-acquires, exactly one winner), release, error recovery, expiry and takeover.
+Before its removal, `test/job-locking.int.spec.ts` covered acquisition,
+contention (ten concurrent acquires, exactly one winner), release, error
+recovery, expiry and takeover.
 
 ### 9.3 Build
 

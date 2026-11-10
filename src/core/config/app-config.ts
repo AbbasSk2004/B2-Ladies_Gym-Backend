@@ -150,7 +150,6 @@ export interface AppConfig {
   };
 
   throttle: { enabled: boolean };
-  jobs: { enabled: boolean };
   /** Durable future tasks remain inactive until their execution trigger is selected and verified. */
   automation: { enabled: boolean };
 
@@ -576,7 +575,6 @@ export function loadConfiguration(): AppConfig {
     },
 
     throttle: { enabled: bool("THROTTLE_ENABLED", true) },
-    jobs: { enabled: bool("JOBS_ENABLED", true) },
     automation: { enabled: bool("AUTOMATION_TASKS_ENABLED", false) },
 
     cloudinary: {

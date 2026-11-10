@@ -9,7 +9,6 @@ import { WhatsAppConnectionService } from "./whatsapp-connection.service";
 import { WhatsAppGraphClient } from "./whatsapp-graph";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
 import { WhatsAppAdminController } from "./whatsapp-admin.controller";
-import { WhatsAppJobs } from "./whatsapp.jobs";
 import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
 
 @Module({
@@ -21,7 +20,6 @@ import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
     WhatsAppConnectionService,
     WhatsAppGraphClient,
     WhatsAppMessagingService,
-    WhatsAppJobs,
     WhatsAppConversationsService,
     {
       provide: WHATSAPP_EVENT_ACCEPTOR,

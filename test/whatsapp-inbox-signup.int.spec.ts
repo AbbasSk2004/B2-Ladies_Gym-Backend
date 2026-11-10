@@ -84,7 +84,6 @@ describe("durable WhatsApp inbox and existing member signup", () => {
   beforeAll(async () => {
     ctx = await createTestApp();
     config = ctx.app.get<AppConfig>(APP_CONFIG);
-    config.jobs.enabled = false;
     inbox = ctx.app.get(WhatsAppInboxService);
     identity = ctx.app.get(IdentityService);
   });
@@ -411,8 +410,7 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     const events = await storedEvents();
     expect(events.length).toBe(7);
     expect(new Set(events.map((event) => event.eventKey)).size).toBe(7);
-    expect(events.filter((event) => event.kind === "change").every((event) => event.status === "PENDING")).toBe(true);
-    expect(events.filter((event) => event.kind !== "change").every((event) => event.status === "PROCESSED")).toBe(true);
+    expect(events.every((event) => event.status === "PROCESSED")).toBe(true);
     await inbox.processPending();
     expect(
       (await storedEvents())
@@ -723,7 +721,6 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     await ctx.prisma.orm.public.PendingSignups.where({ id: stored.id }).update({
       expiresAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - 8 * 86_400_000)),
     });
-    await inbox.cleanupPendingSignups();
     expect((await ctx.prisma.orm.public.PendingSignups.all()).length).toBe(1);
     expect((await poll(original.pollToken)).body).toEqual({ status: "expired" });
     const recovery = await request(ctx.app.getHttpServer()).post(`${API}/auth/login`).set(CSRF_HEADERS)

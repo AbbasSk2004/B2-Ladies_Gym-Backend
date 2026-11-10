@@ -63,7 +63,6 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
   beforeAll(async () => {
     ctx = await createTestApp();
     const config = ctx.app.get<AppConfig>(APP_CONFIG);
-    config.jobs.enabled = false;
     config.whatsapp.appSecret = "synthetic-secret";
     config.whatsapp.webhookVerifyToken = "synthetic-verify";
     config.whatsapp.signupVerificationEnabled = false;
@@ -99,7 +98,7 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
   }
   const history = () => conversations.messages(CONTACT, { pageSize: 50 });
 
-  it("digests valid batched text/media echoes and missing optional content after worker processing", async () => {
+  it("digests accepted text/media echoes and missing optional content without a manual drain", async () => {
     await inbox.accept(
       normalizeWhatsAppEvents(
         envelope([
@@ -117,8 +116,7 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
         ]),
       ),
     );
-    expect((await history()).items).toEqual([]);
-    await inbox.processPending();
+    await settleAcceptedDrains();
     const result = await history();
     expect(result.total).toBe(3);
     expect(result.items.find((m) => m.id === "wamid.text")).toMatchObject({
@@ -133,6 +131,8 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
       result.items.find((m) => m.id === "wamid.audio")?.content,
     ).toBeNull();
     expect(JSON.stringify(result)).not.toContain("private-media-id");
+    await inbox.processPending();
+    expect(await history()).toEqual(result);
   });
 
   it("deduplicates concurrent envelopes and duplicate message ids across different batches", async () => {

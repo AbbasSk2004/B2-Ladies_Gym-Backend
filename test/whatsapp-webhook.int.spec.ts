@@ -103,7 +103,6 @@ async function harness(useAcceptor = true): Promise<Harness> {
   const loaded = loadConfiguration();
   const config: AppConfig = {
     ...loaded,
-    jobs: { enabled: false },
     throttle: { enabled: false },
     whatsapp: {
       ...loaded.whatsapp,

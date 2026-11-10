@@ -117,7 +117,7 @@ export type FigureMismatch = 'rejected_amount' | 'rejected_currency' | null;
  * Compares a provider's figures with the stored obligation.
  *
  * This is the comparison the whole online path turns on, so it lives in exactly
- * one place: the webhook handler and the reconciliation sweep both call it, and
+ * one place: the webhook handler and targeted payment verification call it, and
  * neither can drift into a laxer check than the other.
  *
  * Both provider figures must be present. A provider that omits the amount has

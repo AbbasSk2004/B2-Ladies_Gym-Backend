@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
-import { ScheduleModule } from '@nestjs/schedule';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppConfigModule } from './core/config/config.module';
 import { APP_CONFIG, type AppConfig } from './core/config/app-config';
@@ -30,7 +29,6 @@ import { WhatsAppModule } from './domain/whatsapp/whatsapp.module';
     AuditModule,
     MailModule,
     AuthModule,
-    ScheduleModule.forRoot(),
 
     /**
      * A permissive global default; the limits that matter are declared per

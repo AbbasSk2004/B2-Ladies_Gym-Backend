@@ -37,9 +37,6 @@ import "./platform-env.ts";
 
 import { bootstrap } from "../src/main";
 import service from "./service.ts";
-import { KeepAwakeGuard } from "@prisma/compute";
-import type { Server } from "node:http";
-import { APP_CONFIG, type AppConfig } from "../src/core/config/app-config";
 
 // The database is a dependency, so its URL arrives from the platform rather
 // than from configuration. See compute/service.ts for why this service uses
@@ -74,16 +71,4 @@ process.on("unhandledRejection", (reason) => {
   console.error("[compute] unhandledRejection", reason);
 });
 
-const app = await bootstrap();
-
-// Transitional calendar/recovery jobs still need an awake process. Preserve
-// this guard until a reliable replacement execution trigger has been selected
-// and verified for every remaining timed job. Event drains use scoped waitUntil.
-// Future task storage alone does not justify releasing this lifetime guard.
-if (app.get<AppConfig>(APP_CONFIG).jobs.enabled) {
-  const guard = new KeepAwakeGuard();
-  const release = () => guard.release();
-  app.getHttpServer<Server>().once("close", release);
-  process.once("SIGTERM", release);
-  process.once("SIGINT", release);
-}
+await bootstrap();

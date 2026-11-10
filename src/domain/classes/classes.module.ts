@@ -4,7 +4,6 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { PaymentsModule } from '../payments/payments.module';
 import { AdminClassesController, AdminEnrollmentsController } from './admin-classes.controller';
 import { ClassPricingService } from './class-pricing.service';
-import { ClassJobs } from './class.jobs';
 import { ClassesService } from './classes.service';
 import { MyClassesController, MyEnrollmentsController, PublicClassesController } from './classes.controller';
 import { EnrollmentsService } from './enrollments.service';
@@ -36,7 +35,7 @@ import { EnrollmentsService } from './enrollments.service';
     AdminClassesController,
     AdminEnrollmentsController,
   ],
-  providers: [ClassesService, EnrollmentsService, ClassPricingService, ClassJobs],
+  providers: [ClassesService, EnrollmentsService, ClassPricingService],
   exports: [ClassesService, EnrollmentsService, ClassPricingService],
 })
 export class ClassesModule {}

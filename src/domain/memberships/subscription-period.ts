@@ -70,18 +70,7 @@ export function subscriptionEndAfter(
     .buildAst();
 }
 
-export function subscriptionEndDue(
-  raw: PrismaService["raw"],
-  column: Parameters<PrismaService["raw"]["sql"]>[1],
-  now: Date,
-  paidPeriodStartsAt: Parameters<PrismaService["raw"]["sql"]>[1],
-) {
-  return raw.sql`${subscriptionEndExpression(raw, column, paidPeriodStartsAt)} <= ${now.toISOString()}::timestamptz`
-    .returns("pg/bool@1")
-    .buildAst();
-}
-
-/** Access is granted on [startsAt, endsAt), independently of the expiry job. */
+/** Access is granted on [startsAt, endsAt), independently of persisted status updates. */
 export function isSubscriptionUsable(
   subscription: Period,
   now: Date = new Date(),

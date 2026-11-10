@@ -46,6 +46,19 @@ requests allowed synchronization within Meta's deadline. It never registers,
 unregisters or migrates the mobile number to API-only mode.
 
 Birthday and expiry messaging require the real connection, approved templates,
-member consent, deployed workers, the global feature flag and explicit admin
-activation. The supported Compute guard keeps the enabled scheduler awake;
-see the report for its uptime implications and exact activation order.
+member consent, deployed processing code, the global feature flag and explicit
+admin activation. The November 10 cleanup removed backend cron jobs, polling
+recovery, the lifetime Compute guard and the `JOBS_ENABLED` setting. External
+scheduling was explicitly deferred by the user, so birthdays and reminders
+have no automatic wake-up trigger. `AUTOMATION_TASKS_ENABLED` remains `false`
+by default; enabling it alone does not execute future work.
+
+Fresh webhook events and newly queued messages trigger bounded event processing.
+For interrupted or retryable work, an authenticated admin can explicitly call
+`POST /api/v1/admin/whatsapp/events/process` with optional `inboxLimit` (1-50,
+default 20) and `outboxLimit` (1-20, default 3). Each stage has a 15-second
+processing budget. Task bootstrap and due dispatch remain manual through
+`/api/v1/admin/whatsapp/tasks/bootstrap` and `/api/v1/admin/whatsapp/tasks/dispatch`
+when the task flag is enabled. See
+[event-driven-automation.md](event-driven-automation.md) for task dates,
+cancellation, delivery confirmation and the deferred automatic activation path.

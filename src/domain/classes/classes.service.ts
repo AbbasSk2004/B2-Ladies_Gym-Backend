@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import type { ClassSession, ClassSessionStatus, InputJsonValue, JsonValue } from '../../core/prisma/types';
 import { asTimestamp, asVarchar } from '../../core/prisma/types';
 import type { TxContext } from '../../core/prisma/db';
@@ -45,10 +45,8 @@ export interface ClassActor {
  * Where a session may move to, and from where.
  *
  * Declared rather than inferred so an illegal transition is a clear 409 instead
- * of a silent state change. `COMPLETED` is reachable from `OPEN` as well as
- * `CONFIRMED` because the auto-completion sweep (§76, Q16) closes sessions whose
- * time has passed whether or not anyone confirmed them — a class that ran is
- * completed regardless of whether it was formally confirmed first.
+ * of a silent state change. The desk can mark an `OPEN` or `CONFIRMED` session
+ * completed after it ran. Class state changes remain explicit decisions.
  */
 const ALLOWED_TRANSITIONS: Record<ClassSessionStatus, ClassSessionStatus[]> = {
   DRAFT: ['OPEN', 'CANCELLED'],
@@ -125,8 +123,6 @@ const PUBLIC_STATUSES: ClassSessionStatus[] = ['OPEN', 'CONFIRMED', 'COMPLETED']
 
 @Injectable()
 export class ClassesService {
-  private readonly logger = new Logger(ClassesService.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly pricing: ClassPricingService,
@@ -291,9 +287,8 @@ export class ClassesService {
    *
    * Only an admin reaches this. §38 is explicit that the system never performs
    * the coach's decision: `recommendClassDecision` suggests, and a person acts.
-   * Nothing in this codebase confirms, cancels or completes a session on its own
-   * except the completion sweep, which closes sessions whose time has already
-   * passed — a fact, not a judgement.
+   * Every confirmation, cancellation and completion uses this explicit
+   * decision path.
    */
   async setStatus(
     id: string,
@@ -540,53 +535,6 @@ export class ClassesService {
         data: { classSessionId: sessionId, subject: session.title as InputJsonValue },
       });
     }
-  }
-
-  /* ------------------------------------------------------------------ */
-  /* Completion — a scheduled job, never a side effect of a read         */
-  /* ------------------------------------------------------------------ */
-
-  /**
-   * Closes sessions whose time has passed.
-   *
-   * A session is over when `startsAt + durationMinutes` is in the past. That is a
-   * computed instant rather than a column, so the candidates are fetched and
-   * filtered here — bounded by the sessions currently `OPEN` or `CONFIRMED`,
-   * which the sweep itself keeps small.
-   *
-   * **It records no attendance, and it marks nobody.** Whether a member turned up
-   * is something reception observes at the door and writes down; a session ending
-   * says only that the session ended. Deriving attendance from it would invent a
-   * fact about every absent member, and there is no clock that can tell the
-   * difference between a woman who attended and one who did not.
-   *
-   * Idempotent: the conditional update matches nothing on a second run.
-   */
-  async completeDue(now: Date = new Date()): Promise<number> {
-    const candidates = await this.prisma.orm.public.ClassSessions
-      .where((session) => session.status.in(['OPEN', 'CONFIRMED']))
-      .select('id', 'startsAt', 'durationMinutes')
-      .all();
-
-    const finished = candidates.filter(
-      (session) =>
-        new Date(session.startsAt).getTime() + session.durationMinutes * 60_000 <= now.getTime(),
-    );
-    if (finished.length === 0) return 0;
-
-    const count = await this.prisma.orm.public.ClassSessions
-      .where((session) => session.id.in(finished.map((session) => session.id)))
-      .where((session) => session.status.in(['OPEN', 'CONFIRMED']))
-      .updateAndCount({
-        status: 'COMPLETED',
-        completedAt: asTimestamp<Timestamptz>(now),
-        updatedAt: asTimestamp<Timestamptz>(now),
-      });
-
-    if (count > 0) {
-      this.logger.log(`class-completion: ${count} session(s) closed`);
-    }
-    return count;
   }
 
   /* ------------------------------------------------------------------ */

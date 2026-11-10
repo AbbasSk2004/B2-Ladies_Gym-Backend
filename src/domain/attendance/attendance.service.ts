@@ -612,7 +612,7 @@ export class AttendanceService {
     memberId: string,
   ): Promise<void> {
     const session = await tx.orm.public.ClassSessions
-      .select('id', 'status')
+      .select('id', 'status', 'startsAt', 'durationMinutes')
       .first({ id: classSessionId });
     if (!session) throw errors.notFound('class');
 
@@ -626,6 +626,13 @@ export class AttendanceService {
       throw new AppError(ErrorCode.INVALID_STATE, {
         message: 'That class has not been confirmed yet',
         context: { classSessionId, status: session.status },
+      });
+    }
+    const endsAt = new Date(new Date(session.startsAt).getTime() + session.durationMinutes * 60_000);
+    if (endsAt.getTime() <= Date.now()) {
+      throw new AppError(ErrorCode.INVALID_STATE, {
+        message: 'That class has already ended',
+        context: { classSessionId, endsAt: endsAt.toISOString() },
       });
     }
 

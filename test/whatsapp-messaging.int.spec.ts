@@ -85,8 +85,6 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
       config,
       new AutomationService(prisma, config),
     );
-    // Drive delivery explicitly; Meta is mocked and background signals are tested separately.
-    jest.spyOn(messaging, "signalPending").mockImplementation(() => {});
     const timestamp = asTimestamp<User["updatedAt"]>(new Date());
     const user = await prisma.orm.public.Users.create({
       role: "MEMBER",
@@ -128,15 +126,24 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
         .build(),
     );
   });
-  const enqueue = () =>
-    messaging.enqueue({
-      dedupeKey: `birthday:${memberId}:2026`,
-      memberId,
-      kind: "birthday",
-      recipient: "+96171111111",
-      templateName: "birthday_example",
-      parameters: ["Sarah"],
-    });
+  // Delivery tests start from committed outbox records. Automation tests cover
+  // task materialization and deduplication before this sender takes over.
+  async function persistOutbox(input: {
+    dedupeKey?: string;
+    kind?: "birthday" | "membership-expiry";
+    subscriptionId?: string;
+    expectedExpiry?: string;
+    templateName?: string;
+    parameters?: string[];
+  } = {}) {
+    await prisma.runtime().execute(prisma.raw.sql`
+      INSERT INTO whatsapp_outbox(id,dedupe_key,member_id,subscription_id,kind,recipient,template_name,parameters,expected_expiry)
+      VALUES(${randomUUID()}::uuid,${input.dedupeKey ?? `birthday:${memberId}:2026`},${memberId}::uuid,
+        NULLIF(${input.subscriptionId ?? ""},'')::uuid,${input.kind ?? "birthday"},'+96171111111',
+        ${input.templateName ?? "birthday_example"},${JSON.stringify(input.parameters ?? ["Sarah"])}::jsonb,
+        NULLIF(${input.expectedExpiry ?? ""},'')::timestamptz)
+    `.affectedCount().build());
+  }
   async function status() {
     const [row] = await prisma.runtime().query(
       prisma.raw.sql`
@@ -196,13 +203,27 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     });
     return subscription.id;
   }
-  it("atomically queues one annual birthday and sends it once despite concurrent workers", async () => {
-    const queued = await Promise.all([enqueue(), enqueue()]);
-    expect(queued.filter(Boolean)).toHaveLength(1);
-    await Promise.all([
-      messaging.processPending(now),
-      messaging.processPending(now),
-    ]);
+  it("sends a persisted birthday once despite concurrent workers", async () => {
+    await persistOutbox();
+    let releaseSend!: () => void;
+    let observeSend!: () => void;
+    const sendStarted = new Promise<void>((resolve) => { observeSend = resolve; });
+    const heldSend = new Promise<void>((resolve) => { releaseSend = resolve; });
+    request.mockImplementationOnce(async () => {
+      observeSend();
+      await heldSend;
+      return { messages: [{ id: "wamid.mock-sent" }] };
+    });
+    const firstWorker = messaging.processPending(now);
+    try {
+      await sendStarted;
+      expect(await messaging.processPending(now)).toBe(0);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(await status()).toMatchObject({ status: "SENDING" });
+    } finally {
+      releaseSend();
+      await firstWorker;
+    }
     expect(request).toHaveBeenCalledTimes(1);
     expect(await status()).toMatchObject({
       status: "SENT",
@@ -223,7 +244,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     });
   });
   it("suppresses a queued birthday if consent is withdrawn before sending", async () => {
-    await enqueue();
+    await persistOutbox();
     await prisma
       .runtime()
       .execute(
@@ -244,16 +265,13 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     );
     const input = {
       dedupeKey: `membership-expiry:${subscriptionId}:3-days`,
-      memberId,
       kind: "membership-expiry" as const,
-      recipient: "+96171111111",
       subscriptionId,
       expectedExpiry: "2026-11-20T10:00:00Z",
       templateName: "expiry_example",
       parameters: ["Sarah", "2026-11-20"],
     };
-    expect(await messaging.enqueue(input)).toBe(true);
-    expect(await messaging.enqueue(input)).toBe(false);
+    await persistOutbox(input);
     await messaging.processPending(now);
     expect(await status()).toMatchObject({ status: "SENT" });
     expect(request).toHaveBeenCalledTimes(1);
@@ -278,11 +296,9 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
       "2026-11-20T10:00:00Z",
       "Current",
     );
-    await messaging.enqueue({
+    await persistOutbox({
       dedupeKey: `membership-expiry:${subscriptionId}:3-days`,
-      memberId,
       kind: "membership-expiry",
-      recipient: "+96171111111",
       subscriptionId,
       expectedExpiry: "2026-11-20T10:00:00Z",
       templateName: "expiry_example",
@@ -298,7 +314,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(request).not.toHaveBeenCalled();
   });
   it("suppresses changed recipient even if fresh consent belongs to the new number", async () => {
-    await enqueue();
+    await persistOutbox();
     await prisma
       .runtime()
       .execute(
@@ -320,7 +336,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(await status()).toMatchObject({ status: "SUPPRESSED" });
   });
   it("blocks missing approved templates and expired tokens before submission", async () => {
-    await enqueue();
+    await persistOutbox();
     list.mockResolvedValue([{ ...templates[0], status: "PENDING" }]);
     await messaging.processPending(now);
     expect(await status()).toMatchObject({ status: "BLOCKED" });
@@ -336,7 +352,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(await connection.credentials()).toBeNull();
   });
   it("records ambiguous timeouts without automatic retries", async () => {
-    await enqueue();
+    await persistOutbox();
     request.mockRejectedValue(new WhatsAppGraphError("TRANSPORT", false, true));
     await messaging.processPending(now);
     expect(await status()).toMatchObject({ status: "UNKNOWN" });
@@ -344,7 +360,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
   it("safely retries a definite rate limit and sends on the later attempt", async () => {
-    await enqueue();
+    await persistOutbox();
     request.mockRejectedValueOnce(
       new WhatsAppGraphError("130429", true, false, 60),
     );
@@ -373,7 +389,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
   it("marks an expired in-flight claim unknown instead of sending again", async () => {
-    await enqueue();
+    await persistOutbox();
     await prisma
       .runtime()
       .execute(
@@ -387,7 +403,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(request).not.toHaveBeenCalled();
   });
   it("reconciles signed delivery/read callbacks for an unknown send without regressing later states", async () => {
-    await enqueue();
+    await persistOutbox();
     const queued = await status();
     await prisma
       .runtime()
@@ -420,7 +436,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     expect(request).not.toHaveBeenCalled();
   });
   it("records delivery failure correctly even before any sent status", async () => {
-    await enqueue();
+    await persistOutbox();
     const queued = await status();
     await messaging.applyStatus({
       id: "wamid.failed",
@@ -434,7 +450,7 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     });
   });
   it("keeps local development from sending even if automation flags were supplied", async () => {
-    await enqueue();
+    await persistOutbox();
     config.env = "development";
     expect(await messaging.processPending(now)).toBe(0);
     expect(request).not.toHaveBeenCalled();

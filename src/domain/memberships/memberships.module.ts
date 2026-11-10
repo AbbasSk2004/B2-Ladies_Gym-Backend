@@ -3,8 +3,6 @@ import { CatalogModule } from "../catalog/catalog.module";
 import { MembersModule } from "../members/members.module";
 import { NotificationsModule } from "../notifications/notifications.module";
 import { PaymentsModule } from "../payments/payments.module";
-import { WhatsAppModule } from "../whatsapp/whatsapp.module";
-import { MembershipJobs } from "./membership.jobs";
 import { MembershipsService } from "./memberships.service";
 import { AutomationModule } from '../automation/automation.module';
 import {
@@ -18,11 +16,10 @@ import {
     MembersModule,
     PaymentsModule,
     NotificationsModule,
-    WhatsAppModule,
     AutomationModule,
   ],
   controllers: [MySubscriptionsController, AdminMembershipsController],
-  providers: [MembershipsService, MembershipJobs],
+  providers: [MembershipsService],
   exports: [MembershipsService],
 })
 export class MembershipsModule {}

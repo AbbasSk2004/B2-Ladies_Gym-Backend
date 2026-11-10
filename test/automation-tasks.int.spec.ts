@@ -252,6 +252,33 @@ describe("event-created automation tasks", () => {
     expect(await tasks()).toHaveLength(3);
   });
 
+  it("bootstraps overdue ACTIVE periods and expires them once without a late reminder", async () => {
+    const id = await subscription({ end: "2026-11-08T22:00:00Z" });
+    await pool.query("TRUNCATE automation_tasks");
+    await service.bootstrapMembers(100, null, before);
+    expect((await tasks()).map((task) => task.task_type)).toEqual([
+      "MEMBERSHIP_EXPIRY",
+      "BIRTHDAY",
+    ]);
+    expect(await service.dispatchDue(20, before)).toEqual({
+      claimed: 1,
+      queued: 0,
+      completed: 1,
+    });
+    expect(
+      (await pool.query("SELECT status FROM subscriptions WHERE id=$1", [id]))
+        .rows[0].status,
+    ).toBe("EXPIRED");
+    await service.dispatchDue(20, before);
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS total FROM notifications WHERE type='MEMBERSHIP_EXPIRED'",
+        )
+      ).rows[0].total,
+    ).toBe(1);
+  });
+
   it("does not create a late greeting after 08:00 or reissue a greeting after completed delivery in that year", async () => {
     await refresh(memberId, new Date("2026-11-17T06:00:01Z"));
     expect((await tasks())[0]!.date).toBe("2027-11-17");
@@ -854,8 +881,41 @@ describe("event-created automation tasks", () => {
         .rows[0].status,
     ).toBe("EXPIRED");
     expect(
-      (await pool.query("SELECT count(*)::int AS total FROM notifications"))
+      (
+        await pool.query("SELECT type FROM notifications ORDER BY type")
+      ).rows.map((row) => row.type),
+    ).toEqual(["MEMBERSHIP_EXPIRED", "MEMBERSHIP_EXPIRING"]);
+  });
+
+  it("reuses a persisted legacy reminder for the same period while creating the in-app warning", async () => {
+    const id = await subscription();
+    const outboxId = randomUUID();
+    await pool.query(
+      `INSERT INTO whatsapp_outbox(id,dedupe_key,member_id,subscription_id,kind,recipient,template_name,parameters,expected_expiry)
+       VALUES($1,$2,$3,$4,'membership-expiry',$5,'expiry_test','["Sarah","2026-11-20"]',$6)`,
+      [
+        outboxId,
+        `membership-expiry:${id}:3-days`,
+        memberId,
+        id,
+        phone,
+        "2026-11-20T10:00:00Z",
+      ],
+    );
+    await service.dispatchDue(1, due);
+    expect(
+      (await tasks()).find((task) => task.task_type === "MEMBERSHIP_REMINDER"),
+    ).toMatchObject({ status: "QUEUED", outbox_id: outboxId });
+    expect(
+      (await pool.query("SELECT count(*)::int AS total FROM whatsapp_outbox"))
         .rows[0].total,
+    ).toBe(1);
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS total FROM notifications WHERE type='MEMBERSHIP_EXPIRING'",
+        )
+      ).rows[0].total,
     ).toBe(1);
   });
 
@@ -963,17 +1023,153 @@ describe("event-created automation tasks", () => {
         )
       ).rows[0].total,
     ).toBe(0);
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS total FROM notifications WHERE type='MEMBERSHIP_EXPIRING'",
+        )
+      ).rows[0].total,
+    ).toBe(0);
   });
 
-  it("creates reconciliation without a WhatsApp reminder for an unpaid period and honors cancellation", async () => {
+  it.each(["consent", "phone", "configuration", "template", "unpaid"])(
+    "completes the in-app reminder once without WhatsApp when %s prevents delivery",
+    async (reason) => {
+      if (reason === "consent")
+        await pool.query("UPDATE members SET whatsapp_consent='{}'");
+      if (reason === "phone")
+        await pool.query("UPDATE users SET phone_normalized=NULL");
+      if (reason === "configuration")
+        config.whatsapp.automationsEnabled = false;
+      if (reason === "template")
+        config.whatsapp.membershipExpiryTemplateName = "";
+      const id = await subscription({ paid: reason !== "unpaid" });
+      expect((await tasks()).map((task) => task.task_type)).toEqual([
+        "MEMBERSHIP_REMINDER",
+        "MEMBERSHIP_EXPIRY",
+      ]);
+      expect(await service.dispatchDue(1, due)).toEqual({
+        claimed: 1,
+        queued: 0,
+        completed: 1,
+      });
+      await service.dispatchDue(1, due);
+      expect(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS total FROM notifications WHERE type='MEMBERSHIP_EXPIRING' AND dedupe_key=$1",
+            [id],
+          )
+        ).rows[0].total,
+      ).toBe(1);
+      expect(
+        (await pool.query("SELECT count(*)::int AS total FROM whatsapp_outbox"))
+          .rows[0].total,
+      ).toBe(0);
+    },
+  );
+
+  it("rechecks a confirmed consecutive renewal before creating either reminder channel", async () => {
+    const id = await subscription();
+    const renewalId = randomUUID();
+    await pool.query(
+      `INSERT INTO subscriptions(id,member_id,plan_id,status,starts_at,ends_at,paid_period_starts_at,approved_at)
+        SELECT $1,member_id,$2,'ACTIVE',($3)::timestamptz,($4)::timestamptz,($3)::timestamptz,$5 FROM subscriptions WHERE id=$6`,
+      [
+        renewalId,
+        randomUUID(),
+        "2026-11-20T22:00:00Z",
+        "2026-12-20T22:00:00Z",
+        before,
+        id,
+      ],
+    );
+    await pool.query(
+      "INSERT INTO payments(id,member_id,subscription_id,purpose,status,paid_at) VALUES($1,$2,$3,'MEMBERSHIP','PAID',$4)",
+      [randomUUID(), memberId, renewalId, before],
+    );
+    await service.dispatchDue(1, due);
+    expect(
+      (await tasks()).find((task) => task.task_type === "MEMBERSHIP_REMINDER"),
+    ).toMatchObject({ status: "SUPPRESSED", last_error: "RENEWED_OR_CHANGED" });
+    expect(
+      (await pool.query("SELECT count(*)::int AS total FROM notifications"))
+        .rows[0].total,
+    ).toBe(0);
+    expect(
+      (await pool.query("SELECT count(*)::int AS total FROM whatsapp_outbox"))
+        .rows[0].total,
+    ).toBe(0);
+  });
+
+  it("serializes profile refresh with subscription scheduling without blocking the member foreign key", async () => {
+    const id = await subscription();
+    await pool.query("TRUNCATE automation_tasks");
+    await pool.query("UPDATE members SET birth_date=NULL");
+    let subscriptionLocked!: () => void;
+    let memberLocked!: () => void;
+    const subscriptionReady = new Promise<void>((resolve) => {
+      subscriptionLocked = resolve;
+    });
+    const memberReady = new Promise<void>((resolve) => {
+      memberLocked = resolve;
+    });
+    const internals = service as unknown as {
+      lockMember(tx: TxContext, id: string): Promise<void>;
+    };
+    const original = internals.lockMember.bind(service);
+    jest
+      .spyOn(internals, "lockMember")
+      .mockImplementation(async (tx, member) => {
+        await original(tx, member);
+        memberLocked();
+      });
+    const limitStatement = (tx: TxContext) =>
+      tx.query(
+        prisma.raw
+          .sql`SELECT set_config('statement_timeout','3000',true) AS timeout`
+          .returnsRow({ timeout: "pg/text@1" })
+          .build(),
+      );
+    const scheduling = prisma.runInTransaction(async (tx) => {
+      await limitStatement(tx);
+      await tx.query(
+        prisma.raw
+          .sql`SELECT id FROM subscriptions WHERE id=${id}::uuid FOR UPDATE`
+          .returnsRow({ id: "pg/uuid@1" })
+          .build(),
+      );
+      subscriptionLocked();
+      await memberReady;
+      await service.scheduleMembership(id, tx, before);
+    });
+    await subscriptionReady;
+    const profile = prisma.runInTransaction(async (tx) => {
+      await limitStatement(tx);
+      await service.refreshMember(memberId, tx, before);
+    });
+    await Promise.all([scheduling, profile]);
+    expect((await tasks()).map((task) => task.task_type)).toEqual([
+      "MEMBERSHIP_REMINDER",
+      "MEMBERSHIP_EXPIRY",
+    ]);
+    expect((await tasks()).every((task) => task.status === "PENDING")).toBe(
+      true,
+    );
+  });
+
+  it("creates both membership notification tasks for an unpaid period and honors cancellation", async () => {
     const id = await subscription({ paid: false });
     expect((await tasks()).map((task) => task.task_type)).toEqual([
+      "MEMBERSHIP_REMINDER",
       "MEMBERSHIP_EXPIRY",
     ]);
     await prisma.runInTransaction((tx) =>
       service.cancelMembership(id, tx, before),
     );
-    expect((await tasks())[0]!.status).toBe("CANCELLED");
+    expect((await tasks()).every((task) => task.status === "CANCELLED")).toBe(
+      true,
+    );
   });
 
   it("performs no task query while the activation flag is disabled", async () => {

@@ -170,7 +170,7 @@ export class EnrollmentsService implements OnModuleInit {
    * keyed on the payment, so a replayed announcement delivers one notice.
    */
   onModuleInit(): void {
-    this.paymentEvents.onSettled((event) => this.onPaymentSettled(event));
+    this.paymentEvents.onSettled((event, tx) => this.onPaymentSettled(event, tx));
     this.paymentEvents.onRefunded(async (event, tx) => {
       if (!event.enrollmentId) return;
       const enrollment = await tx.orm.public.ClassEnrollments
@@ -182,22 +182,20 @@ export class EnrollmentsService implements OnModuleInit {
     });
   }
 
-  private async onPaymentSettled(event: PaymentSettledEvent): Promise<void> {
+  private async onPaymentSettled(event: PaymentSettledEvent, tx?: TxContext): Promise<void> {
     if (event.purpose !== 'CLASS' || !event.enrollmentId) return;
 
-    await this.prisma.runInTransaction(async (tx) => {
-      const enrollment = await tx.orm.public.ClassEnrollments
+    const notify = async (transaction: TxContext) => {
+      const enrollment = await transaction.orm.public.ClassEnrollments
         .where((place) => place.id.eq(event.enrollmentId as string))
         .select('memberId', 'sessionId', 'status')
         .include('session', (session) => session.select('title'))
         .first();
 
-      // A place released between the settlement and this announcement is left
-      // alone: the money is on the books and the refund is a desk decision, not
-      // something to paper over by announcing a booking that no longer exists.
+      // Historical repair never announces a cancelled booking.
       if (!enrollment || enrollment.status === 'CANCELLED') return;
 
-      await this.notifications.push(tx, {
+      await this.notifications.push(transaction, {
         memberId: enrollment.memberId,
         type: 'PAYMENT_CONFIRMED',
         dedupeKey: event.paymentId,
@@ -210,7 +208,9 @@ export class EnrollmentsService implements OnModuleInit {
           currency: event.currencyCode,
         },
       });
-    });
+    };
+    if (tx) await notify(tx);
+    else await this.prisma.runInTransaction(notify);
   }
 
   /* ------------------------------------------------------------------ */

@@ -9,8 +9,7 @@ import {
 import {
   isWhatsAppBirthdayEligible,
   isWhatsAppReminderEligible,
-  listWhatsAppBirthdayCandidates,
-  listWhatsAppReminderCandidates,
+  whatsAppBusinessDate,
 } from "../src/domain/memberships/membership-whatsapp";
 import { resetDatabase } from "./helpers/test-app";
 
@@ -24,6 +23,34 @@ describe("WhatsApp automation database eligibility", () => {
   const expiry = "2026-11-20T10:00:00.000Z";
   const timestamp = (value: string | Date) =>
     asTimestamp<TimestamptzString<6>>(new Date(value));
+
+  // These fixture adapters exercise targeted eligibility; no population scan remains.
+  async function birthdayForFixture(database: PrismaService, date: Date) {
+    const candidate = await isWhatsAppBirthdayEligible(
+      database,
+      memberId,
+      whatsAppBusinessDate(date).year,
+      date,
+    );
+    return candidate ? [candidate] : [];
+  }
+
+  async function reminderForFixture(database: PrismaService, date: Date) {
+    const current = await database.orm.public.Subscriptions.select(
+      "endsAt",
+    ).first({ id: currentId });
+    if (!current?.endsAt) return [];
+    const expectedExpiry = new Date(current.endsAt).toISOString();
+    const candidate = await isWhatsAppReminderEligible(
+      database,
+      currentId,
+      expectedExpiry,
+      date,
+    );
+    return candidate
+      ? [{ ...candidate, subscriptionId: currentId, expectedExpiry }]
+      : [];
+  }
 
   beforeAll(async () => {
     prisma = new PrismaService();
@@ -135,13 +162,13 @@ describe("WhatsApp automation database eligibility", () => {
     await prisma.orm.public.Subscriptions.where({ id: currentId }).update({
       status: "EXPIRED",
     });
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([
+    expect(await birthdayForFixture(prisma, now)).toEqual([
       { memberId, firstName: "Sarah", phone: "+96171111111" },
     ]);
     await prisma.orm.public.Members.where({ id: memberId }).update({
       birthDate: null,
     });
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([]);
+    expect(await birthdayForFixture(prisma, now)).toEqual([]);
   });
 
   it("rechecks the birthday date, queued year and consent before delivery", async () => {
@@ -174,60 +201,50 @@ describe("WhatsApp automation database eligibility", () => {
       phoneNormalized: asVarchar<20>("invalid"),
     });
     await consent(true, true, "invalid");
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([]);
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await birthdayForFixture(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
     await prisma.orm.public.Users.where({ id: userId }).update({
       phoneNormalized: asVarchar<20>(""),
     });
     await consent(true, true, "");
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([]);
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await birthdayForFixture(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
   });
 
   it("honors opt-out, phone changes, archival and suspended accounts", async () => {
     await consent(false, false);
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([]);
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await birthdayForFixture(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
     await consent(true, true, "+96172222222");
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
     await consent(true, true);
     await prisma.orm.public.Members.where({ id: memberId }).update({
       archivedAt: timestamp(now),
     });
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
     await prisma.orm.public.Members.where({ id: memberId }).update({
       archivedAt: null,
     });
     await prisma.orm.public.Users.where({ id: userId }).update({
       status: "SUSPENDED",
     });
-    expect(await listWhatsAppBirthdayCandidates(prisma, now)).toEqual([]);
+    expect(await birthdayForFixture(prisma, now)).toEqual([]);
   });
 
   it("selects exactly three Beirut calendar days before expiry and no other date", async () => {
-    const candidates = await listWhatsAppReminderCandidates(prisma, now);
+    const candidates = await reminderForFixture(prisma, now);
     expect(candidates.map((row) => row.subscriptionId)).toEqual([currentId]);
     expect(candidates[0]!.expectedExpiry).toBe(expiry);
     expect(candidates[0]!.expiryDate).toBe("2026-11-20");
     expect(
-      await listWhatsAppReminderCandidates(
-        prisma,
-        new Date("2026-11-16T21:30:00Z"),
-      ),
+      await reminderForFixture(prisma, new Date("2026-11-16T21:30:00Z")),
     ).toEqual([]);
     expect(
-      (
-        await listWhatsAppReminderCandidates(
-          prisma,
-          new Date("2026-11-16T22:30:00Z"),
-        )
-      ).length,
+      (await reminderForFixture(prisma, new Date("2026-11-16T22:30:00Z")))
+        .length,
     ).toBe(1);
     expect(
-      await listWhatsAppReminderCandidates(
-        prisma,
-        new Date("2026-11-18T07:00:00Z"),
-      ),
+      await reminderForFixture(prisma, new Date("2026-11-18T07:00:00Z")),
     ).toEqual([]);
   });
 
@@ -243,7 +260,7 @@ describe("WhatsApp automation database eligibility", () => {
       "2026-12-20T10:00:00Z",
       "PAID",
     );
-    expect(await listWhatsAppReminderCandidates(prisma, now)).toEqual([]);
+    expect(await reminderForFixture(prisma, now)).toEqual([]);
     expect(
       await isWhatsAppReminderEligible(prisma, currentId, expiry, now),
     ).toBeNull();
@@ -332,30 +349,19 @@ describe("WhatsApp automation database eligibility", () => {
       birthDate: "1992-02-29",
     });
     expect(
-      (
-        await listWhatsAppBirthdayCandidates(
-          prisma,
-          new Date("2026-03-01T07:00:00Z"),
-        )
-      ).length,
+      (await birthdayForFixture(prisma, new Date("2026-03-01T07:00:00Z")))
+        .length,
     ).toBe(1);
     expect(
-      await listWhatsAppBirthdayCandidates(
-        prisma,
-        new Date("2028-03-01T07:00:00Z"),
-      ),
+      await birthdayForFixture(prisma, new Date("2028-03-01T07:00:00Z")),
     ).toEqual([]);
     await prisma.orm.public.Subscriptions.where({ id: currentId }).update({
       startsAt: timestamp("2026-09-26T10:00:00Z"),
       endsAt: timestamp("2026-10-26T10:00:00Z"),
     });
     expect(
-      (
-        await listWhatsAppReminderCandidates(
-          prisma,
-          new Date("2026-10-23T07:00:00Z"),
-        )
-      ).length,
+      (await reminderForFixture(prisma, new Date("2026-10-23T07:00:00Z")))
+        .length,
     ).toBe(1);
   });
 });

@@ -7,7 +7,7 @@ import { normalizePhone } from "../../core/util/normalize";
 import {
   hasWhatsAppConsent,
   isBirthdayToday,
-  isWhatsAppReminderEligible,
+  isMembershipReminderEligible,
 } from "../memberships/membership-whatsapp";
 import {
   businessDate,
@@ -165,9 +165,7 @@ export class AutomationService {
     // This is a targeted member lookup on a business change, never a scan of every member.
     const subscriptions = await tx.query(
       this.prisma.raw.sql`
-      SELECT id FROM subscriptions WHERE member_id=${memberId}::uuid AND status='ACTIVE'
-        AND (CASE WHEN paid_period_starts_at IS NOT NULL THEN ends_at
-          ELSE (((ends_at AT TIME ZONE 'Asia/Beirut')::date+1)::timestamp AT TIME ZONE 'Asia/Beirut') END)>${now.toISOString()}::timestamptz ORDER BY id
+      SELECT id FROM subscriptions WHERE member_id=${memberId}::uuid AND status='ACTIVE' ORDER BY id
     `
         .returnsRow({ id: "pg/uuid@1" })
         .build(),
@@ -244,11 +242,9 @@ export class AutomationService {
       Boolean(subscription.paidPeriodStartsAt),
     );
     if (
-      subscription.paid &&
       member?.active &&
-      hasWhatsAppConsent(member.consent, member.phone, "membership-expiry") &&
       Date.parse(reminder.scheduledAt) >= now.getTime() &&
-      (await isWhatsAppReminderEligible(
+      (await isMembershipReminderEligible(
         { raw: this.prisma.raw, runtime: () => tx },
         subscriptionId,
         expectedExpiry,
@@ -343,8 +339,9 @@ export class AutomationService {
     now: Date,
   ): Promise<string> {
     const payload = object(task.payload);
-    // Expiry locks the subscription before the task, matching activation's lock order.
-    if (task.taskType === "MEMBERSHIP_EXPIRY" && task.subscriptionId) {
+    // Membership work locks its period before its task, matching activation.
+    // It must not hold a task lock while waiting for a renewing subscription.
+    if (task.taskType !== "BIRTHDAY" && task.subscriptionId) {
       await tx.query(
         this.prisma.raw
           .sql`SELECT id FROM subscriptions WHERE id=${task.subscriptionId}::uuid FOR UPDATE`
@@ -397,17 +394,18 @@ export class AutomationService {
     const member = await this.member(tx, task.memberId);
     const kind =
       task.taskType === "BIRTHDAY" ? "birthday" : "membership-expiry";
-    if (
-      !this.config.whatsapp.automationsEnabled ||
-      !member?.active ||
-      !member.phone ||
-      !hasWhatsAppConsent(member.consent, member.phone, kind)
-    ) {
+    if (!member?.active) {
       return this.finish(tx, task.id, "SUPPRESSED", "MEMBER_INELIGIBLE", now);
     }
     let parameters: string[];
     let templateName: string;
     if (task.taskType === "BIRTHDAY") {
+      if (
+        !this.config.whatsapp.automationsEnabled ||
+        !member.phone ||
+        !hasWhatsAppConsent(member.consent, member.phone, kind)
+      )
+        return this.finish(tx, task.id, "SUPPRESSED", "MEMBER_INELIGIBLE", now);
       if (
         member.birthDate !== payload.birthDate ||
         !isBirthdayToday(member.birthDate, now)
@@ -450,17 +448,13 @@ export class AutomationService {
     } else {
       if (!task.subscriptionId || typeof payload.expectedExpiry !== "string")
         return this.finish(tx, task.id, "SUPPRESSED", "INVALID_PERIOD", now);
-      const candidate = await isWhatsAppReminderEligible(
+      const candidate = await isMembershipReminderEligible(
         { raw: this.prisma.raw, runtime: () => tx },
         task.subscriptionId,
         payload.expectedExpiry,
         now,
       );
-      if (
-        !candidate ||
-        candidate.memberId !== member.memberId ||
-        candidate.phone !== member.phone
-      ) {
+      if (!candidate || candidate.memberId !== member.memberId) {
         return this.finish(
           tx,
           task.id,
@@ -469,6 +463,24 @@ export class AutomationService {
           now,
         );
       }
+      await tx.execute(
+        this.prisma.raw.sql`
+        INSERT INTO notifications(id,member_id,type,dedupe_key,data)
+        VALUES(${randomUUID()}::uuid,${member.memberId}::uuid,'MEMBERSHIP_EXPIRING',${task.subscriptionId},
+          ${JSON.stringify({ subscriptionId: task.subscriptionId, subject: candidate.subject })}::jsonb)
+        ON CONFLICT(member_id,type,dedupe_key) DO NOTHING
+      `
+          .affectedCount()
+          .build(),
+      );
+      if (
+        !candidate.paid ||
+        !this.config.whatsapp.automationsEnabled ||
+        !member.phone ||
+        !hasWhatsAppConsent(member.consent, member.phone, kind) ||
+        !this.config.whatsapp.membershipExpiryTemplateName
+      )
+        return this.finish(tx, task.id, "COMPLETED", null, now);
       templateName = this.config.whatsapp.membershipExpiryTemplateName;
       parameters = [candidate.firstName, candidate.expiryDate];
     }
@@ -482,14 +494,16 @@ export class AutomationService {
       );
     // Reading an existing outbox does not lock it: delivery callbacks lock outbox
     // before member/task, so an unnecessary upsert update would invert that order.
-    const legacyBirthdayKey =
+    const legacyKey =
       task.taskType === "BIRTHDAY"
         ? `birthday:${member.memberId}:${task.localDate.slice(0, 4)}`
-        : "";
+        : `membership-expiry:${task.subscriptionId}:3-days`;
     let [outbox] = await tx.query(
       this.prisma.raw.sql`
       SELECT o.id FROM whatsapp_outbox o WHERE o.dedupe_key=${task.idempotencyKey}
-        OR (o.dedupe_key=${legacyBirthdayKey} AND NOT EXISTS(SELECT 1 FROM automation_tasks t WHERE t.outbox_id=o.id))
+        OR (o.dedupe_key=${legacyKey}
+          AND (${task.taskType === "BIRTHDAY"} OR o.expected_expiry=NULLIF(${typeof payload.expectedExpiry === "string" ? payload.expectedExpiry : ""},'')::timestamptz)
+          AND NOT EXISTS(SELECT 1 FROM automation_tasks t WHERE t.outbox_id=o.id))
       ORDER BY (o.dedupe_key=${task.idempotencyKey}) DESC LIMIT 1
     `
         .returnsRow({ id: "pg/uuid@1" })
@@ -536,9 +550,9 @@ export class AutomationService {
     if (!this.enabled) return;
     const [linked] = await tx.query(
       this.prisma.raw.sql`
-      SELECT member_id AS "memberId" FROM automation_tasks WHERE outbox_id=${outboxId}::uuid AND status IN('QUEUED','CANCELLED','FAILED','SUPPRESSED')
+      SELECT member_id AS "memberId",task_type AS "taskType" FROM automation_tasks WHERE outbox_id=${outboxId}::uuid AND status IN('QUEUED','CANCELLED','FAILED','SUPPRESSED')
     `
-        .returnsRow({ memberId: "pg/uuid@1" })
+        .returnsRow({ memberId: "pg/uuid@1", taskType: "pg/text@1" })
         .build(),
     );
     if (!linked) {
@@ -555,7 +569,10 @@ export class AutomationService {
       if (legacy) await this.refreshMember(legacy.memberId, tx, now);
       return;
     }
-    await this.lockMember(tx, linked.memberId);
+    // Only birthday recurrence needs member serialization. Membership processing
+    // owns its subscription before its task and must not then acquire the member.
+    if (linked.taskType === "BIRTHDAY")
+      await this.lockMember(tx, linked.memberId);
     const [task] = await tx.query(
       this.prisma.raw.sql`
       SELECT t.id,t.idempotency_key AS "idempotencyKey",t.task_type AS "taskType",t.member_id AS "memberId",
@@ -662,7 +679,7 @@ export class AutomationService {
   private async lockMember(tx: TxContext, memberId: string): Promise<void> {
     await tx.query(
       this.prisma.raw
-        .sql`SELECT id FROM members WHERE id=${memberId}::uuid FOR UPDATE`
+        .sql`SELECT id FROM members WHERE id=${memberId}::uuid FOR NO KEY UPDATE`
         .returnsRow({ id: "pg/uuid@1" })
         .build(),
     );

@@ -29,6 +29,7 @@ import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
 import { PaginationQuery } from "../../core/http/pagination";
 import { AutomationService } from "../automation/automation.service";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
+import { WhatsAppInboxService } from "./whatsapp-inbox.service";
 
 class CompleteSignupDto {
   @IsUUID() attemptId!: string;
@@ -50,6 +51,10 @@ class BootstrapDto {
   @IsOptional() @IsInt() @Min(1) @Max(100) limit?: number;
   @IsOptional() @IsUUID() afterId?: string;
 }
+class ProcessEventsDto {
+  @IsOptional() @IsInt() @Min(1) @Max(50) inboxLimit?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(20) outboxLimit?: number;
+}
 
 /** Existing admin audience, role and browser CSRF guards apply to every action. */
 @Controller("admin/whatsapp")
@@ -61,6 +66,7 @@ export class WhatsAppAdminController {
     private readonly conversations: WhatsAppConversationsService,
     private readonly tasks: AutomationService,
     private readonly messages: WhatsAppMessagingService,
+    private readonly inbox: WhatsAppInboxService,
   ) {}
 
   @Get("conversations")
@@ -130,5 +136,21 @@ export class WhatsAppAdminController {
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
   bootstrap(@Body() input: BootstrapDto) {
     return this.tasks.bootstrapMembers(input.limit, input.afterId);
+  }
+
+  /** Explicit recovery for interrupted/retryable work while scheduling is deferred. */
+  @Post("events/process")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  async processEvents(@Body() input: ProcessEventsDto) {
+    await this.inbox.processPending({
+      maxEvents: input.inboxLimit ?? 20,
+      deadlineAt: Date.now() + 15_000,
+    });
+    const outboxProcessed = await this.messages.processPending(new Date(), {
+      limit: input.outboxLimit ?? 3,
+      deadlineAt: Date.now() + 15_000,
+    });
+    return { outboxProcessed };
   }
 }
