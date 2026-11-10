@@ -1,14 +1,49 @@
 import request from 'supertest';
 import { randomUUID } from 'node:crypto';
+import { jest } from '@jest/globals';
+import { Temporal } from 'temporal-polyfill';
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { and } from '@prisma/orm-postgres/orm-client';
 import { hashPassword } from '../src/core/auth/password';
 import { asTimestamp, asVarchar, type JsonValue } from '../src/core/prisma/types';
 import { MembershipsService } from '../src/domain/memberships/memberships.service';
 import { ClassPricingService } from '../src/domain/classes/class-pricing.service';
+import { activationPeriod, isSubscriptionUsable } from '../src/domain/memberships/subscription-period';
+import { GYM_TIME_ZONE } from '../src/core/util/dates';
 import { CSRF_HEADERS, createTestApp, resetDatabase, type TestContext } from './helpers/test-app';
 
 const API = '/api/v1';
+// This purchase crosses Beirut's autumn DST change before its expiration date.
+const PURCHASE_TIME = new Date('2026-10-10T14:00:00.000Z');
+const DAY = 86_400_000;
+
+function beirutDate(instant: Date | string): string {
+  return Temporal.Instant.from(new Date(instant).toISOString())
+    .toZonedDateTimeISO(GYM_TIME_ZONE).toPlainDate().toString();
+}
+
+function midnightAfter(expiresOn: string): Date {
+  return new Date(Temporal.PlainDate.from(expiresOn).add({ days: 1 })
+    .toZonedDateTime({ timeZone: GYM_TIME_ZONE, plainTime: { hour: 0 } }).toInstant().toString());
+}
+
+type StoredPeriod = {
+  status: string; startsAt: string | null; endsAt: string | null;
+  paidPeriodStartsAt: string | null; durationDaysAtPurchase: number;
+};
+
+function expectExpiration(period: StoredPeriod, expiresOn: string) {
+  const boundary = midnightAfter(expiresOn);
+  expect(new Date(period.endsAt!).toISOString()).toBe(boundary.toISOString());
+  expect(beirutDate(new Date(boundary.getTime() - 1))).toBe(expiresOn);
+  expect(isSubscriptionUsable(period, new Date(boundary.getTime() - 1))).toBe(true);
+  expect(isSubscriptionUsable(period, boundary)).toBe(false);
+}
+
+function calendarExtension(period: StoredPeriod, fromDate: string): number {
+  const expiresOn = beirutDate(new Date(Date.parse(period.endsAt!) - 1));
+  return Temporal.PlainDate.from(expiresOn).since(fromDate).days;
+}
 
 describe('memberships (integration)', () => {
   let ctx: TestContext;
@@ -28,7 +63,20 @@ describe('memberships (integration)', () => {
     await ctx.close();
   });
 
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   beforeEach(async () => {
+    // Freeze only Date: real PostgreSQL/HTTP/timer callbacks must keep running.
+    jest.useFakeTimers({
+      now: PURCHASE_TIME,
+      doNotFake: [
+        'hrtime', 'nextTick', 'performance', 'queueMicrotask',
+        'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback',
+        'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout',
+      ],
+    });
     await resetDatabase(ctx.prisma);
 
     const plan = await ctx.prisma.orm.public.MembershipPlans.create({
@@ -124,6 +172,16 @@ describe('memberships (integration)', () => {
     });
   }
 
+  function expectImmediatePeriod(period: StoredPeriod) {
+    expect(new Date(period.startsAt!)).toEqual(PURCHASE_TIME);
+    expect(new Date(period.paidPeriodStartsAt!)).toEqual(PURCHASE_TIME);
+    expect(beirutDate(period.startsAt!)).toBe('2026-10-10');
+    expect(period.durationDaysAtPurchase).toBe(PLAN_DAYS);
+    expect(calendarExtension(period, beirutDate(period.paidPeriodStartsAt!))).toBe(PLAN_DAYS);
+    expectExpiration(period, '2026-11-09');
+    expect(new Date(period.endsAt!).toISOString()).toBe('2026-11-09T22:00:00.000Z');
+  }
+
   /* ================================================================== */
   /* Historical snapshots                                                */
   /* ================================================================== */
@@ -188,10 +246,8 @@ describe('memberships (integration)', () => {
       expect(activated).not.toBeNull();
 
       expect(activated!.status).toBe('ACTIVE');
-      const days =
-        (new Date(activated!.endsAt!).getTime() - new Date(activated!.startsAt!).getTime()) / 86_400_000;
-      // 30 from the snapshot — not 45 from the edited plan.
-      expect(days).toBe(PLAN_DAYS);
+      // The snapshot adds 30 calendar dates, with the entire final date included.
+      expectImmediatePeriod(activated!);
     });
 
     it('keeps the entitlement snapshot even after the plan entitlement changes', async () => {
@@ -253,10 +309,11 @@ describe('memberships (integration)', () => {
         .set('Cookie', adminCookies)
         .expect(204);
 
-      const fiveDaysLeft = new Date(Date.now() + 5 * 86_400_000);
+      const oldPeriod = activationPeriod(new Date(PURCHASE_TIME.getTime() - 25 * DAY), PLAN_DAYS, null, null);
       await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
-        startsAt: asTimestamp<TimestamptzString<6>>(new Date(fiveDaysLeft.getTime() - PLAN_DAYS * 86_400_000)),
-        endsAt: asTimestamp<TimestamptzString<6>>(fiveDaysLeft),
+        startsAt: asTimestamp<TimestamptzString<6>>(oldPeriod.startsAt),
+        endsAt: asTimestamp<TimestamptzString<6>>(oldPeriod.endsAt),
+        paidPeriodStartsAt: asTimestamp<TimestamptzString<6>>(oldPeriod.paidPeriodStartsAt),
       });
       const firstActive = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
       expect(firstActive).not.toBeNull();
@@ -287,7 +344,9 @@ describe('memberships (integration)', () => {
 
       // The replacement carries current access; the purchased days extend the end.
       expect(new Date(renewalActive!.startsAt!).getTime()).toBe(new Date(firstActive!.startsAt!).getTime());
-      expect(new Date(renewalActive!.endsAt!).getTime()).toBe(new Date(firstActive!.endsAt!).getTime() + PLAN_DAYS * 86_400_000);
+      expect(new Date(renewalActive!.paidPeriodStartsAt!)).toEqual(oldPeriod.endsAt);
+      expectExpiration(renewalActive!, '2026-11-14');
+      expect(calendarExtension(renewalActive!, beirutDate(new Date(oldPeriod.endsAt.getTime() - 1)))).toBe(PLAN_DAYS);
       // ...and the previous one is no longer ACTIVE, so the partial unique
       // index holds and the member never has two live memberships.
       expect(firstAfter!.status).toBe('EXPIRED');
@@ -311,6 +370,18 @@ describe('memberships (integration)', () => {
       expect(currentAfterReplay!.startsAt).toBe(renewalActive!.startsAt);
       expect(currentAfterReplay!.endsAt).toBe(renewalActive!.endsAt);
       expect(oldAfterReplay!.status).toBe('EXPIRED');
+
+      // Another early renewal adds exactly the purchased calendar dates again.
+      // It must not add an extra expiration day on each replacement.
+      const third = await requestMembership(member.cookies).expect(201);
+      await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${third.body.id}/approve`)
+        .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
+      const thirdActive = await ctx.prisma.orm.public.Subscriptions.first({ id: third.body.id });
+      expect(thirdActive!.durationDaysAtPurchase).toBe(PLAN_DAYS);
+      expect(new Date(thirdActive!.startsAt!)).toEqual(oldPeriod.startsAt);
+      expect(new Date(thirdActive!.paidPeriodStartsAt!)).toEqual(new Date(renewalActive!.endsAt!));
+      expectExpiration(thirdActive!, '2026-12-14');
+      expect(calendarExtension(thirdActive!, beirutDate(new Date(oldPeriod.endsAt.getTime() - 1)))).toBe(2 * PLAN_DAYS);
     });
 
     it.each(['ADMIN', 'MEMBER'] as const)('schedules a different plan through %s and keeps the current plan usable', async (audience) => {
@@ -334,7 +405,10 @@ describe('memberships (integration)', () => {
       expect(previous!.endsAt).toBe(firstActive!.endsAt);
       expect(scheduled!.status).toBe('ACTIVE');
       expect(new Date(scheduled!.startsAt!).getTime()).toBe(new Date(previous!.endsAt!).getTime());
-      expect(new Date(scheduled!.endsAt!).getTime() - new Date(scheduled!.startsAt!).getTime()).toBe(PLAN_DAYS * 86_400_000);
+      expect(new Date(scheduled!.paidPeriodStartsAt!)).toEqual(new Date(scheduled!.startsAt!));
+      expect(scheduled!.durationDaysAtPurchase).toBe(PLAN_DAYS);
+      expectExpiration(scheduled!, '2026-12-09');
+      expect(calendarExtension(scheduled!, beirutDate(new Date(Date.parse(previous!.endsAt!) - 1)))).toBe(PLAN_DAYS);
       expect((await memberships.currentForMember(member.memberId))!.id).toBe(previous!.id);
       const pricing = ctx.app.get(ClassPricingService);
       expect((await pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' })).access.mode).toBe('INCLUDED');
@@ -348,10 +422,16 @@ describe('memberships (integration)', () => {
         .set(CSRF_HEADERS).set('Cookie', adminCookies).send({}).expect(200);
       expect(await memberships.expireDue()).toBe(0);
 
-      // Advance the stored boundary to today: access switches without needing a job to activate it.
-      const boundary = new Date(Date.now() - 1000);
-      await ctx.prisma.orm.public.Subscriptions.where({ id: previous!.id }).update({ endsAt: asTimestamp<TimestamptzString<6>>(boundary) });
-      await ctx.prisma.orm.public.Subscriptions.where({ id: scheduled!.id }).update({ startsAt: asTimestamp<TimestamptzString<6>>(boundary) });
+      // Advance to the actual exclusive boundary without modifying either paid cycle.
+      const boundary = new Date(previous!.endsAt!);
+      jest.setSystemTime(new Date(boundary.getTime() - 1));
+      expect((await memberships.currentForMember(member.memberId))!.id).toBe(previous!.id);
+      expect(await memberships.expireDue()).toBe(0);
+      jest.setSystemTime(boundary);
+      // The previous admin session has naturally expired during this month.
+      const login = await request(ctx.app.getHttpServer()).post(`${API}/admin/auth/login`)
+        .set(CSRF_HEADERS).send({ email: 'admin@test.example', password: 'AdminPass!2345678' }).expect(200);
+      adminCookies = login.headers['set-cookie'] as unknown as string[];
       expect((await memberships.currentForMember(member.memberId))!.id).toBe(scheduled!.id);
       expect((await pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' })).access.mode).toBe('NONE');
       await checkIn(previous!.id).expect(409);
@@ -360,16 +440,21 @@ describe('memberships (integration)', () => {
       expect((await ctx.prisma.orm.public.Subscriptions.first({ id: scheduled!.id }))!.status).toBe('ACTIVE');
     });
 
-    it('preserves the current class allowance on early renewal and resets it at the paid-cycle boundary', async () => {
+    it.each([false, true])('preserves the current class allowance on early renewal and resets it at the paid-cycle boundary (legacy: %s)', async (legacy) => {
       const member = await signUpMember('+96171111890');
       await ctx.prisma.orm.public.MembershipPlans.where({ id: planId }).update({ includedPerCycle: 1 });
       const first = await requestMembership(member.cookies).expect(201);
       await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
       const now = Date.now();
+      const oldPeriod = activationPeriod(new Date(now - 25 * DAY), PLAN_DAYS, null, null);
+      // A real legacy row keeps a time-of-day end and a null paid snapshot.
+      // Its next Beirut midnight must still link to the new renewal's cycle.
+      const storedEnd = legacy ? new Date('2026-10-15T14:00:00.000Z') : oldPeriod.endsAt;
       await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
-        startsAt: asTimestamp<TimestamptzString<6>>(new Date(now - 25 * 86_400_000)),
-        endsAt: asTimestamp<TimestamptzString<6>>(new Date(now + 5 * 86_400_000)),
+        startsAt: asTimestamp<TimestamptzString<6>>(oldPeriod.startsAt),
+        endsAt: asTimestamp<TimestamptzString<6>>(storedEnd),
+        paidPeriodStartsAt: legacy ? null : asTimestamp<TimestamptzString<6>>(oldPeriod.paidPeriodStartsAt),
       });
       const session = await ctx.prisma.orm.public.ClassSessions.create({
         title: { en: 'Pilates', ar: 'بيلاتس' }, description: { en: '', ar: '' }, coachLabel: { en: 'Coach', ar: 'مدربة' },
@@ -389,12 +474,15 @@ describe('memberships (integration)', () => {
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
       const pricing = ctx.app.get(ClassPricingService);
       const resolve = () => pricing.resolveForMember(ctx.prisma, member.memberId, { priceMinor: 1500n, currencyCode: 'USD' });
+      const beforeBoundary = await resolve();
+      expect(beforeBoundary.access.remaining).toBe(0);
+      expect(beforeBoundary.coveredByPlan).toBe(false);
+      const renewed = await ctx.prisma.orm.public.Subscriptions.first({ id: renewal.body.id });
+      expect(renewed!.entitlementSnapshot).toMatchObject({ includedPerCycle: 2 });
+      expect(new Date(renewed!.paidPeriodStartsAt!)).toEqual(oldPeriod.endsAt);
+      jest.setSystemTime(new Date(oldPeriod.endsAt.getTime() - 1));
       expect((await resolve()).access.remaining).toBe(0);
-      const boundary = new Date(Date.now() - 1000);
-      await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({ endsAt: asTimestamp<TimestamptzString<6>>(boundary) });
-      await ctx.prisma.orm.public.Subscriptions.where({ id: renewal.body.id }).update({
-        endsAt: asTimestamp<TimestamptzString<6>>(new Date(boundary.getTime() + PLAN_DAYS * 86_400_000)),
-      });
+      jest.setSystemTime(oldPeriod.endsAt);
       const nextCycle = await resolve();
       expect(nextCycle.access.remaining).toBe(2);
       expect(nextCycle.coveredByPlan).toBe(true);
@@ -428,13 +516,10 @@ describe('memberships (integration)', () => {
         .set(CSRF_HEADERS).set('Cookie', member.cookies)
         .send({ planId, method: 'CASH', startTiming: 'AFTER_CURRENT' }).expect(201);
       expect(created.body.startsAt).toBeNull();
-      const beforeApproval = Date.now();
       await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${created.body.id}/approve`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
       const active = await ctx.prisma.orm.public.Subscriptions.first({ id: created.body.id });
-      expect(new Date(active!.startsAt!).getTime()).toBeGreaterThanOrEqual(beforeApproval);
-      expect(new Date(active!.startsAt!).getTime()).toBeLessThanOrEqual(Date.now());
-      expect(new Date(active!.endsAt!).getTime() - new Date(active!.startsAt!).getTime()).toBe(PLAN_DAYS * 86_400_000);
+      expectImmediatePeriod(active!);
     });
 
     it('starts a fresh period after an expired subscription and preserves its history', async () => {
@@ -442,27 +527,25 @@ describe('memberships (integration)', () => {
       const first = await requestMembership(member.cookies);
       await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${first.body.id}/approve`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
-      const oldEnd = new Date(Date.now() - 86_400_000);
+      const oldEnd = midnightAfter('2026-10-09');
+      const oldStart = new Date(PURCHASE_TIME.getTime() - 31 * DAY);
       await ctx.prisma.orm.public.Subscriptions.where({ id: first.body.id }).update({
         status: 'EXPIRED',
-        startsAt: asTimestamp<TimestamptzString<6>>(new Date(oldEnd.getTime() - PLAN_DAYS * 86_400_000)),
+        startsAt: asTimestamp<TimestamptzString<6>>(oldStart),
         endsAt: asTimestamp<TimestamptzString<6>>(oldEnd),
+        paidPeriodStartsAt: asTimestamp<TimestamptzString<6>>(oldStart),
       });
 
       const next = await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies)
         .send({ memberId: member.memberId, planId, method: 'CASH' }).expect(201);
       expect(next.body.isRenewal).toBe(false);
-      const beforeApproval = Date.now();
       await request(ctx.app.getHttpServer()).post(`${API}/admin/subscriptions/${next.body.id}/approve`)
         .set(CSRF_HEADERS).set('Cookie', adminCookies).expect(204);
       const current = await ctx.prisma.orm.public.Subscriptions.first({ id: next.body.id });
       const previous = await ctx.prisma.orm.public.Subscriptions.first({ id: first.body.id });
       expect(current!.status).toBe('ACTIVE');
-      expect(new Date(current!.startsAt!).getTime()).toBeGreaterThanOrEqual(beforeApproval);
-      expect(new Date(current!.startsAt!).getTime()).toBeLessThanOrEqual(Date.now());
-      expect(new Date(current!.endsAt!).getTime() - new Date(current!.startsAt!).getTime())
-        .toBe(PLAN_DAYS * 86_400_000);
+      expectImmediatePeriod(current!);
       expect(previous!.status).toBe('EXPIRED');
       expect(new Date(previous!.endsAt!).getTime()).toBe(oldEnd.getTime());
     });
@@ -542,15 +625,23 @@ describe('memberships (integration)', () => {
   /* ================================================================== */
 
   describe('expiry job', () => {
-    async function makeActiveMembership(phone: string, endsAt: Date) {
+    async function makeActiveMembership(phone: string, expiresOn: string, normalized = false) {
       const member = await signUpMember(phone);
       const created = await requestMembership(member.cookies);
       const subscriptionId = created.body.id as string;
+      const expiration = Temporal.PlainDate.from(expiresOn);
+      const start = new Date(expiration.subtract({ days: PLAN_DAYS })
+        .toZonedDateTime({ timeZone: GYM_TIME_ZONE, plainTime: { hour: 12 } }).toInstant().toString());
+      // A null snapshot preserves a legacy inclusive expiration date, even if
+      // its old time of day has passed. New rows store the exclusive midnight.
+      const end = normalized ? midnightAfter(expiresOn) : new Date(expiration
+        .toZonedDateTime({ timeZone: GYM_TIME_ZONE, plainTime: { hour: 12 } }).toInstant().toString());
 
       await ctx.prisma.orm.public.Subscriptions.where({ id: subscriptionId }).update({
         status: 'ACTIVE',
-        startsAt: asTimestamp<TimestamptzString<6>>(new Date(endsAt.getTime() - 30 * 86_400_000)),
-        endsAt: asTimestamp<TimestamptzString<6>>(endsAt),
+        startsAt: asTimestamp<TimestamptzString<6>>(start),
+        endsAt: asTimestamp<TimestamptzString<6>>(end),
+        paidPeriodStartsAt: normalized ? asTimestamp<TimestamptzString<6>>(start) : null,
       });
       return { ...member, subscriptionId };
     }
@@ -558,7 +649,7 @@ describe('memberships (integration)', () => {
     it('lapses a membership whose period has ended', async () => {
       const { subscriptionId } = await makeActiveMembership(
         '+96171111131',
-        new Date(Date.now() - 60_000),
+        '2026-10-09',
       );
 
       const affected = await memberships.expireDue();
@@ -569,14 +660,17 @@ describe('memberships (integration)', () => {
       expect(after!.status).toBe('EXPIRED');
     });
 
-    it('leaves a membership that has not ended alone', async () => {
-      await makeActiveMembership('+96171111132', new Date(Date.now() + 86_400_000));
+    it('leaves a membership valid throughout its legacy expiration date', async () => {
+      const { subscriptionId } = await makeActiveMembership('+96171111132', '2026-10-10');
+      const stored = await ctx.prisma.orm.public.Subscriptions.first({ id: subscriptionId });
+      expect(new Date(stored!.endsAt!).getTime()).toBeLessThan(Date.now());
+      expect(isSubscriptionUsable(stored!)).toBe(true);
 
       expect(await memberships.expireDue()).toBe(0);
     });
 
     it('is idempotent — a second run changes nothing', async () => {
-      await makeActiveMembership('+96171111133', new Date(Date.now() - 60_000));
+      await makeActiveMembership('+96171111133', '2026-10-09');
 
       expect(await memberships.expireDue()).toBe(1);
       expect(await memberships.expireDue()).toBe(0);
@@ -585,7 +679,7 @@ describe('memberships (integration)', () => {
     it('emits exactly one expiry notification however many times it runs', async () => {
       const { memberId } = await makeActiveMembership(
         '+96171111134',
-        new Date(Date.now() - 60_000),
+        '2026-10-09',
       );
 
       await memberships.expireDue();
@@ -598,28 +692,44 @@ describe('memberships (integration)', () => {
       expect(notifications).toBe(1);
     });
 
-    it('reports a lapsed membership as lapsed even before the job runs', async () => {
-      const { cookies } = await makeActiveMembership(
+    it.each([false, true])('reports lapse exactly at Beirut midnight before the job runs (paid snapshot: %s)', async (normalized) => {
+      const { cookies, subscriptionId } = await makeActiveMembership(
         '+96171111135',
-        new Date(Date.now() - 60_000),
+        '2026-10-10',
+        normalized,
       );
+      const boundary = midnightAfter('2026-10-10');
+      const current = () => request(ctx.app.getHttpServer())
+        .get(`${API}/me/subscriptions/current`).set('Cookie', cookies).expect(200);
+
+      const duringFinalDate = await current();
+      expect(duringFinalDate.body.expiresOn).toBe('2026-10-10');
+      expect(duringFinalDate.body.endsAt).toBe(boundary.toISOString());
+      expect(duringFinalDate.body.isLapsed).toBe(false);
+      expect(await memberships.expireDue()).toBe(0);
+
+      jest.setSystemTime(new Date(boundary.getTime() - 1));
+      expect((await current()).body.isLapsed).toBe(false);
+      expect(await memberships.expireDue()).toBe(0);
 
       // The job has NOT run. The stored status still says ACTIVE.
-      const response = await request(ctx.app.getHttpServer())
-        .get(`${API}/me/subscriptions/current`)
-        .set('Cookie', cookies);
+      jest.setSystemTime(boundary);
+      const response = await current();
 
-      expect(response.status).toBe(200);
       expect(response.body.status).toBe('ACTIVE');
       // ...but the derived flag tells the truth, so the UI cannot mislead.
       expect(response.body.isLapsed).toBe(true);
-      expect(response.body.daysRemaining).toBeLessThanOrEqual(0);
+      expect(response.body.daysRemaining).toBe(0);
+      const stored = await ctx.prisma.orm.public.Subscriptions.first({ id: subscriptionId });
+      expect(isSubscriptionUsable(stored!, boundary)).toBe(false);
+      expect(await memberships.expireDue()).toBe(1);
+      expect(await memberships.expireDue()).toBe(0);
     });
 
     it('warns a member whose membership is about to end', async () => {
       const { memberId } = await makeActiveMembership(
         '+96171111136',
-        new Date(Date.now() + 2 * 86_400_000),
+        '2026-10-12',
       );
 
       expect(await memberships.remindExpiring()).toBe(1);

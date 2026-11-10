@@ -14,10 +14,19 @@ async function directory(t) {
   return dir;
 }
 
-function dumpRunner(calls = [], { empty = false, unreadable = false } = {}) {
+function dumpRunner(calls = [], {
+  empty = false,
+  unreadable = false,
+  clientVersion = 'pg_dump (PostgreSQL) 17.11\n',
+  serverVersion = '17.11\n',
+} = {}) {
   return async (binary, args, env) => {
     calls.push({ binary, args, env });
-    if (args[0] === '--version') return 'pg_dump (PostgreSQL) 18.0\n';
+    if (args[0] === '--version') return clientVersion;
+    if (args[0] === '-XAt') {
+      assert.deepEqual(args, ['-XAt', '--set=ON_ERROR_STOP=1', '-c', 'SHOW server_version']);
+      return serverVersion;
+    }
     if (args[0] === '--format=custom') {
       await writeFile(args.find((arg) => arg.startsWith('--file=')).slice(7), empty ? '' : archiveBytes);
       return '';
@@ -59,6 +68,8 @@ test('unique custom dumps and manifests validate without deleting existing backu
   assert.equal(await readFile(path.join(dir, 'preserved.dump'), 'utf8'), 'existing backup');
   assert.equal(first.metadata.sha256, await hashFile(first.file));
   assert.equal(first.metadata.bytes, archiveBytes.length);
+  assert.equal(first.metadata.postgresVersion, '17.11');
+  assert.equal(first.metadata.pgDumpVersion, 'pg_dump (PostgreSQL) 17.11');
   assert.equal(JSON.parse(await readFile(`${first.file}.manifest.json`)).format, 'postgresql-custom');
   for (const { args, env } of calls) {
     assert.ok(args.every((arg) => !arg.includes('postgresql:') && !arg.includes('secret')));
@@ -69,6 +80,23 @@ test('unique custom dumps and manifests validate without deleting existing backu
   await writeFile(`${first.file}.sha256`, `${first.metadata.sha256}  fixture.dump\ncreated_at=old\nsize=42\n`);
   assert.equal((await validateBackup(first.file, { run: dumpRunner() })).sha256, first.metadata.sha256);
 });
+
+for (const [name, versions] of [
+  ['PostgreSQL 18 server with 17 client', { serverVersion: '18.0\n' }],
+  ['PostgreSQL 17 server with 18 client', { clientVersion: 'pg_dump (PostgreSQL) 18.0\n' }],
+  ['PostgreSQL 18 server and client', { serverVersion: '18.0\n', clientVersion: 'pg_dump (PostgreSQL) 18.0\n' }],
+]) {
+  test(`backup refuses ${name} before dumping or creating files`, async (t) => {
+    const dir = path.join(await directory(t), 'not-created');
+    const calls = [];
+    await assert.rejects(createBackup({ connection: local, directory: dir, run: dumpRunner(calls, versions) }), /matching PostgreSQL 17/);
+    assert.deepEqual(calls.map(({ args }) => args), [
+      ['--version'],
+      ['-XAt', '--set=ON_ERROR_STOP=1', '-c', 'SHOW server_version'],
+    ]);
+    await assert.rejects(readdir(dir), { code: 'ENOENT' });
+  });
+}
 
 test('empty or unreadable dump fails and removes partial files', async (t) => {
   for (const mode of [{ empty: true }, { unreadable: true }]) {

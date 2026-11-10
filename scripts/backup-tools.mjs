@@ -53,6 +53,9 @@ export async function createBackup({ connection, directory, env = process.env, r
   const pgDump = env.PG_DUMP_BIN || 'pg_dump';
   const pgRestore = env.PG_RESTORE_BIN || 'pg_restore';
   const version = (await run(pgDump, ['--version'], pgEnv)).trim();
+  const postgresVersion = (await run(env.PSQL_BIN || 'psql', ['-XAt', '--set=ON_ERROR_STOP=1', '-c', 'SHOW server_version'], pgEnv)).trim();
+  const clientMajor = version.match(/PostgreSQL\) (\d+)/)?.[1];
+  if (clientMajor !== '17' || postgresVersion.split('.')[0] !== clientMajor) throw new Error('Backup requires matching PostgreSQL 17 server and client tools.');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const name = `ladies_gym_${now.toISOString().replace(/[-:.]/g, '')}_${randomUUID()}.dump`;
   const file = path.resolve(directory, name);
@@ -65,7 +68,7 @@ export async function createBackup({ connection, directory, env = process.env, r
     await run(pgRestore, ['--list', partial], pgEnv);
     await rename(partial, file);
     const metadata = { format: 'postgresql-custom', createdAt: now.toISOString(), bytes: (await stat(file)).size,
-      sha256: await hashFile(file), pgDumpVersion: version, application: 'b2-ladies-gym' };
+      sha256: await hashFile(file), pgDumpVersion: version, postgresVersion, application: 'b2-ladies-gym' };
     await writeFile(`${file}.sha256`, `${metadata.sha256}  ${name}\n`, { flag: 'wx', mode: 0o600 });
     await writeFile(`${file}.manifest.json`, `${JSON.stringify(metadata, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
     return { file, metadata };

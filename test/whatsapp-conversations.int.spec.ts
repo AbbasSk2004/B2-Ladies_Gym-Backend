@@ -13,6 +13,19 @@ import {
   type TestContext,
 } from "./helpers/test-app";
 
+const acceptedDrains: Promise<unknown>[] = [];
+jest.unstable_mockModule("@prisma/compute", () => ({
+  waitUntil: (promise: Promise<unknown>) => {
+    acceptedDrains.push(promise);
+  },
+}));
+
+async function settleAcceptedDrains(): Promise<void> {
+  while (acceptedDrains.length > 0) {
+    await Promise.all(acceptedDrains.splice(0));
+  }
+}
+
 const WABA = "12345678901";
 const NUMBER = "12345678902";
 const CONTACT = "96171111111";
@@ -59,6 +72,7 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
     connection = ctx.app.get(WhatsAppConnectionService);
   });
   beforeEach(async () => {
+    await settleAcceptedDrains();
     jest.restoreAllMocks();
     await resetDatabase(ctx.prisma);
     await ctx.prisma.orm.public.WhatsAppConnections.create({
@@ -72,11 +86,15 @@ describe("Protected Coexistence conversation read model on PostgreSQL", () => {
     });
   });
   afterAll(async () => {
+    await settleAcceptedDrains();
     jest.restoreAllMocks();
     await ctx?.close();
   });
   async function deliver(changes: Record<string, unknown>[], waba = WABA) {
     await inbox.accept(normalizeWhatsAppEvents(envelope(changes, waba)));
+    // A manual drain skips rows already claimed by acceptance's asynchronous
+    // worker. Wait for that registered work before draining any remaining rows.
+    await settleAcceptedDrains();
     await inbox.processPending();
   }
   const history = () => conversations.messages(CONTACT, { pageSize: 50 });

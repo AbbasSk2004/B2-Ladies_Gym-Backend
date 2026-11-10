@@ -61,11 +61,13 @@ export async function createTestApp(): Promise<TestContext> {
 }
 
 /**
- * Empties every table.
+ * Empties the application fixture tables.
  *
  * TRUNCATE rather than DELETE: the audit_log triggers reject row deletes, which
  * is the point of them. Truncate bypasses row-level triggers, which is the
  * deliberate escape hatch no request path can reach.
+ * Every foreign-key-dependent table is named explicitly: PostgreSQL requires
+ * the child and parent in the same TRUNCATE, even when the child is empty.
  *
  * ─── WHY THIS FORCES SERIAL SUITES ───────────────────────────────────────────
  *
@@ -84,10 +86,12 @@ export async function resetDatabase(prisma: PrismaService): Promise<void> {
   await prisma.runtime().execute(
     prisma.raw.sql`
       TRUNCATE TABLE
+        "automation_tasks",
         "locker_assignments", "locker_keys", "attendance",
         "class_enrollments", "class_sessions",
         "payments", "payment_attempts", "payment_events",
         "subscriptions", "membership_plans", "training_packages",
+        "exercises", "workout_days", "workout_plans",
         "weight_entries", "notifications",
         "opening_periods", "opening_days", "opening_schedules",
         "content_sections", "services", "faqs", "testimonials",
@@ -95,7 +99,7 @@ export async function resetDatabase(prisma: PrismaService): Promise<void> {
         "members", "users", "currencies",
         "whatsapp_inbox", "whatsapp_outbox", "whatsapp_connections", "whatsapp_contacts",
         "whatsapp_signup_attempts", "pending_signups"
-      RESTART IDENTITY CASCADE
+      RESTART IDENTITY
     `
       .affectedCount()
       .build(),

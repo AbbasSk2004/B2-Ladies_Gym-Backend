@@ -1,37 +1,74 @@
 # Backups and production version cleanup
 
-The prepared workflows require a separately authorized application release. This engineering change does not upload production backups, configure secrets, change bucket lifecycle settings, or deploy the application.
+The database backup workflow is independent of the application deployment workflow. It takes a read-only production dump, verifies the uploaded archive, and retains the five newest completed backup sets. Installing updated workflow files on `main` is a separate release action: the existing `Deploy to Prisma Compute` workflow also deploys on a push to `main` after its verification gate.
 
 ## Backblaze setup and activation
 
-Create a **private** Backblaze B2 bucket. Create an application key restricted to that bucket and the `postgres/` prefix, with the permissions needed to inspect the bucket ACL and write, list, and read backup objects. Do not use a master key. Do not grant deletion permissions to this backup key. If the bucket ACL cannot be inspected with that restricted key, adjust its read permissions rather than bypassing the private-bucket check.
+Reuse or create a dedicated **private** Backblaze B2 bucket for this database. Inspect the available account regions and use an appropriate EU region when available; copy the bucket's exact S3 endpoint from the console. Inspect lifecycle rules, hidden versions, and Object Lock before activation. A lifecycle rule must not expire any of the five retained sets, and Object Lock can prevent permanent pruning. Do not change unrelated buckets.
+
+Create a dedicated application key restricted to that bucket and the `b2-ladies-gym/postgres/` filename prefix where supported. Grant `listFiles`, `readFiles`, `writeFiles`, and `deleteFiles`; deletion is needed only for permanent removal of older backup versions. The uploader also needs bucket-scoped `readBuckets` for its private ACL check, as documented in [Backblaze's S3 application-key capabilities](https://www.backblaze.com/docs/cloud-storage-s3-compatible-app-keys). Never use the master key or bypass the privacy check. Backblaze documents the [S3 permission mapping](https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls).
 
 Set the following GitHub Actions secrets before enabling a real upload:
 
 | Secret | Purpose |
 | --- | --- |
-| `BACKUP_DATABASE_URL` | Dedicated PostgreSQL backup connection; read-only database role with access to all application tables/sequences. Retain the required SSL options. |
+| `BACKUP_DATABASE_URL` | Working direct PostgreSQL connection suitable for `pg_dump`, preferably an existing restricted read-only backup role with access to the required tables/sequences. Retain required SSL options; do not use an incompatible transaction-pooling connection. |
 | `BACKBLAZE_ENDPOINT` | `https://s3.<region>.backblazeb2.com` from this bucket's S3 settings. |
-| `BACKBLAZE_REGION` | The exact endpoint region, for example `us-west-004`. |
+| `BACKBLAZE_REGION` | The exact region from the selected bucket's S3 endpoint. |
 | `BACKBLAZE_BUCKET` | Private bucket name. |
-| `BACKBLAZE_KEY_ID` | Bucket-restricted application key ID. |
+| `BACKBLAZE_KEY_ID` | Dedicated bucket/prefix-restricted application key ID. |
 | `BACKBLAZE_APPLICATION_KEY` | Corresponding application key. |
 
-Set repository **variable** `BACKBLAZE_CONDITIONAL_WRITE_VERIFIED=true` only after a capability test with disposable objects in a separate private bucket proves that `put-object --if-none-match '*'` creates an absent key and rejects a second write to the same key without changing the original bytes. The official [Backblaze PutObject reference](https://www.backblaze.com/apidocs/s3-put-object) does not document `If-None-Match`; S3 compatibility alone does not prove this operation is supported. This preparation has not performed that cloud test. Until verification, configuration validation deliberately stops the workflow before it connects to PostgreSQL. If B2 rejects the header, keep the gate unset and select a separately reviewed create-only mechanism; do not silently retry without the condition. A pre-upload key existence check alone has a race and does not satisfy the create-only requirement.
+These are **repository secrets** for `AbbasSk2004/B2-Ladies_Gym-Backend`: the backup job does not select a GitHub environment. Add them under **Settings → Secrets and variables → Actions → New repository secret**, or transfer protected local values directly with `gh secret set` through stdin. Never put secret values in chat, command arguments, console output, artifacts, or source control. A dedicated database backup role can be reused; creating a production role or changing privileges requires an explicit review of the needed permissions.
 
-The existing daily schedule stays **23:00 UTC**, which is 01:00 the following day in Beirut during winter and 02:00 during summer. This backup workflow is separate from business-task scheduling. GitHub can disable scheduled workflows after 60 days of inactivity in a public repository; monitor the workflow and re-enable it manually if necessary. The former automatic heartbeat commits were removed so backups cannot push repository changes.
+The uploader uses a UTC timestamp plus a random UUID for each immutable archive key and serializes workflow runs. It does not reuse a backup ID or overwrite a known object. Conditional PUT support is not required, and the obsolete conditional-write repository variable is no longer read.
 
-The workflow pins Ubuntu 24.04 and installs PostgreSQL 18 client tools from the official PostgreSQL PGDG repository, rather than relying on Ubuntu's default PostgreSQL version. That client can dump older supported servers but cannot dump a server newer than 18. It also needs an AWS CLI version supporting `s3api put-object --if-none-match`. Ubuntu GitHub runners supply AWS CLI; the workflow checks the version and generated command schema for `IfNoneMatch` before connecting. The integration intentionally fails if an installed client or Backblaze endpoint lacks required operations. No fallback permits overwriting.
+## Daily schedule and runtime
 
-Each run creates a custom-format compressed archive with a UTC timestamp and random UUID. It validates the archive with `pg_restore --list` and writes SHA-256 and JSON integrity manifests. Uploads use conditional create (`If-None-Match: *`), Content-MD5, SHA-256 metadata, and unique names. Each of the three uploaded objects is checked using HEAD size/metadata, downloaded, and hashed again. A transport/permission/integrity failure fails the run without deleting old backups. Uploaded partial run objects are retained for operator review; runner temporary files are removed.
+`.github/workflows/db-backup.yaml` has only `schedule` and `workflow_dispatch` triggers:
 
-Configure retention in the **Backblaze bucket lifecycle UI** for the backup prefix, covering archives and manifests together. Select the retention window according to recovery requirements; review Object Lock if protected retention is required. The workflow never lists historical backups for pruning and never calls delete-object. Existing history is preserved until an explicitly configured bucket policy expires it.
+```yaml
+on:
+  schedule:
+    - cron: '7 2 * * *'
+      timezone: 'Asia/Beirut'
+  workflow_dispatch:
+```
 
-Bucket privacy, restricted key permissions, B2 conditional PUT compatibility, a real upload, and restore of that real uploaded backup must be verified before coach handoff. Mock tests prove client safety behavior, not an unconfigured cloud account.
+This requests a backup every day at **02:07 Lebanon local time**, including daylight-saving changes. GitHub added IANA timezone support on [March 19, 2026](https://github.blog/changelog/2026-03-19-github-actions-late-march-2026-updates/), and the current [workflow syntax reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule) documents the sibling `timezone` field. If a schedule falls in a skipped spring-forward hour, GitHub advances it to the next valid time.
+
+The repository was verified as **private**, with **`main` as the default branch**. Scheduled runs use the latest default-branch code, and the workflow file must exist there. The documented 60-day inactivity disabling rule applies to **public** repositories; this private repository does not need periodic pushes or heartbeat commits to avoid that rule. Verify the workflow is enabled before activation. GitHub can delay or drop scheduled runs under load; minute 07 reduces top-of-hour contention but does not guarantee an exact start. Failure notifications go to the last cron editor according to their GitHub notification settings. See [GitHub's schedule event documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+
+Use **Actions → PostgreSQL backup to Backblaze B2 → Run workflow**, selecting `main`, for a manual backup. A failed run exits nonzero and leaves the daily schedule configured; correct the failing configuration or service issue, then rerun manually. The backup schedule does not activate birthday or membership automation tasks.
+
+The job uses **Node.js 24**, Ubuntu 24.04, and **PostgreSQL 17** client tools from the official PGDG repository to match the verified production server major version. It checks the AWS CLI is present. `contents: read` is the only GitHub token permission. Scheduled and manual runs share concurrency group `b2-ladies-gym-daily-backup`, with cancellation disabled and a 30-minute job limit.
+
+## Archive verification and completion
+
+Each run checks all six required secrets before connecting to the database. `node scripts/db-backup.mjs` creates a compressed PostgreSQL custom-format archive, validates it with `pg_restore --list`, and records the server version, dump client version, byte size, and SHA-256. The production dump is read-only and performs no migration or cleanup.
+
+`node scripts/backblaze-upload.mjs` uploads into the fixed `b2-ladies-gym/postgres/` prefix. A completed cloud backup set has two objects:
+
+- The uniquely named `.dump` archive.
+- Its `.dump.manifest.json` completion manifest.
+
+The archive is uploaded over HTTPS, checked using HEAD size/checksum metadata, downloaded, and hashed again. Only after that succeeds is the completion manifest uploaded and verified. It records `schemaVersion: 1`, `status: "complete"`, `backupId`, `createdAt`, `postgresVersion`, `pgDumpVersion`, `bytes`, `sha256`, `archiveKey`, and `archiveVersionId`. The local checksum sidecar is retained for local restore tooling but is not a third cloud object.
+
+The uploader writes sanitized backup ID, size, SHA-256, and retention results to `GITHUB_STEP_SUMMARY`. Errors omit credentials. The workflow's `always()` cleanup verifies the exact runner-temporary backup directory before removing local files. Partial or unverified cloud objects do not become successful backup sets.
+
+## Retain the five newest verified sets
+
+Retention starts only after the new archive and completion manifest are fully verified. The uploader lists every object version under the fixed backup prefix using [Backblaze S3 List Object Versions](https://www.backblaze.com/apidocs/s3-list-object-versions), following both key and version pagination markers. It validates completion manifests and their referenced archives before sorting complete sets by their validated creation timestamps. Missing or invalid pairs do not count toward the five retained sets. If fewer than five valid sets exist, all are retained.
+
+For each older completed set, retention permanently deletes every version of both its archive and manifest by explicit `versionId`, then lists again to verify that old versions are gone and the retained complete sets remain. Backblaze's [Delete Object reference](https://www.backblaze.com/apidocs/s3-delete-object) confirms that deletion without `versionId` only creates a delete marker; it does not free the old version's storage.
+
+Dump, archive validation, upload, HEAD, download, checksum, or manifest failures do not start retention. An incomplete or failed initial version listing stops all deletion. Unrelated keys, incomplete sets, and the five newest complete sets are preserved. Deletion errors or Object Lock limitations fail the retention step and report the limitation while keeping the protected backups. Simple age-based lifecycle rules and "keep only the last version" are not the five-set policy.
+
+Bucket privacy, restricted key permissions, a real production upload, and restore of the downloaded uploaded archive must be verified before calling the cloud backup recoverable. Mock tests establish client behavior; they do not establish account access or production recoverability.
 
 ## Disposable local restore verification
 
-Download the chosen archive and both manifests to a private directory. Confirm their corresponding object names before restoring. Use a **new empty database on localhost**, with a name starting `ladies_gym_restore_`; never reuse development, test-fixture, or production databases. The rehearsal script refuses remote hosts and nonempty destinations. Supply credentials through `RESTORE_DATABASE_URL` in the shell environment, keeping them out of argv and logs.
+Download the chosen archive and its completion manifest to a private directory, selecting the explicit `archiveVersionId` from that manifest. Validate the complete set, corresponding object keys, byte size, and downloaded SHA-256. Write the local `<archive>.sha256` sidecar from the validated manifest checksum for the existing rehearsal tool. Use a **new empty PostgreSQL 17 database on localhost**, with a name starting `ladies_gym_restore_`; never reuse development, test-fixture, or production databases. The rehearsal script refuses remote hosts and nonempty destinations. Supply credentials through `RESTORE_DATABASE_URL` in the shell environment, keeping them out of argv and logs.
 
 1. Create an empty database such as `ladies_gym_restore_20261110` on local PostgreSQL port 5433 using an authorized local administration connection.
 2. Set `RESTORE_DATABASE_URL` to that disposable database using localhost. On Windows, set `PG_RESTORE_BIN` and `PSQL_BIN` to the installed executable paths if they are not on PATH.
@@ -45,11 +82,25 @@ Prisma Postgres recovery archives can include the platform-managed `prisma_postg
 
 This portable rehearsal verifies recoverable application schema/data locally; it does not reproduce Prisma's hosted platform-extension features. Any other unavailable extension or SQL dependency still fails the atomic restore. Verify the restored source contract strictly and compare the original application rows before using the result as a migration recovery gate. A future production disaster restore should use the intact original archive in its compatible environment.
 
-### Verification performed on November 10, 2026
+### Current production verification on November 10, 2026
 
-`node --test test/scripts/*.test.mjs` passed **25 mock tests** for URL/SSL handling, unique archives, corruption and partial-file failures, restore guards/transaction arguments, exact platform-extension TOC filtering and cleanup, private ACLs, conditional upload refusal, downloaded checksums, cleanup scope/live/artifact protection, health JSON, and OIDC workspace checks. Both workflow files parsed successfully and the working diff passed whitespace validation.
+The dedicated `ladies-gym-db-backups` bucket was created in the authenticated account's **us-east-005** region, with endpoint `https://s3.us-east-005.backblazeb2.com`. The console confirmed **Private**, encryption **Enabled**, lifecycle **Keep all versions**, and Object Lock **Disabled**. The creation dialog offered no region selector. The existing `my-store-db-backups` bucket was left untouched.
 
-A real local fixture rehearsal used the existing PostgreSQL 17.11 container and two newly named `ladies_gym_restore_*` scratch databases. A **3,443-byte** custom archive restored **two tables** with identical joined member/subscription rows, Arabic text and expiry dates. The restored schema retained **four primary/foreign/check constraints** and **five NOT NULL columns**; a second restore attempt correctly rejected the nonempty destination. Both scratch databases and all temporary dump/manifests were removed afterward. This proves the local archive/restore path on PostgreSQL 17; it does not prove PostgreSQL 18 runner installation, production data coverage, or Backblaze account behavior. A real uploaded production backup restore is still required before coach handoff.
+The approved `ladies-gym-github-backups` key is restricted to this bucket and `b2-ladies-gym/postgres/`, without expiration. The console's **Read and Write** preset includes required file permissions and bucket reads, plus additional bucket configuration permissions. It is not an exact five-capability API key; a narrower key would require Backblaze's native API with an existing credential authorized to create keys. No master key was generated or rotated. All six repository secrets were added and confirmed. At the user's request, the values are also in ignored local `backups/backblaze-credentials-2026-11-10.txt` for Notepad.
+
+The old default-branch workflow failed before creating jobs: run #33 identified `runner.temp` in job-level `env` as invalid. The corrected workflow sets `BACKUP_DIR` through `$RUNNER_TEMP` and `$GITHUB_ENV` in a step, and passed local YAML, shell, JavaScript, and context review. It has not been pushed or dispatched on GitHub. A push to `main` also invokes production deployment, so installation remains a separate release action.
+
+The current scripts passed **40 mocked script tests**. The real server is **PostgreSQL 17.2**; matching **17.11** clients created backup `ladies_gym_20261110T173406352Z_94b8fe50-cab7-4a80-a365-bd8e37610fbe`: **273,407 bytes**, SHA-256 `0f62a74d6577583d3fc5c4ab25d972d60e695a6815d8df9121f3de184e99f9a1`. Both archive and completion manifest passed version-specific HEAD and downloaded-hash verification.
+
+A separate fresh download restored all **42 tables**: 39 public tables plus three Prisma metadata tables. Every table's count and canonical row hash matched the read-only exported production snapshot held during `pg_dump`. Public constraints matched: **44 checks, 46 foreign keys, 39 primary keys, and six unique constraints**. Joined member/user/subscription data matched, and strict Prisma verification confirmed the restored physical schema and current contract marker. Only the hosted `prisma_postgres` extension and its comment were omitted. The disposable localhost database, download, and temporary TOC were removed.
+
+Real retention found **one complete set**, retained it, and deleted **zero versions**, as required below five. Paginated mocks verified deletion of all older archive/manifest versions and markers while retaining the newest five. No older real gym backups existed to prune. The intact archive and private proof files remain under ignored `backups/ci-backup-verification-2026-11-10/`. These current scripts ran locally with protected credentials; this was not a GitHub dispatch.
+
+### Historical verification performed earlier on November 10, 2026
+
+Before the rolling-five retention change, `node --test test/scripts/*.test.mjs` passed **25 mock tests** for URL/SSL handling, unique archives, corruption and partial-file failures, restore guards/transaction arguments, exact platform-extension TOC filtering and cleanup, private ACLs, the former conditional-upload gate, downloaded checksums, cleanup scope/live/artifact protection, health JSON, and OIDC workspace checks. Both workflow files parsed successfully and the working diff passed whitespace validation. These historical results do not validate the current retention implementation.
+
+A real local fixture rehearsal used the existing PostgreSQL 17.11 container and two newly named `ladies_gym_restore_*` scratch databases. A **3,443-byte** custom archive restored **two tables** with identical joined member/subscription rows, Arabic text and expiry dates. The restored schema retained **four primary/foreign/check constraints** and **five NOT NULL columns**; a second restore attempt correctly rejected the nonempty destination. Both scratch databases and all temporary dump/manifests were removed afterward. This proves the local archive/restore path on PostgreSQL 17; it does not prove the runner installation, production data coverage, or Backblaze account behavior. A real uploaded production backup restore is still required before coach handoff.
 
 The separately authorized production migration also passed a recovery rehearsal before its application at **15:34:56 UTC**. The retained custom archive is **248,990 bytes**, with SHA-256 `6b9b8c180cdde747544ea968947d3db5e426d76b27d914eb9c5dc3e62e010ebf`. Its disposable localhost restore recovered **41 tables**, including all **38 existing public application tables** and Prisma metadata. Exactly two hosted `prisma_postgres` extension TOC entries were excluded using the explicit portability option; the original archive and checksum remain intact. Strict source-contract verification passed, and all 38 application-table row counts and hashes matched the captured production snapshot. The subsequent 11-operation additive migration advanced the contract from `59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9` to `d322833f998b918f22db86b651855b3f414ed76e97ab60a31485e89e04b1edc2`, preserved those counts and hashes, left no pending migrations or unclaimed objects, and passed production `/health` and `/ready` checks. This validates the retained production archive's application-data recovery path; a Backblaze upload and restore of the uploaded object remain unverified.
 

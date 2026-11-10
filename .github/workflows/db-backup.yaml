@@ -2,8 +2,9 @@ name: PostgreSQL backup to Backblaze B2
 
 on:
   schedule:
-    # The existing schedule remains 23:00 UTC (01:00 Beirut in winter).
-    - cron: '0 23 * * *'
+    # Local Lebanon time follows DST; minute 07 avoids top-of-hour contention.
+    - cron: '7 2 * * *'
+      timezone: 'Asia/Beirut'
   workflow_dispatch:
     inputs:
       reason:
@@ -15,12 +16,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: db-backup
+  group: b2-ladies-gym-daily-backup
   cancel-in-progress: false
 
 jobs:
   backup:
-    name: Validate dump and verify private Backblaze upload
+    name: Verify private backup and retain five completed sets
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -30,9 +31,6 @@ jobs:
       BACKBLAZE_BUCKET: ${{ secrets.BACKBLAZE_BUCKET }}
       BACKBLAZE_KEY_ID: ${{ secrets.BACKBLAZE_KEY_ID }}
       BACKBLAZE_APPLICATION_KEY: ${{ secrets.BACKBLAZE_APPLICATION_KEY }}
-      # Set only after an isolated bucket test proves create-only conditional PUT.
-      BACKBLAZE_CONDITIONAL_WRITE_VERIFIED: ${{ vars.BACKBLAZE_CONDITIONAL_WRITE_VERIFIED }}
-      BACKUP_DIR: ${{ runner.temp }}/b2-postgres-backup
 
     steps:
       - uses: actions/checkout@v4
@@ -41,12 +39,15 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Set runner backup directory
+        run: echo "BACKUP_DIR=$RUNNER_TEMP/b2-postgres-backup" >> "$GITHUB_ENV"
+
       - name: Check required configuration before any database connection
         run: |
           node --input-type=module - <<'JS'
           import { backblazeConfig } from './scripts/backblaze-upload.mjs';
           try {
-            if (!process.env.BACKUP_DATABASE_URL) throw new Error('Missing configuration: BACKUP_DATABASE_URL.');
+            if (!process.env.BACKUP_DATABASE_URL?.trim()) throw new Error('Missing configuration: BACKUP_DATABASE_URL.');
             backblazeConfig(process.env);
             console.log('Backup configuration present; secret values remain hidden.');
           } catch (error) { console.error(error.message); process.exitCode = 1; }
@@ -60,28 +61,29 @@ jobs:
           . /etc/os-release
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends postgresql-client-18
-          /usr/lib/postgresql/18/bin/pg_dump --version
-          /usr/lib/postgresql/18/bin/pg_restore --version
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          /usr/lib/postgresql/17/bin/psql --version
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          /usr/lib/postgresql/17/bin/pg_restore --version
           aws --version
-          aws s3api put-object --generate-cli-skeleton input | node -e 'let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end",()=>{if(!Object.hasOwn(JSON.parse(input),"IfNoneMatch"))throw new Error("AWS CLI lacks conditional PUT support")})'
 
       - name: Create and validate the custom-format dump
         env:
-          PG_DUMP_BIN: /usr/lib/postgresql/18/bin/pg_dump
-          PG_RESTORE_BIN: /usr/lib/postgresql/18/bin/pg_restore
+          PSQL_BIN: /usr/lib/postgresql/17/bin/psql
+          PG_DUMP_BIN: /usr/lib/postgresql/17/bin/pg_dump
+          PG_RESTORE_BIN: /usr/lib/postgresql/17/bin/pg_restore
         run: node scripts/db-backup.mjs
 
-      - name: Upload without overwriting and verify downloaded SHA-256
+      - name: Verify unique backup upload and prune older completed versions
         env:
-          PG_RESTORE_BIN: /usr/lib/postgresql/18/bin/pg_restore
+          PG_RESTORE_BIN: /usr/lib/postgresql/17/bin/pg_restore
         run: node scripts/backblaze-upload.mjs
 
-      - name: Record verified backup completion
-        if: success()
+      - name: Record backup failure
+        if: failure()
         run: |
-          echo "Custom PostgreSQL archive and integrity manifests uploaded to the private Backblaze bucket and read back for SHA-256 verification." >> "$GITHUB_STEP_SUMMARY"
-          echo "Historical backups are never deleted by this workflow. Retention is configured in Backblaze bucket lifecycle settings." >> "$GITHUB_STEP_SUMMARY"
+          echo "Backup workflow failed; inspect the failing step. Dump, upload, or verification failures do not start retention." >> "$GITHUB_STEP_SUMMARY"
+          echo "The daily schedule remains configured. Correct the reported issue and retry with Run workflow." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove runner temporary backup files
         if: always()
@@ -89,6 +91,7 @@ jobs:
           node --input-type=module - <<'JS'
           import { rm } from 'node:fs/promises';
           import path from 'node:path';
+          if (!process.env.RUNNER_TEMP || !process.env.BACKUP_DIR) throw new Error('Missing runner cleanup directory.');
           const expected = path.resolve(process.env.RUNNER_TEMP, 'b2-postgres-backup');
           if (path.resolve(process.env.BACKUP_DIR) !== expected) throw new Error('Unexpected backup cleanup directory.');
           await rm(expected, { recursive: true, force: true });

@@ -92,13 +92,6 @@ describe("durable WhatsApp inbox and existing member signup", () => {
   beforeEach(async () => {
     jest.restoreAllMocks();
     await resetDatabase(ctx.prisma);
-    await ctx.prisma.runtime().execute(
-      ctx.prisma.raw.sql`
-      TRUNCATE whatsapp_inbox, whatsapp_connections, pending_signups, whatsapp_outbox, whatsapp_signup_attempts
-    `
-        .affectedCount()
-        .build(),
-    );
     config.whatsapp.appSecret = SECRET;
     config.whatsapp.webhookVerifyToken = "test-verify-token";
     config.whatsapp.signupVerificationEnabled = true;
