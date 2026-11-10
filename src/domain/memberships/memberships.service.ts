@@ -19,7 +19,9 @@ import { PaymentEvents, type PaymentSettledEvent } from '../payments/payment-eve
 import { PaymentsService } from '../payments/payments.service';
 import { WhatsAppMessagingService } from '../whatsapp/whatsapp-messaging.service';
 import { listWhatsAppBirthdayCandidates, listWhatsAppReminderCandidates, whatsAppBusinessDate } from './membership-whatsapp';
-import { activationPeriod, isSubscriptionUsable, type MembershipStartTiming } from './subscription-period';
+import { activationPeriod, effectiveSubscriptionEnd, isSubscriptionUsable, subscriptionEndAfter, subscriptionEndDue, type MembershipStartTiming } from './subscription-period';
+import { AutomationService } from '../automation/automation.service';
+import { expirationDate } from '../automation/automation-time';
 
 const EXPIRY_WARNING_DAYS = 5;
 const MS_PER_DAY = 86_400_000;
@@ -52,6 +54,7 @@ export interface SubscriptionView {
   requestedAt: string;
   startsAt: string | null;
   endsAt: string | null;
+  expiresOn: string | null;
   approvedAt: string | null;
   approvedBy: string | null;
   isRenewal: boolean;
@@ -97,6 +100,7 @@ export class MembershipsService implements OnModuleInit {
     private readonly audit: AuditService,
     private readonly paymentEvents: PaymentEvents,
     private readonly whatsapp: WhatsAppMessagingService,
+    private readonly automation: AutomationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
@@ -197,7 +201,7 @@ export class MembershipsService implements OnModuleInit {
       const active = await tx.orm.public.Subscriptions
         .where((subscription) =>
           and(subscription.memberId.eq(memberId), subscription.status.eq('ACTIVE'),
-            subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now))),
+            subscriptionEndAfter(this.prisma.raw, subscription.endsAt, now, subscription.paidPeriodStartsAt)),
         )
         .orderBy((subscription) => subscription.endsAt.desc())
         .all();
@@ -205,7 +209,8 @@ export class MembershipsService implements OnModuleInit {
       const latestCurrent = active.find((subscription) => isSubscriptionUsable(subscription, now));
       // On a pending request, startsAt records the selected boundary. Activation
       // rechecks the member's periods, since payment may settle days later.
-      const requestedStart = !currentActive && startTiming === 'AFTER_CURRENT' ? latestCurrent?.endsAt : null;
+      const requestedStart = !currentActive && startTiming === 'AFTER_CURRENT' && latestCurrent?.endsAt
+        ? asTimestamp<TimestamptzString<6>>(effectiveSubscriptionEnd(latestCurrent.endsAt, latestCurrent.paidPeriodStartsAt)) : null;
 
       const subscription = await tx.orm.public.Subscriptions.select('id').create({
         memberId,
@@ -503,12 +508,13 @@ export class MembershipsService implements OnModuleInit {
 
     const now = new Date();
     const active = subscriptions.filter((row) => row.id !== subscriptionId && row.status === 'ACTIVE')
-      .sort((a, b) => Date.parse(b.endsAt ?? '') - Date.parse(a.endsAt ?? ''));
+      .sort((a, b) => (b.endsAt ? effectiveSubscriptionEnd(b.endsAt, b.paidPeriodStartsAt).getTime() : 0) - (a.endsAt ? effectiveSubscriptionEnd(a.endsAt, a.paidPeriodStartsAt).getTime() : 0));
     const current = active.find((row) => row.planId === subscription.planId) ?? null;
     const latestCurrent = active.find((row) => isSubscriptionUsable(row, now));
     const { startsAt: start, endsAt, paidPeriodStartsAt } = activationPeriod(
       now, subscription.durationDaysAtPurchase, current,
       subscription.startsAt ? latestCurrent?.endsAt ?? null : null,
+      latestCurrent?.paidPeriodStartsAt,
     );
 
     if (current) {
@@ -516,15 +522,17 @@ export class MembershipsService implements OnModuleInit {
         status: 'EXPIRED',
         updatedAt: asTimestamp<TimestamptzString<6>>(now),
       });
+      await this.automation.cancelMembership(current.id, tx, now);
     }
 
     await tx.orm.public.Subscriptions.where({ id: subscriptionId }).update({
       status: 'ACTIVE',
       startsAt: asTimestamp<TimestamptzString<6>>(start),
       endsAt: asTimestamp<TimestamptzString<6>>(endsAt),
+      paidPeriodStartsAt: asTimestamp<TimestamptzString<6>>(paidPeriodStartsAt),
       approvedAt: asTimestamp<TimestamptzString<6>>(now),
       approvedById: actorId,
-      isRenewal: current !== null && current.endsAt !== null && Date.parse(current.endsAt) > now.getTime(),
+      isRenewal: current !== null && current.endsAt !== null && effectiveSubscriptionEnd(current.endsAt, current.paidPeriodStartsAt).getTime() > now.getTime(),
       updatedAt: asTimestamp<TimestamptzString<6>>(now),
     });
 
@@ -553,6 +561,7 @@ export class MembershipsService implements OnModuleInit {
       data: { subscriptionId, subject: subscription.planNameSnapshot as InputJsonValue },
     });
 
+    await this.automation.scheduleMembership(subscriptionId, tx, now);
     return true;
   }
 
@@ -682,6 +691,7 @@ export class MembershipsService implements OnModuleInit {
       status: 'CANCELLED',
       updatedAt: asTimestamp<TimestamptzString<6>>(now),
     });
+    await this.automation.cancelMembership(subscriptionId, tx, now);
 
     // An unpaid obligation dies with the membership; a settled one is left
     // alone so the money stays on the books until a refund is recorded.
@@ -725,7 +735,7 @@ export class MembershipsService implements OnModuleInit {
         .where((subscription) =>
           and(
             subscription.status.eq('ACTIVE'),
-            subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
+            subscriptionEndDue(this.prisma.raw, subscription.endsAt, now, subscription.paidPeriodStartsAt),
           ),
         )
         .select('id', 'memberId', 'planNameSnapshot')
@@ -771,8 +781,8 @@ export class MembershipsService implements OnModuleInit {
           and(
             subscription.status.eq('ACTIVE'),
             subscription.startsAt.lte(asTimestamp<TimestamptzString<6>>(now)),
-            subscription.endsAt.gt(asTimestamp<TimestamptzString<6>>(now)),
-            subscription.endsAt.lte(asTimestamp<TimestamptzString<6>>(horizon)),
+            subscriptionEndAfter(this.prisma.raw, subscription.endsAt, now, subscription.paidPeriodStartsAt),
+            subscriptionEndDue(this.prisma.raw, subscription.endsAt, horizon, subscription.paidPeriodStartsAt),
           ),
         )
         .select('id', 'memberId', 'planNameSnapshot', 'endsAt')
@@ -847,6 +857,7 @@ export class MembershipsService implements OnModuleInit {
       requestedAt: string;
       startsAt: string | null;
       endsAt: string | null;
+      paidPeriodStartsAt?: string | null;
       approvedAt: string | null;
       approvedById: string | null;
       isRenewal: boolean;
@@ -854,7 +865,7 @@ export class MembershipsService implements OnModuleInit {
     paymentId: string | null,
   ): SubscriptionView {
     const now = Date.now();
-    const endsAt = subscription.endsAt;
+    const endsAt = subscription.endsAt ? effectiveSubscriptionEnd(subscription.endsAt, subscription.paidPeriodStartsAt).toISOString() : null;
     const isActive = subscription.status === 'ACTIVE';
 
     const daysRemaining =
@@ -873,6 +884,7 @@ export class MembershipsService implements OnModuleInit {
       requestedAt: toIso(subscription.requestedAt),
       startsAt: toIso(subscription.startsAt),
       endsAt: toIso(endsAt),
+      expiresOn: subscription.endsAt ? expirationDate(subscription.endsAt, Boolean(subscription.paidPeriodStartsAt)) : null,
       approvedAt: toIso(subscription.approvedAt),
       approvedBy: subscription.approvedById,
       isRenewal: subscription.isRenewal,

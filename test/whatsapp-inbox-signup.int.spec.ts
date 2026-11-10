@@ -9,12 +9,18 @@ import type { TimestamptzString } from "@prisma/orm-postgres/target/codec-types"
 import { IdentityService } from "../src/domain/identity/identity.service";
 import { WhatsAppInboxService } from "../src/domain/whatsapp/whatsapp-inbox.service";
 import { WhatsAppMessagingService } from "../src/domain/whatsapp/whatsapp-messaging.service";
+import { AutomationService } from "../src/domain/automation/automation.service";
 import {
   createTestApp,
   resetDatabase,
   CSRF_HEADERS,
   type TestContext,
 } from "./helpers/test-app";
+
+const acceptedDrains: Promise<unknown>[] = [];
+jest.unstable_mockModule("@prisma/compute", () => ({
+  waitUntil: (promise: Promise<unknown>) => { acceptedDrains.push(promise); },
+}));
 
 const API = "/api/v1";
 const WEBHOOK = "/api/whatsapp/webhook";
@@ -97,6 +103,10 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     config.whatsapp.webhookVerifyToken = "test-verify-token";
     config.whatsapp.signupVerificationEnabled = true;
     config.whatsapp.automationsEnabled = false;
+    config.automation.enabled = false;
+    config.whatsapp.phoneNumberId = NUMBER;
+    config.whatsapp.businessAccountId = WABA;
+    acceptedDrains.length = 0;
     await ctx.prisma.orm.public.WhatsAppConnections.create({
       id: "primary",
       businessAccountId: WABA,
@@ -145,14 +155,16 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     return verification;
   }
 
-  function deliver(payload: ReturnType<typeof envelope>) {
+  async function deliver(payload: ReturnType<typeof envelope>, awaitDrains = true) {
     const body = JSON.stringify(payload);
     const signature = `sha256=${createHmac("sha256", SECRET).update(body).digest("hex")}`;
-    return request(ctx.app.getHttpServer())
+    const response = await request(ctx.app.getHttpServer())
       .post(WEBHOOK)
       .type("application/json")
       .set("x-hub-signature-256", signature)
       .send(body);
+    if (awaitDrains) await Promise.all(acceptedDrains);
+    return response;
   }
 
   function poll(pollToken: string) {
@@ -174,7 +186,7 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     return response.headers["set-cookie"] as unknown as string[];
   }
 
-  it("persists before acknowledging, verifies only after processing, and creates one existing session without a birthday", async () => {
+  it("durably accepts and promptly verifies the webhook, then creates one existing session without a birthday", async () => {
     const pending = await signup();
     const before = await poll(pending.pollToken);
     expect(before.status).toBe(200);
@@ -183,9 +195,9 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     const payload = envelope([messagesChange([message(pending.reference)])]);
     expect((await deliver(payload)).status).toBe(200);
     expect((await storedEvents()).map((event) => event.status)).toEqual([
-      "PENDING",
+      "PROCESSED",
     ]);
-    expect(await memberUsers()).toEqual([]);
+    expect((await memberUsers()).length).toBe(1);
     await inbox.processPending();
     expect((await memberUsers()).length).toBe(1);
     const member = (await ctx.prisma.orm.public.Members.all())[0]!;
@@ -406,7 +418,8 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     const events = await storedEvents();
     expect(events.length).toBe(7);
     expect(new Set(events.map((event) => event.eventKey)).size).toBe(7);
-    expect(events.every((event) => event.status === "PENDING")).toBe(true);
+    expect(events.filter((event) => event.kind === "change").every((event) => event.status === "PENDING")).toBe(true);
+    expect(events.filter((event) => event.kind !== "change").every((event) => event.status === "PROCESSED")).toBe(true);
     await inbox.processPending();
     expect(
       (await storedEvents())
@@ -454,13 +467,13 @@ describe("durable WhatsApp inbox and existing member signup", () => {
 
   it("retries failed business processing with a redacted error and does not lose the durable event", async () => {
     const pending = await signup();
+    jest
+      .spyOn(identity, "completeWhatsAppSignup")
+      .mockRejectedValueOnce(new Error(`secret-${PHONE}`));
     expect(
       (await deliver(envelope([messagesChange([message(pending.reference)])])))
         .status,
     ).toBe(200);
-    jest
-      .spyOn(identity, "completeWhatsAppSignup")
-      .mockRejectedValueOnce(new Error(`secret-${PHONE}`));
     await inbox.processPending();
     const event = (await storedEvents())[0]!;
     expect(event.status).toBe("PENDING");
@@ -479,14 +492,14 @@ describe("durable WhatsApp inbox and existing member signup", () => {
 
   it("commits verification and its durable confirmation reply together, recovering when the reply insert fails", async () => {
     const pending = await signup();
-    expect(
-      (await deliver(envelope([messagesChange([message(pending.reference)])])))
-        .status,
-    ).toBe(200);
     const messaging = ctx.app.get(WhatsAppMessagingService);
     jest
       .spyOn(messaging, "enqueueReply")
       .mockRejectedValueOnce(new Error("test reply persistence unavailable"));
+    expect(
+      (await deliver(envelope([messagesChange([message(pending.reference)])])))
+        .status,
+    ).toBe(200);
     await inbox.processPending();
     expect(await memberUsers()).toEqual([]);
     expect(
@@ -593,5 +606,162 @@ describe("durable WhatsApp inbox and existing member signup", () => {
     expect(response.body).toEqual({ status: "verified" });
     expect(response.headers["set-cookie"]).toBeDefined();
     expect((await ctx.prisma.orm.public.Sessions.all()).length).toBe(1);
+  });
+
+  it("stores protected code/token representations and gives each challenge exactly 15 minutes", async () => {
+    const pending = await signup();
+    const stored = (await ctx.prisma.orm.public.PendingSignups.all())[0]!;
+    const metadata = (stored.prepared as { verification: { issuedAt: string } }).verification;
+    expect(Date.parse(pending.expiresAt) - Date.parse(metadata.issuedAt)).toBe(15 * 60_000);
+    expect(stored.referenceHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(stored.pollHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(stored)).not.toContain(pending.reference);
+    expect(JSON.stringify(stored)).not.toContain(pending.pollToken);
+    expect(JSON.stringify(stored.prepared)).not.toContain("MemberPass!123");
+  });
+
+  it("acknowledges durable receipt without waiting for the bounded asynchronous drain", async () => {
+    const pending = await signup();
+    let finish!: () => void;
+    jest.spyOn(inbox, "processPending").mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const response = await deliver(envelope([messagesChange([message(pending.reference)])]), false);
+    expect(response.status).toBe(200);
+    expect((await storedEvents())[0]!.status).toBe("PENDING");
+    finish();
+    await Promise.all(acceptedDrains);
+    await inbox.processPending();
+    expect((await memberUsers()).length).toBe(1);
+  });
+
+  it("rejects messages routed to a different configured business phone number", async () => {
+    const pending = await signup();
+    config.whatsapp.phoneNumberId = "99999999999";
+    expect((await deliver(envelope([messagesChange([message(pending.reference)])]))).status).toBe(200);
+    expect(await memberUsers()).toEqual([]);
+    expect((await poll(pending.pollToken)).body).toEqual({ status: "pending" });
+    config.whatsapp.phoneNumberId = NUMBER;
+    const changed = messagesChange([message(pending.reference, "wamid.wrong-routing")]);
+    changed.value.metadata.phone_number_id = "99999999999";
+    expect((await deliver(envelope([changed]))).status).toBe(200);
+    expect(await memberUsers()).toEqual([]);
+  });
+
+  it("deduplicates failed code attempts and blocks verification after five distinct incorrect attempts", async () => {
+    const pending = await signup();
+    const wrong = envelope([messagesChange([message("GYM-VERIFY-FFFFFFFFFFFFFFFFFFFFFFFF", "wamid.wrong-once")])]);
+    await deliver(wrong);
+    await deliver(wrong);
+    let stored = (await ctx.prisma.orm.public.PendingSignups.all())[0]!;
+    expect((stored.prepared as { verification: { attempts: number } }).verification.attempts).toBe(1);
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      await deliver(envelope([messagesChange([message("GYM-VERIFY-FFFFFFFFFFFFFFFFFFFFFFFF", `wamid.wrong-${attempt}`)])]));
+    }
+    stored = (await ctx.prisma.orm.public.PendingSignups.all())[0]!;
+    expect((stored.prepared as { verification: { attempts: number } }).verification.attempts).toBe(5);
+    expect((await poll(pending.pollToken)).body).toEqual({ status: "expired" });
+    await deliver(envelope([messagesChange([message(pending.reference, "wamid.after-attempt-limit")])]));
+    expect(await memberUsers()).toEqual([]);
+  });
+
+  async function makeResendAvailable() {
+    const stored = (await ctx.prisma.orm.public.PendingSignups.all()).find((row) => row.consumedAt === null)!;
+    const prepared = stored.prepared as { verification: Record<string, unknown> };
+    await ctx.prisma.orm.public.PendingSignups.where({ id: stored.id }).update({
+      prepared: { ...prepared, verification: { ...prepared.verification, issuedAt: new Date(Date.now() - 61_000).toISOString() } },
+    });
+  }
+
+  const resend = (pollToken: string) => request(ctx.app.getHttpServer()).post(`${API}/auth/signup/verification/resend`).set(CSRF_HEADERS).send({ pollToken });
+
+  it("resends atomically replace the previous code/token and enforce per-challenge rate limits", async () => {
+    const original = await signup();
+    expect((await resend(original.pollToken)).status).toBe(429);
+    await makeResendAvailable();
+    const replaced = await resend(original.pollToken);
+    expect(replaced.status).toBe(200);
+    const current = replaced.body.verification as PendingVerification;
+    expect(current.reference).not.toBe(original.reference);
+    expect(current.pollToken).not.toBe(original.pollToken);
+    expect((await poll(original.pollToken)).body).toEqual({ status: "expired" });
+    expect((await resend(original.pollToken)).status).toBe(409);
+    await deliver(envelope([messagesChange([message(original.reference, "wamid.old-code")])]));
+    expect(await memberUsers()).toEqual([]);
+    await deliver(envelope([messagesChange([message(current.reference, "wamid.new-code")])]));
+    expect((await memberUsers()).length).toBe(1);
+    expect((await ctx.prisma.orm.public.PendingSignups.all()).length).toBe(1);
+    expect((await poll(current.pollToken)).body).toEqual({ status: "verified" });
+  });
+
+  it("limits repeated resends even when the minimum interval has elapsed", async () => {
+    let pending = await signup();
+    for (let count = 0; count < 3; count++) {
+      await makeResendAvailable();
+      const response = await resend(pending.pollToken);
+      expect(response.status).toBe(200);
+      pending = response.body.verification as PendingVerification;
+    }
+    await makeResendAvailable();
+    expect((await resend(pending.pollToken)).status).toBe(429);
+  });
+
+  it("requires password-authenticated verification for pending login and permits normal login after inbound verification", async () => {
+    const pending = await signup();
+    const login = (password: string) => request(ctx.app.getHttpServer()).post(`${API}/auth/login`).set(CSRF_HEADERS).send({ identifier: PHONE, password });
+    expect((await login("incorrect-password")).status).toBe(401);
+    const required = await login("MemberPass!123");
+    expect(required.status).toBe(200);
+    expect(required.body.status).toBe("verification_required");
+    expect(required.body.verification.reference).toBeUndefined();
+    expect(required.body.verification.pollToken).not.toBe(pending.pollToken);
+    expect(await ctx.prisma.orm.public.Sessions.all()).toEqual([]);
+    expect((await request(ctx.app.getHttpServer()).get(`${API}/me`)).status).toBe(401);
+    expect((await poll(pending.pollToken)).body).toEqual({ status: "expired" });
+    await deliver(envelope([messagesChange([message(pending.reference, "wamid.login-verified")])]));
+    const signedIn = await login("MemberPass!123");
+    expect(signedIn.status).toBe(200);
+    expect(signedIn.body).toEqual({ ok: true });
+    expect(signedIn.headers["set-cookie"]).toBeDefined();
+    expect((await ctx.prisma.orm.public.Sessions.all()).length).toBe(1);
+  });
+
+  it("retains expired unconsumed signup metadata for password-authenticated recovery and a fresh code", async () => {
+    const original = await signup();
+    const stored = (await ctx.prisma.orm.public.PendingSignups.all())[0]!;
+    await ctx.prisma.orm.public.PendingSignups.where({ id: stored.id }).update({
+      expiresAt: asTimestamp<TimestamptzString<6>>(new Date(Date.now() - 8 * 86_400_000)),
+    });
+    await inbox.cleanupPendingSignups();
+    expect((await ctx.prisma.orm.public.PendingSignups.all()).length).toBe(1);
+    expect((await poll(original.pollToken)).body).toEqual({ status: "expired" });
+    const recovery = await request(ctx.app.getHttpServer()).post(`${API}/auth/login`).set(CSRF_HEADERS)
+      .send({ identifier: PHONE, password: "MemberPass!123" });
+    expect(recovery.body.status).toBe("verification_required");
+    expect(await ctx.prisma.orm.public.Sessions.all()).toEqual([]);
+    await makeResendAvailable();
+    const replacement = await resend(recovery.body.verification.pollToken);
+    expect(replacement.status).toBe(200);
+    const current = replacement.body.verification as PendingVerification;
+    expect(current.reference).not.toBe(original.reference);
+    await deliver(envelope([messagesChange([message(original.reference, "wamid.retained-old-code")])]));
+    expect(await memberUsers()).toEqual([]);
+    await deliver(envelope([messagesChange([message(current.reference, "wamid.retained-new-code")])]));
+    expect((await memberUsers()).length).toBe(1);
+    expect((await poll(current.pollToken)).body).toEqual({ status: "verified" });
+  });
+
+  it("refreshes scheduled member tasks inside profile and consent transactions", async () => {
+    const cookies = await verify(await signup());
+    const member = (await ctx.prisma.orm.public.Members.all())[0]!;
+    const automation = ctx.app.get(AutomationService);
+    const refresh = jest.spyOn(automation, "refreshMember").mockResolvedValue(undefined);
+    config.automation.enabled = true;
+    const profile = await request(ctx.app.getHttpServer()).post(`${API}/me/profile`).set("Cookie", cookies).set(CSRF_HEADERS)
+      .send({ birthDate: "1999-03-15", phone: "+96172222222" });
+    expect(profile.status).toBe(201);
+    const consent = await request(ctx.app.getHttpServer()).post(`${API}/me/whatsapp-preferences`).set("Cookie", cookies).set(CSRF_HEADERS)
+      .send({ birthday: true, membershipExpiry: true });
+    expect(consent.status).toBe(200);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(refresh.mock.calls.every(([memberId, tx]) => memberId === member.id && Boolean(tx))).toBe(true);
   });
 });

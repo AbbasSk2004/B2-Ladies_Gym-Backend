@@ -2,9 +2,9 @@
  * Jest setup, loaded before every suite.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
-import { jest } from '@jest/globals';
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { jest } from "@jest/globals";
 
 jest.setTimeout(30_000);
 
@@ -19,11 +19,11 @@ jest.setTimeout(30_000);
 function loadEnv(path: string): void {
   if (!existsSync(path)) return;
 
-  for (const rawLine of readFileSync(path, 'utf8').split('\n')) {
+  for (const rawLine of readFileSync(path, "utf8").split("\n")) {
     const line = rawLine.trim();
-    if (line === '' || line.startsWith('#')) continue;
+    if (line === "" || line.startsWith("#")) continue;
 
-    const separator = line.indexOf('=');
+    const separator = line.indexOf("=");
     if (separator === -1) continue;
 
     const key = line.slice(0, separator).trim();
@@ -40,43 +40,53 @@ function loadEnv(path: string): void {
   }
 }
 
-loadEnv('.env');
+loadEnv(".env");
 
-process.env['NODE_ENV'] = 'test';
+process.env["NODE_ENV"] = "test";
 
-const testDatabaseUrl = process.env['TEST_DATABASE_URL'];
+const testDatabaseUrl = process.env["TEST_DATABASE_URL"];
 
 if (!testDatabaseUrl) {
   throw new Error(
-    'TEST_DATABASE_URL must be set (see .env.example). Integration tests truncate tables; ' +
-      'they must never run against the development or production database.',
+    "TEST_DATABASE_URL must be set (see .env.example). Integration tests truncate tables; " +
+      "they must never run against the development or production database.",
   );
 }
 
-const developmentUrl = process.env['DATABASE_URL'];
+const developmentUrl = process.env["DATABASE_URL"];
+const testDestination = new URL(testDatabaseUrl);
+if (
+  !["postgres:", "postgresql:"].includes(testDestination.protocol) ||
+  testDestination.hostname !== "localhost" ||
+  decodeURIComponent(testDestination.pathname) !== "/ladies_gym_test"
+) {
+  throw new Error(
+    "Tests require the disposable localhost ladies_gym_test database. Remote targets are refused.",
+  );
+}
 if (developmentUrl && testDatabaseUrl === developmentUrl) {
   throw new Error(
-    'TEST_DATABASE_URL must differ from DATABASE_URL. The integration suite truncates every ' +
-      'table it touches.',
+    "TEST_DATABASE_URL must differ from DATABASE_URL. The integration suite truncates every " +
+      "table it touches.",
   );
 }
 
 // The application reads DATABASE_URL; point it at the disposable database.
-process.env['DATABASE_URL'] = testDatabaseUrl;
+process.env["DATABASE_URL"] = testDatabaseUrl;
 
 // Throttling off so a suite making a dozen auth calls is not fighting the
 // limiter. Forced rather than defaulted: .env sets THROTTLE_ENABLED=true for
 // local development, and a suite that trips the limiter fails for a reason
 // unrelated to what it is testing.
 // ratelimit.int.spec.ts overrides this before booting its own application.
-process.env['THROTTLE_ENABLED'] = 'false';
+process.env["THROTTLE_ENABLED"] = "false";
 
 // Never send real mail from a test.
-process.env['MAIL_TRANSPORT'] = 'log';
+process.env["MAIL_TRANSPORT"] = "log";
 
 // Suites invoke jobs explicitly. Wall-clock cron callbacks must not mutate
 // fixtures while assertions run or while another suite truncates the database.
-process.env['JOBS_ENABLED'] = 'false';
+process.env["JOBS_ENABLED"] = "false";
 
 /**
  * The CommonJS globals the production sources still use.
@@ -101,15 +111,19 @@ process.env['JOBS_ENABLED'] = 'false';
  * evaluated; it is never the main module, so `main.ts` does not self-start.
  */
 const nodeModule = (
-  process as unknown as { getBuiltinModule?: (id: string) => typeof import('node:module') }
-).getBuiltinModule?.('module');
+  process as unknown as {
+    getBuiltinModule?: (id: string) => typeof import("node:module");
+  }
+).getBuiltinModule?.("module");
 
 if (nodeModule) {
-  const requireFrom = nodeModule.createRequire(resolve(process.cwd(), 'package.json'));
+  const requireFrom = nodeModule.createRequire(
+    resolve(process.cwd(), "package.json"),
+  );
 
   // Teaches the CommonJS loader to transpile TypeScript, so `require` of a
   // `.ts` module behaves as it does under `tsx` in development.
-  requireFrom('tsx/cjs');
+  requireFrom("tsx/cjs");
 
   /** The file that called `require`, read from the call stack. */
   const callerFile = (): string | undefined => {
@@ -121,13 +135,15 @@ if (nodeModule) {
   };
 
   const shimRequire = (specifier: string): unknown => {
-    if (!specifier.startsWith('.') && !isAbsolute(specifier)) {
+    if (!specifier.startsWith(".") && !isAbsolute(specifier)) {
       return requireFrom(specifier);
     }
 
     const from = callerFile();
     const absolute =
-      from === undefined ? resolve(process.cwd(), specifier) : resolve(dirname(from), specifier);
+      from === undefined
+        ? resolve(process.cwd(), specifier)
+        : resolve(dirname(from), specifier);
 
     return requireFrom(absolute);
   };
@@ -153,13 +169,14 @@ if (nodeModule) {
  * `structuredClone` for the value kinds a contract carries.
  */
 function cloneInRealm<T>(value: T, seen: Map<object, unknown>): T {
-  if (value === null || typeof value !== 'object') return value;
+  if (value === null || typeof value !== "object") return value;
 
   const alreadyCloned = seen.get(value);
   if (alreadyCloned !== undefined) return alreadyCloned as T;
 
   if (value instanceof Date) return new Date(value.getTime()) as T;
-  if (value instanceof RegExp) return new RegExp(value.source, value.flags) as T;
+  if (value instanceof RegExp)
+    return new RegExp(value.source, value.flags) as T;
   if (value instanceof ArrayBuffer) return value.slice(0) as T;
   if (ArrayBuffer.isView(value)) {
     const view = value as ArrayBufferView & { length?: number };
@@ -175,7 +192,8 @@ function cloneInRealm<T>(value: T, seen: Map<object, unknown>): T {
   if (value instanceof Map) {
     const clone = new Map();
     seen.set(value, clone);
-    for (const [key, item] of value) clone.set(cloneInRealm(key, seen), cloneInRealm(item, seen));
+    for (const [key, item] of value)
+      clone.set(cloneInRealm(key, seen), cloneInRealm(item, seen));
     return clone as T;
   }
 

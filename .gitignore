@@ -28,6 +28,10 @@ dist-compute/
 # Production table pre-images (data snapshots, never committed)
 prod-preimage/
 
+# Private database recovery archives and local migration evidence
+/backups/
+/.automation-migration-checks/
+
 # Logs
 *.log
 npm-debug.log*

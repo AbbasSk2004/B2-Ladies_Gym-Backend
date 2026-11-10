@@ -11,6 +11,7 @@ import type { TxContext } from '../../core/prisma/db';
 import { asNumeric, asVarchar, type JsonValue, type Member, type User } from '../../core/prisma/types';
 import { classifyContact, normalizeEmail, normalizePhone } from '../../core/util/normalize';
 import { MemberAccountsService, type PreparedMemberAccount } from './member-accounts.service';
+import { AutomationService } from '../automation/automation.service';
 import { toIso } from '../../core/util/dates';
 import type {
   ConfirmPasswordResetDto,
@@ -33,6 +34,25 @@ interface AuthedUser {
 }
 
 const RESET_CODE_DIGITS = 6;
+const SIGNUP_CODE_LIFETIME_MS = 15 * 60_000;
+const SIGNUP_MAX_ATTEMPTS = 5;
+const SIGNUP_RESEND_INTERVAL_MS = 60_000;
+const SIGNUP_MAX_RESENDS = 3;
+
+interface SignupChallengeMeta {
+  issuedAt: string;
+  attempts: number;
+  resendWindowAt: string;
+  resends: number;
+}
+
+export interface SignupVerification {
+  pollToken: string;
+  expiresAt: string;
+  resendAvailableAt: string;
+  reference?: string;
+  whatsappUrl?: string;
+}
 
 function hashResetCode(code: string): string {
   return createHash('sha256').update(code).digest('hex');
@@ -54,6 +74,7 @@ export class IdentityService {
     private readonly audit: AuditService,
     private readonly mail: MailService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly automation: AutomationService,
   ) {}
 
   /* ------------------------------------------------------------------ */
@@ -66,25 +87,118 @@ export class IdentityService {
   }
 
   async startWhatsAppSignup(input: SignUpDto) {
-    const connection = await this.prisma.runtime().query(this.prisma.raw.sql`
-      SELECT display_phone FROM whatsapp_connections
-      WHERE id = 'primary' AND coexistence AND expires_at > now()
-    `.returnsRow({ display_phone: 'pg/text@1' }).build());
-    const destination = connection[0] ? normalizePhone(connection[0].display_phone) : null;
-    if (!this.config.whatsapp.appSecret || !destination) {
-      throw new AppError(ErrorCode.SERVICE_UNAVAILABLE, { message: 'WhatsApp verification is temporarily unavailable' });
-    }
+    const destination = await this.signupDestination();
     const prepared = await this.accounts.prepare(input);
-    await this.accounts.assertUnique(this.prisma.client, prepared.identity);
+    return this.prisma.runInTransaction(async (tx) => {
+      await this.lockSignupPhone(tx, prepared.identity.phoneNormalized);
+      await this.accounts.assertUnique(tx, prepared.identity);
+      const existing = await this.pendingSignup(tx, prepared.identity.phoneNormalized);
+      if (existing) {
+        const account = existing.prepared as unknown as PreparedMemberAccount;
+        if (!account.hash || !(await verifyPassword(account.hash, input.password)))
+          throw new AppError(ErrorCode.PHONE_ALREADY_USED);
+        return { verification: await this.issueSignupChallenge(tx, existing.id, account, destination) };
+      }
+      return { verification: await this.issueSignupChallenge(tx, null, prepared, destination) };
+    });
+  }
+
+  private async signupDestination(): Promise<string> {
+    const [connection] = await this.prisma.runtime().query(this.prisma.raw.sql`
+      SELECT display_phone,phone_number_id,business_account_id FROM whatsapp_connections
+      WHERE id = 'primary' AND coexistence AND expires_at > now()
+    `.returnsRow({ display_phone: 'pg/text@1', phone_number_id: 'pg/text@1', business_account_id: 'pg/text@1' }).build());
+    const destination = connection ? normalizePhone(connection.display_phone) : null;
+    if (!this.config.whatsapp.appSecret || !connection || !destination ||
+        (this.config.whatsapp.phoneNumberId && connection.phone_number_id !== this.config.whatsapp.phoneNumberId) ||
+        (this.config.whatsapp.businessAccountId && connection.business_account_id !== this.config.whatsapp.businessAccountId))
+      throw new AppError(ErrorCode.SERVICE_UNAVAILABLE, { message: 'WhatsApp verification is temporarily unavailable' });
+    return destination;
+  }
+
+  /** Transaction-scoped locks are released at commit and remain safe with pooling. */
+  private async lockSignupPhone(tx: TxContext, phone: string): Promise<void> {
+    await tx.query(this.prisma.raw.sql`
+      SELECT true AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`signup:${phone}`}))) AS guard
+    `.returnsRow({ locked: 'pg/bool@1' }).build());
+  }
+
+  private async pendingSignup(tx: TxContext, phone: string) {
+    const [row] = await tx.query(this.prisma.raw.sql`
+      SELECT id,prepared,reference_hash,expires_at::text,created_at::text FROM pending_signups
+      WHERE phone_normalized=${phone} AND consumed_at IS NULL
+      ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE
+    `.returnsRow({ id: 'pg/uuid@1', prepared: 'pg/jsonb@1', reference_hash: 'pg/text@1', expires_at: 'pg/text@1', created_at: 'pg/text@1' }).build());
+    return row;
+  }
+
+  private signupMeta(prepared: unknown, fallback: string): SignupChallengeMeta {
+    const value = (prepared as { verification?: Partial<SignupChallengeMeta> } | null)?.verification;
+    return {
+      issuedAt: value?.issuedAt ?? fallback,
+      attempts: Number.isInteger(value?.attempts) ? value!.attempts! : 0,
+      resendWindowAt: value?.resendWindowAt ?? fallback,
+      resends: Number.isInteger(value?.resends) ? value!.resends! : 0,
+    };
+  }
+
+  private signupResendAvailableAt(challenge: SignupChallengeMeta): string {
+    return new Date(Math.max(Date.parse(challenge.issuedAt) + SIGNUP_RESEND_INTERVAL_MS,
+      challenge.resends >= SIGNUP_MAX_RESENDS ? Date.parse(challenge.resendWindowAt) + SIGNUP_CODE_LIFETIME_MS : 0)).toISOString();
+  }
+
+  private async issueSignupChallenge(tx: TxContext, existingId: string | null, prepared: PreparedMemberAccount, destination: string): Promise<SignupVerification> {
+    const now = Date.now();
+    const old = this.signupMeta(prepared, new Date(0).toISOString());
+    if (existingId && now - Date.parse(old.issuedAt) < SIGNUP_RESEND_INTERVAL_MS)
+      throw new AppError(ErrorCode.RATE_LIMITED);
+    const inWindow = now - Date.parse(old.resendWindowAt) < SIGNUP_CODE_LIFETIME_MS;
+    if (existingId && inWindow && old.resends >= SIGNUP_MAX_RESENDS)
+      throw new AppError(ErrorCode.RATE_LIMITED);
     const reference = `GYM-VERIFY-${randomBytes(12).toString('hex').toUpperCase()}`;
     const pollToken = randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
-    await this.prisma.runtime().execute(this.prisma.raw.sql`
-      INSERT INTO pending_signups(id, reference_hash, poll_hash, phone_normalized, prepared, expires_at)
-      VALUES (${randomUUID()}::uuid, ${hashResetCode(reference)}, ${hashResetCode(pollToken)}, ${prepared.identity.phoneNormalized}, ${JSON.stringify(prepared)}::jsonb, ${expiresAt}::timestamptz)
+    const issuedAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + SIGNUP_CODE_LIFETIME_MS).toISOString();
+    const verification: SignupChallengeMeta = { issuedAt, attempts: 0,
+      resendWindowAt: inWindow ? old.resendWindowAt : issuedAt,
+      resends: existingId ? (inWindow ? old.resends + 1 : 1) : 0 };
+    const payload = JSON.stringify({ ...prepared, verification });
+    await tx.execute(this.prisma.raw.sql`
+      UPDATE pending_signups SET consumed_at=now(),expires_at=now(),prepared='{}'::jsonb
+      WHERE phone_normalized=${prepared.identity.phoneNormalized} AND consumed_at IS NULL
+        AND (${existingId === null}::boolean OR id<>${existingId ?? '00000000-0000-0000-0000-000000000000'}::uuid)
     `.affectedCount().build());
-    return { verification: { reference, pollToken, expiresAt,
-      whatsappUrl: `https://wa.me/${destination.slice(1)}?text=${encodeURIComponent(reference)}` } };
+    if (existingId) {
+      // Replace hashes atomically: neither the old code nor old bearer can be reused.
+      await tx.execute(this.prisma.raw.sql`
+        UPDATE pending_signups SET reference_hash=${hashResetCode(reference)},poll_hash=${hashResetCode(pollToken)},
+          prepared=${payload}::jsonb,expires_at=${expiresAt}::timestamptz
+        WHERE id=${existingId}::uuid AND consumed_at IS NULL
+      `.affectedCount().build());
+    } else {
+      await tx.execute(this.prisma.raw.sql`
+        INSERT INTO pending_signups(id,reference_hash,poll_hash,phone_normalized,prepared,expires_at)
+        VALUES (${randomUUID()}::uuid,${hashResetCode(reference)},${hashResetCode(pollToken)},${prepared.identity.phoneNormalized},${payload}::jsonb,${expiresAt}::timestamptz)
+      `.affectedCount().build());
+    }
+    return { reference, pollToken, expiresAt, resendAvailableAt: this.signupResendAvailableAt(verification),
+      whatsappUrl: `https://wa.me/${destination.slice(1)}?text=${encodeURIComponent(reference)}` };
+  }
+
+  async resendWhatsAppSignup(pollToken: string): Promise<{ verification: SignupVerification }> {
+    const destination = await this.signupDestination();
+    return this.prisma.runInTransaction(async (tx) => {
+      const [hint] = await tx.query(this.prisma.raw.sql`
+        SELECT phone_normalized FROM pending_signups WHERE poll_hash=${hashResetCode(pollToken)} AND consumed_at IS NULL
+      `.returnsRow({ phone_normalized: 'pg/text@1' }).build());
+      if (!hint) throw errors.invalidState();
+      await this.lockSignupPhone(tx, hint.phone_normalized);
+      const [pending] = await tx.query(this.prisma.raw.sql`
+        SELECT id,prepared FROM pending_signups WHERE poll_hash=${hashResetCode(pollToken)} AND consumed_at IS NULL FOR UPDATE
+      `.returnsRow({ id: 'pg/uuid@1', prepared: 'pg/jsonb@1' }).build());
+      if (!pending) throw errors.invalidState();
+      return { verification: await this.issueSignupChallenge(tx, pending.id, pending.prepared as unknown as PreparedMemberAccount, destination) };
+    });
   }
 
   /** Only signed, live incoming messages on the connected account reach this method. */
@@ -93,15 +207,21 @@ export class IdentityService {
     const phone = normalizePhone(sender);
     if (!phone || !/^GYM-VERIFY-[A-F0-9]{24}$/.test(reference)) return false;
     return this.prisma.runInTransaction(async (tx) => {
-      const records = await tx.query(this.prisma.raw.sql`
-        SELECT id, prepared FROM pending_signups
-        WHERE reference_hash = ${hashResetCode(reference)} AND phone_normalized = ${phone}
-          AND consumed_at IS NULL AND expires_at > now()
-        FOR UPDATE
-      `.returnsRow({ id: 'pg/uuid@1', prepared: 'pg/jsonb@1' }).build());
-      const pending = records[0];
+      await this.lockSignupPhone(tx, phone);
+      const pending = await this.pendingSignup(tx, phone);
       if (!pending) return false;
       const prepared = pending.prepared as unknown as PreparedMemberAccount;
+      const verification = this.signupMeta(prepared, pending.created_at);
+      const now = Date.now();
+      if (Date.parse(pending.expires_at) <= now || Date.parse(verification.issuedAt) > now ||
+          verification.attempts >= SIGNUP_MAX_ATTEMPTS) return false;
+      if (!timingSafeEqual(Buffer.from(pending.reference_hash, 'hex'), Buffer.from(hashResetCode(reference), 'hex'))) {
+        await tx.execute(this.prisma.raw.sql`
+          UPDATE pending_signups SET prepared=jsonb_set(prepared,'{verification}',${JSON.stringify({ ...verification, attempts: verification.attempts + 1 })}::jsonb)
+          WHERE id=${pending.id}::uuid AND consumed_at IS NULL
+        `.affectedCount().build());
+        return false;
+      }
       const { user } = await this.accounts.createPrepared(prepared, tx);
       await onVerified?.(tx);
       await tx.execute(this.prisma.raw.sql`
@@ -116,13 +236,14 @@ export class IdentityService {
     if (!/^[a-f0-9]{64}$/.test(pollToken)) return { status: 'expired' };
     return this.prisma.runInTransaction(async (tx) => {
       const rows = await tx.query(this.prisma.raw.sql`
-        SELECT user_id, expires_at::text, claimed_at::text FROM pending_signups
+        SELECT user_id, expires_at::text, claimed_at::text,prepared,created_at::text FROM pending_signups
         WHERE poll_hash = ${hashResetCode(pollToken)} FOR UPDATE
-      `.returnsRow({ user_id: 'pg/uuid@1', expires_at: 'pg/text@1', claimed_at: 'pg/text@1' }).build());
+      `.returnsRow({ user_id: 'pg/uuid@1', expires_at: 'pg/text@1', claimed_at: 'pg/text@1', prepared: 'pg/jsonb@1', created_at: 'pg/text@1' }).build());
       const row = rows[0];
       // A reference verified just before its deadline can still be claimed by
       // its originating browser for 15 minutes; the reference itself is never extended.
       if (!row || row.claimed_at || Date.parse(row.expires_at) + (row.user_id ? 15 * 60_000 : 0) <= Date.now()) return { status: 'expired' };
+      if (!row.user_id && this.signupMeta(row.prepared, row.created_at).attempts >= SIGNUP_MAX_ATTEMPTS) return { status: 'expired' };
       if (!row.user_id) return { status: 'pending' };
       const user = await tx.orm.public.Users.select('id', 'status', 'role').first({ id: row.user_id });
       if (!user || user.status !== 'ACTIVE' || user.role !== 'MEMBER') return { status: 'expired' };
@@ -152,16 +273,23 @@ export class IdentityService {
         UPDATE members m SET whatsapp_consent = jsonb_build_object('phone',u.phone_normalized,'birthday',${input.birthday}::boolean,'membershipExpiry',${input.membershipExpiry}::boolean,'updatedAt',now()), updated_at = now()
         FROM users u WHERE u.id = m.user_id AND u.id = ${userId}::uuid
       `.affectedCount().build());
+      await this.refreshMemberAutomation(userId, tx);
       await this.audit.record({ action: 'PROFILE_UPDATED', entity: 'PROFILE', entityId: userId, actorId: userId, actorRole: 'MEMBER', ip: meta.ip ?? null, userAgent: meta.userAgent ?? null }, tx);
     });
     return this.whatsappPreferences(userId);
+  }
+
+  private async refreshMemberAutomation(userId: string, tx: TxContext): Promise<void> {
+    if (!this.config.automation.enabled) return;
+    const member = await tx.orm.public.Members.select('id').first({ userId });
+    if (member) await this.automation.refreshMember(member.id, tx);
   }
 
   /* ------------------------------------------------------------------ */
   /* Sign in                                                             */
   /* ------------------------------------------------------------------ */
 
-  async signIn(input: SignInDto, meta: RequestMeta): Promise<AuthedUser> {
+  async signIn(input: SignInDto, meta: RequestMeta): Promise<AuthedUser | { status: 'verification_required'; verification: SignupVerification }> {
     const contact = classifyContact(input.identifier);
     // Always run a hash comparison, even with no account, so the response time
     // does not reveal whether the identifier exists.
@@ -182,6 +310,23 @@ export class IdentityService {
       .first();
 
     if (!user?.credentials) {
+      if (contact.kind === 'phone') {
+        const recovered = await this.prisma.runInTransaction(async (tx) => {
+          await this.lockSignupPhone(tx, contact.value);
+          const pending = await this.pendingSignup(tx, contact.value);
+          const prepared = pending?.prepared as unknown as PreparedMemberAccount | undefined;
+          if (!pending || !prepared?.hash) return null;
+          if (!(await verifyPassword(prepared.hash, input.password))) throw errors.invalidCredentials();
+          const pollToken = randomBytes(32).toString('hex');
+          await tx.execute(this.prisma.raw.sql`
+            UPDATE pending_signups SET poll_hash=${hashResetCode(pollToken)} WHERE id=${pending.id}::uuid AND consumed_at IS NULL
+          `.affectedCount().build());
+          const challenge = this.signupMeta(prepared, pending.created_at);
+          return { status: 'verification_required' as const, verification: { pollToken, expiresAt: new Date(pending.expires_at).toISOString(),
+            resendAvailableAt: this.signupResendAvailableAt(challenge) } };
+        });
+        if (recovered) return recovered;
+      }
       await verifyPassword(
         '$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHR2YWx1ZQ$0000000000000000000000000000000000000000000',
         input.password,
@@ -608,6 +753,8 @@ export class IdentityService {
           updatedAt: asTimestamp(new Date()),
         });
       }
+      if (input.phone !== undefined || input.birthDate !== undefined)
+        await this.refreshMemberAutomation(userId, tx);
       await this.audit.record(
         {
           action: 'PROFILE_UPDATED',

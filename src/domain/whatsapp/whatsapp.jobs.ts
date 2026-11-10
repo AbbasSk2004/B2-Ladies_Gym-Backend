@@ -1,8 +1,6 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Cron } from "@nestjs/schedule";
 import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
-import { JOB_LOCKS } from "../../core/jobs/job-locks";
-import { PrismaService } from "../../core/prisma/prisma.service";
 import { WhatsAppInboxService } from "./whatsapp-inbox.service";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
 
@@ -10,19 +8,17 @@ import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
 export class WhatsAppJobs {
   private readonly logger = new Logger(WhatsAppJobs.name);
   constructor(
-    private readonly prisma: PrismaService,
     private readonly inbox: WhatsAppInboxService,
     private readonly messages: WhatsAppMessagingService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
-  @Cron("0 * * * * *", { timeZone: "Asia/Beirut" })
+  /** Recovery for failed/interrupted acceptance and bulk sync; fresh events trigger directly. */
+  @Cron("0 */15 * * * *", { timeZone: "Asia/Beirut" })
   async processInbox(): Promise<void> {
     if (!this.config.jobs.enabled) return;
     try {
-      await this.prisma.withAdvisoryLock(JOB_LOCKS.WHATSAPP_INBOX, () =>
-        this.inbox.processPending(),
-      );
+      await this.inbox.processPending();
     } catch {
       this.logger.error(
         "WhatsApp inbox worker failed; durable events remain available for retry",
@@ -30,13 +26,12 @@ export class WhatsAppJobs {
     }
   }
 
-  @Cron("30 * * * * *", { timeZone: "Asia/Beirut" })
+  /** Row claims and ambiguous-send handling make recovery safe across instances. */
+  @Cron("30 */15 * * * *", { timeZone: "Asia/Beirut" })
   async processOutbox(): Promise<void> {
     if (!this.config.jobs.enabled) return;
     try {
-      await this.prisma.withAdvisoryLock(JOB_LOCKS.WHATSAPP_OUTBOX, () =>
-        this.messages.processPending(),
-      );
+      await this.messages.processPending();
     } catch {
       this.logger.error(
         "WhatsApp outbox worker failed; inspect pending delivery state",

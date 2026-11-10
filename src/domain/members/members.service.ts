@@ -5,6 +5,7 @@ import { AuditService } from '../../core/audit/audit.service';
 import { AppError, errors } from '../../core/errors/app-error';
 import { ErrorCode } from '../../core/errors/error-codes';
 import { PrismaService } from '../../core/prisma/prisma.service';
+import { AutomationService } from '../automation/automation.service';
 import { MemberAccountsService, type MemberAccountInput } from '../identity/member-accounts.service';
 import { matchingMemberIds } from './member-search';
 import type { AdminMemberQueryDto } from './dto/member.dto';
@@ -110,6 +111,7 @@ export interface UpdateMemberInput {
 export class MembersService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly automation: AutomationService,
     private readonly accounts: MemberAccountsService,
     private readonly audit: AuditService,
   ) {}
@@ -294,6 +296,7 @@ export class MembersService {
         .include('user', (owner) => owner.include('credentials', (credential) => credential.select('userId')))
         .first({ id: memberId });
       if (!refreshed) throw errors.notFound('member');
+      await this.automation.refreshMember(memberId, tx);
       return refreshed;
     });
 
@@ -339,6 +342,7 @@ export class MembersService {
             ? 'MEMBER_ARCHIVED'
             : 'MEMBER_REACTIVATED';
 
+      await this.automation.refreshMember(memberId, tx);
       await this.audit.record(
         {
           action,

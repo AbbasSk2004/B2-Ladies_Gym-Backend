@@ -1,9 +1,10 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { PrismaService } from "../../core/prisma/prisma.service";
 import type { TxContext } from "../../core/prisma/db";
 import { normalizePhone } from "../../core/util/normalize";
+import { AutomationService } from "../automation/automation.service";
 import {
   isWhatsAppBirthdayEligible,
   isWhatsAppReminderEligible,
@@ -77,12 +78,46 @@ export function isUsableWhatsAppTemplate(
 
 @Injectable()
 export class WhatsAppMessagingService {
+  private readonly logger = new Logger(WhatsAppMessagingService.name);
+  private drainRunning = false;
+  private drainRequested = false;
   constructor(
     private readonly prisma: PrismaService,
     private readonly connection: WhatsAppConnectionService,
     private readonly graph: WhatsAppGraphClient,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    private readonly automation: AutomationService,
   ) {}
+
+  /** Event-triggered acceleration; durable leases and recovery own restart safety. */
+  signalPending(): void {
+    if (this.config.env !== "production") return;
+    if (this.drainRunning) {
+      this.drainRequested = true;
+      return;
+    }
+    this.drainRunning = true;
+    this.drainRequested = false;
+    const work = async () => {
+      try {
+        const { waitUntil } = await import("@prisma/compute");
+        const drain = this.processPending(new Date(), {
+          limit: 3,
+          deadlineAt: Date.now() + 15_000,
+        });
+        waitUntil(drain, { signal: AbortSignal.timeout(60_000) });
+        await drain;
+      } catch {
+        this.logger.error(
+          "WhatsApp event-triggered delivery failed; durable messages remain recoverable",
+        );
+      } finally {
+        this.drainRunning = false;
+        if (this.drainRequested) this.signalPending();
+      }
+    };
+    void work();
+  }
 
   async enqueue(input: EnqueueWhatsAppMessage): Promise<boolean> {
     if (!this.config.whatsapp.automationsEnabled) return false;
@@ -111,6 +146,7 @@ export class WhatsAppMessagingService {
         .returnsRow({ id: "pg/uuid@1" })
         .build(),
     );
+    if (rows.length) this.signalPending();
     return rows.length > 0;
   }
 
@@ -151,7 +187,10 @@ export class WhatsAppMessagingService {
   }
 
   /** Scheduled by the existing application job infrastructure. Never opens a transaction over HTTP. */
-  async processPending(now = new Date()): Promise<number> {
+  async processPending(
+    now = new Date(),
+    options: { limit?: number; deadlineAt?: number } = {},
+  ): Promise<number> {
     // The production-only guard also prevents accidental real messages from local databases.
     if (this.config.env !== "production") return 0;
     await this.prisma.runtime().execute(
@@ -177,7 +216,10 @@ export class WhatsAppMessagingService {
       } // Token/template inspection failed before any send; durable rows stay pending.
     }
     let processed = 0;
-    for (let index = 0; index < 20; index++) {
+    const limit = Math.max(0, Math.min(20, options.limit ?? 20));
+    for (let index = 0; index < limit; index++) {
+      if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt)
+        break;
       const claimToken = randomUUID();
       const [row] = await this.prisma.runtime().query(
         this.prisma.raw.sql`
@@ -244,6 +286,21 @@ export class WhatsAppMessagingService {
           }
           body = { type: "text", text: { body: params.text } };
         } else {
+          if (
+            this.config.automation.enabled &&
+            !(await this.automation.isDeliveryCurrent(
+              row.id,
+              this.prisma.runtime(),
+            ))
+          ) {
+            await this.finish(
+              row.id,
+              claimToken,
+              "SUPPRESSED",
+              "Scheduled task cancelled",
+            );
+            continue;
+          }
           if (
             !this.config.whatsapp.automationsEnabled ||
             !current.automationsEnabled
@@ -405,15 +462,22 @@ export class WhatsAppMessagingService {
     error: string,
     retrySeconds = 0,
   ) {
-    await this.prisma.runtime().execute(
-      this.prisma.raw.sql`
+    await this.prisma.runInTransaction(async (tx) => {
+      const rows = await tx.query(
+        this.prisma.raw.sql`
       UPDATE whatsapp_outbox SET status = ${status}, last_error = ${error}, locked_until = NULL,
         claim_token = NULL, next_attempt_at = GREATEST(now(),next_attempt_at) + make_interval(secs => ${retrySeconds})
       WHERE id = ${id}::uuid AND claim_token = ${claimToken}::uuid
+      RETURNING id
     `
-        .affectedCount()
-        .build(),
-    );
+          .returnsRow({ id: "pg/uuid@1" })
+          .build(),
+      );
+      if (this.config.automation.enabled) {
+        for (const row of rows)
+          await this.automation.completeDelivery(row.id, tx);
+      }
+    });
   }
 
   /** Signed delivery/read events reconcile even a send whose HTTP response was lost. */
@@ -436,9 +500,26 @@ export class WhatsAppMessagingService {
       return;
     const timestamp = new Date(seconds * 1000).toISOString();
     const status = payload.status;
-    await this.prisma.runtime().execute(
-      this.prisma.raw.sql`
-      UPDATE whatsapp_outbox SET message_id = COALESCE(message_id,${payload.id}),
+    const messageId = payload.id;
+    await this.prisma.runInTransaction(async (tx) => {
+      // Provider IDs are indexed, not unique in the existing schema. Serialize
+      // reconciliation per ID and select one row, preferring its established owner.
+      await tx.query(
+        this.prisma.raw.sql`
+        SELECT true AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`whatsapp-status:${messageId}`}))) AS guard
+      `
+          .returnsRow({ locked: "pg/bool@1" })
+          .build(),
+      );
+      const rows = await tx.query(
+        this.prisma.raw.sql`
+      WITH target AS (
+        SELECT id FROM whatsapp_outbox
+        WHERE message_id = ${messageId} OR (id = NULLIF(${callback},'')::uuid AND message_id IS NULL)
+        ORDER BY CASE WHEN message_id = ${messageId} THEN 0 ELSE 1 END, created_at, id
+        LIMIT 1 FOR UPDATE
+      )
+      UPDATE whatsapp_outbox SET message_id = COALESCE(message_id,${messageId}),
         status = CASE WHEN delivery_status = 'failed' AND ${status} = 'sent' THEN status
           WHEN ${status} = 'failed' AND COALESCE(delivery_status,'') NOT IN ('delivered','read') THEN 'FAILED'
           WHEN ${status} <> 'failed' THEN 'SENT' ELSE status END,
@@ -452,10 +533,16 @@ export class WhatsAppMessagingService {
         last_error = CASE WHEN ${status} = 'failed' AND COALESCE(delivery_status,'') NOT IN ('delivered','read') THEN 'Meta reported delivery failure'
           WHEN delivery_status = 'failed' AND ${status} = 'sent' THEN last_error ELSE NULL END,
         locked_until = NULL, claim_token = NULL
-      WHERE message_id = ${payload.id} OR (id = NULLIF(${callback},'')::uuid AND (message_id IS NULL OR message_id = ${payload.id}))
+      WHERE id = (SELECT id FROM target)
+      RETURNING id
     `
-        .affectedCount()
-        .build(),
-    );
+          .returnsRow({ id: "pg/uuid@1" })
+          .build(),
+      );
+      if (this.config.automation.enabled) {
+        for (const row of rows)
+          await this.automation.completeDelivery(row.id, tx);
+      }
+    });
   }
 }

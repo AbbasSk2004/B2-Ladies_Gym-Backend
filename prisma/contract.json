@@ -16,6 +16,10 @@
       "model": "AuditLog",
       "namespace": "public"
     },
+    "automation_tasks": {
+      "model": "AutomationTasks",
+      "namespace": "public"
+    },
     "class_enrollments": {
       "model": "ClassEnrollments",
       "namespace": "public"
@@ -557,6 +561,277 @@
               },
               "namespaceId": "public",
               "table": "audit_log"
+            }
+          },
+          "AutomationTasks": {
+            "fields": {
+              "attempts": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/int4@1",
+                  "kind": "scalar"
+                }
+              },
+              "cancelledAt": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "claimToken": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "completedAt": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "createdAt": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "id": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "idempotencyKey": {
+                "nullable": false,
+                "type": {
+                  "codecId": "sql/varchar@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "length": 192
+                  }
+                }
+              },
+              "lastError": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "localDate": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/date-string@1",
+                  "kind": "scalar"
+                }
+              },
+              "lockedUntil": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "memberId": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "nextAttemptAt": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "outboxId": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "payload": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/jsonb@1",
+                  "kind": "scalar"
+                }
+              },
+              "scheduledAt": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
+              "status": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "subscriptionId": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/uuid@1",
+                  "kind": "scalar"
+                }
+              },
+              "taskType": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              },
+              "timeZone": {
+                "nullable": false,
+                "type": {
+                  "codecId": "pg/text@1",
+                  "kind": "scalar"
+                }
+              }
+            },
+            "relations": {
+              "member": {
+                "cardinality": "N:1",
+                "nullable": false,
+                "on": {
+                  "localFields": [
+                    "memberId"
+                  ],
+                  "targetFields": [
+                    "id"
+                  ]
+                },
+                "to": {
+                  "model": "Members",
+                  "namespace": "public"
+                }
+              },
+              "outbox": {
+                "cardinality": "N:1",
+                "nullable": true,
+                "on": {
+                  "localFields": [
+                    "outboxId"
+                  ],
+                  "targetFields": [
+                    "id"
+                  ]
+                },
+                "to": {
+                  "model": "WhatsAppOutbox",
+                  "namespace": "public"
+                }
+              },
+              "subscription": {
+                "cardinality": "N:1",
+                "nullable": true,
+                "on": {
+                  "localFields": [
+                    "subscriptionId"
+                  ],
+                  "targetFields": [
+                    "id"
+                  ]
+                },
+                "to": {
+                  "model": "Subscriptions",
+                  "namespace": "public"
+                }
+              }
+            },
+            "storage": {
+              "fields": {
+                "attempts": {
+                  "column": "attempts"
+                },
+                "cancelledAt": {
+                  "column": "cancelled_at"
+                },
+                "claimToken": {
+                  "column": "claim_token"
+                },
+                "completedAt": {
+                  "column": "completed_at"
+                },
+                "createdAt": {
+                  "column": "created_at"
+                },
+                "id": {
+                  "column": "id"
+                },
+                "idempotencyKey": {
+                  "column": "idempotency_key"
+                },
+                "lastError": {
+                  "column": "last_error"
+                },
+                "localDate": {
+                  "column": "local_date"
+                },
+                "lockedUntil": {
+                  "column": "locked_until"
+                },
+                "memberId": {
+                  "column": "member_id"
+                },
+                "nextAttemptAt": {
+                  "column": "next_attempt_at"
+                },
+                "outboxId": {
+                  "column": "outbox_id"
+                },
+                "payload": {
+                  "column": "payload"
+                },
+                "scheduledAt": {
+                  "column": "scheduled_at"
+                },
+                "status": {
+                  "column": "status"
+                },
+                "subscriptionId": {
+                  "column": "subscription_id"
+                },
+                "taskType": {
+                  "column": "task_type"
+                },
+                "timeZone": {
+                  "column": "time_zone"
+                }
+              },
+              "namespaceId": "public",
+              "table": "automation_tasks"
             }
           },
           "ClassEnrollments": {
@@ -2042,6 +2317,21 @@
                 },
                 "to": {
                   "model": "Attendance",
+                  "namespace": "public"
+                }
+              },
+              "automationTasks": {
+                "cardinality": "1:N",
+                "on": {
+                  "localFields": [
+                    "id"
+                  ],
+                  "targetFields": [
+                    "memberId"
+                  ]
+                },
+                "to": {
+                  "model": "AutomationTasks",
                   "namespace": "public"
                 }
               },
@@ -4345,6 +4635,16 @@
                   "kind": "scalar"
                 }
               },
+              "paidPeriodStartsAt": {
+                "nullable": true,
+                "type": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "kind": "scalar",
+                  "typeParams": {
+                    "precision": 6
+                  }
+                }
+              },
               "planId": {
                 "nullable": false,
                 "type": {
@@ -4436,6 +4736,21 @@
                 },
                 "to": {
                   "model": "Attendance",
+                  "namespace": "public"
+                }
+              },
+              "automationTasks": {
+                "cardinality": "1:N",
+                "on": {
+                  "localFields": [
+                    "id"
+                  ],
+                  "targetFields": [
+                    "subscriptionId"
+                  ]
+                },
+                "to": {
+                  "model": "AutomationTasks",
                   "namespace": "public"
                 }
               },
@@ -4549,6 +4864,9 @@
                 },
                 "memberId": {
                   "column": "member_id"
+                },
+                "paidPeriodStartsAt": {
+                  "column": "paid_period_starts_at"
                 },
                 "planId": {
                   "column": "plan_id"
@@ -5937,6 +6255,21 @@
               }
             },
             "relations": {
+              "automationTasks": {
+                "cardinality": "1:N",
+                "on": {
+                  "localFields": [
+                    "id"
+                  ],
+                  "targetFields": [
+                    "outboxId"
+                  ]
+                },
+                "to": {
+                  "model": "AutomationTasks",
+                  "namespace": "public"
+                }
+              },
               "members": {
                 "cardinality": "N:1",
                 "nullable": true,
@@ -7153,6 +7486,285 @@
                 "name": "audit_log_pkey"
               },
               "uniques": []
+            },
+            "automation_tasks": {
+              "checks": [
+                {
+                  "expression": "(status IN ('PENDING','PROCESSING','QUEUED','COMPLETED','CANCELLED','SUPPRESSED','FAILED'))",
+                  "name": "automation_allowed_states_fbe20d92",
+                  "prefix": "automation_allowed_states"
+                },
+                {
+                  "expression": "(task_type IN ('BIRTHDAY','MEMBERSHIP_REMINDER','MEMBERSHIP_EXPIRY'))",
+                  "name": "automation_allowed_task_types_5dde66b3",
+                  "prefix": "automation_allowed_task_types"
+                },
+                {
+                  "expression": "(time_zone = 'Asia/Beirut')",
+                  "name": "automation_business_timezone_e4f97933",
+                  "prefix": "automation_business_timezone"
+                },
+                {
+                  "expression": "(attempts >= 0)",
+                  "name": "automation_nonnegative_attempts_226ad9bf",
+                  "prefix": "automation_nonnegative_attempts"
+                }
+              ],
+              "columns": {
+                "attempts": {
+                  "codecId": "pg/int4@1",
+                  "dataType": "pg/int4",
+                  "default": {
+                    "kind": "literal",
+                    "value": 0
+                  },
+                  "nullable": false
+                },
+                "cancelled_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": true,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "claim_token": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": true
+                },
+                "completed_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": true,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "created_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "default": {
+                    "expression": "now()",
+                    "kind": "function"
+                  },
+                  "nullable": false,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": false
+                },
+                "idempotency_key": {
+                  "codecId": "sql/varchar@1",
+                  "dataType": "pg/varchar",
+                  "nullable": false,
+                  "typeParams": {
+                    "length": 192
+                  }
+                },
+                "last_error": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": true
+                },
+                "local_date": {
+                  "codecId": "pg/date-string@1",
+                  "dataType": "pg/date",
+                  "nullable": false
+                },
+                "locked_until": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": true,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "member_id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": false
+                },
+                "next_attempt_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": false,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "outbox_id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": true
+                },
+                "payload": {
+                  "codecId": "pg/jsonb@1",
+                  "dataType": "pg/jsonb",
+                  "default": {
+                    "kind": "literal",
+                    "value": {}
+                  },
+                  "nullable": false
+                },
+                "scheduled_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": false,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
+                "status": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "default": {
+                    "kind": "literal",
+                    "value": "PENDING"
+                  },
+                  "nullable": false
+                },
+                "subscription_id": {
+                  "codecId": "pg/uuid@1",
+                  "dataType": "pg/uuid",
+                  "nullable": true
+                },
+                "task_type": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "nullable": false
+                },
+                "time_zone": {
+                  "codecId": "pg/text@1",
+                  "dataType": "pg/text",
+                  "default": {
+                    "kind": "literal",
+                    "value": "Asia/Beirut"
+                  },
+                  "nullable": false
+                }
+              },
+              "foreignKeys": [
+                {
+                  "name": "automation_tasks_member_id_fkey",
+                  "onDelete": "restrict",
+                  "onUpdate": "cascade",
+                  "source": {
+                    "columns": [
+                      "member_id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "automation_tasks"
+                  },
+                  "target": {
+                    "columns": [
+                      "id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "members"
+                  }
+                },
+                {
+                  "name": "automation_tasks_subscription_id_fkey",
+                  "onDelete": "setNull",
+                  "onUpdate": "cascade",
+                  "source": {
+                    "columns": [
+                      "subscription_id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "automation_tasks"
+                  },
+                  "target": {
+                    "columns": [
+                      "id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "subscriptions"
+                  }
+                },
+                {
+                  "name": "automation_tasks_outbox_id_fkey",
+                  "onDelete": "restrict",
+                  "onUpdate": "cascade",
+                  "source": {
+                    "columns": [
+                      "outbox_id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "automation_tasks"
+                  },
+                  "target": {
+                    "columns": [
+                      "id"
+                    ],
+                    "namespaceId": "public",
+                    "tableName": "whatsapp_outbox"
+                  }
+                }
+              ],
+              "indexes": [
+                {
+                  "columns": [
+                    "next_attempt_at",
+                    "scheduled_at",
+                    "id"
+                  ],
+                  "name": "automation_tasks_due_idx_123a1b72",
+                  "prefix": "automation_tasks_due_idx",
+                  "unique": false,
+                  "where": "(status = 'PENDING'::text)"
+                },
+                {
+                  "columns": [
+                    "locked_until",
+                    "id"
+                  ],
+                  "name": "automation_tasks_lease_idx_87984414",
+                  "prefix": "automation_tasks_lease_idx",
+                  "unique": false,
+                  "where": "(status = 'PROCESSING'::text)"
+                },
+                {
+                  "columns": [
+                    "member_id",
+                    "task_type"
+                  ],
+                  "name": "automation_tasks_member_type_idx",
+                  "unique": false
+                },
+                {
+                  "columns": [
+                    "subscription_id"
+                  ],
+                  "name": "automation_tasks_subscription_idx",
+                  "unique": false
+                }
+              ],
+              "primaryKey": {
+                "columns": [
+                  "id"
+                ],
+                "name": "automation_tasks_pkey"
+              },
+              "uniques": [
+                {
+                  "columns": [
+                    "idempotency_key"
+                  ],
+                  "name": "automation_tasks_idempotency_key_key"
+                },
+                {
+                  "columns": [
+                    "outbox_id"
+                  ],
+                  "name": "automation_tasks_outbox_id_key"
+                }
+              ]
             },
             "class_enrollments": {
               "columns": {
@@ -10355,6 +10967,14 @@
                   "dataType": "pg/uuid",
                   "nullable": false
                 },
+                "paid_period_starts_at": {
+                  "codecId": "pg/timestamptz-string@1",
+                  "dataType": "pg/timestamptz",
+                  "nullable": true,
+                  "typeParams": {
+                    "precision": 6
+                  }
+                },
                 "plan_id": {
                   "codecId": "pg/uuid@1",
                   "dataType": "pg/uuid",
@@ -12224,10 +12844,10 @@
         "kind": "postgres-schema"
       }
     },
-    "storageHash": "59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9"
+    "storageHash": "d322833f998b918f22db86b651855b3f414ed76e97ab60a31485e89e04b1edc2"
   },
   "execution": {
-    "executionHash": "4aa5a581af578c539ebc324f5b7516dd1a3c6030bd442acc203ae1d8e27d6c7b",
+    "executionHash": "fae3f0b2dec26cabc9eee7763d9bf242678f3cabc59741afc5e33a24e0f21fba",
     "mutations": {
       "defaults": [
         {
@@ -12248,6 +12868,17 @@
           },
           "ref": {
             "entry": "audit_log",
+            "field": "id",
+            "namespace": "public"
+          }
+        },
+        {
+          "onCreate": {
+            "id": "uuidv7",
+            "kind": "generator"
+          },
+          "ref": {
+            "entry": "automation_tasks",
             "field": "id",
             "namespace": "public"
           }

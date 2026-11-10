@@ -24,9 +24,9 @@ import type {
 } from '@prisma/orm-postgres/contract/types';
 
 export type StorageHash =
-  StorageHashBase<'59cc31d362d4e14b975667f05539c3f0ecf496d891f57b40941e861a23ffc3c9'>;
+  StorageHashBase<'d322833f998b918f22db86b651855b3f414ed76e97ab60a31485e89e04b1edc2'>;
 export type ExecutionHash =
-  ExecutionHashBase<'4aa5a581af578c539ebc324f5b7516dd1a3c6030bd442acc203ae1d8e27d6c7b'>;
+  ExecutionHashBase<'fae3f0b2dec26cabc9eee7763d9bf242678f3cabc59741afc5e33a24e0f21fba'>;
 export type ProfileHash =
   ProfileHashBase<'3916f444a8a17ad749191acf9e08dad97d1a327b88c2f1d45d12f240296aa8b2'>;
 
@@ -336,6 +336,27 @@ export type FieldOutputTypes = {
       readonly metadata: CodecTypes['pg/jsonb@1']['output'] | null;
       readonly subject: Varchar<255> | null;
       readonly userAgent: Varchar<512> | null;
+    };
+    readonly AutomationTasks: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly cancelledAt: TimestamptzString<6> | null;
+      readonly claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly completedAt: TimestamptzString<6> | null;
+      readonly createdAt: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly idempotencyKey: Varchar<192>;
+      readonly lastError: CodecTypes['pg/text@1']['output'] | null;
+      readonly localDate: CodecTypes['pg/date-string@1']['output'];
+      readonly lockedUntil: TimestamptzString<6> | null;
+      readonly memberId: CodecTypes['pg/uuid@1']['output'];
+      readonly nextAttemptAt: TimestamptzString<6>;
+      readonly outboxId: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['output'];
+      readonly scheduledAt: TimestamptzString<6>;
+      readonly status: CodecTypes['pg/text@1']['output'];
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly taskType: CodecTypes['pg/text@1']['output'];
+      readonly timeZone: CodecTypes['pg/text@1']['output'];
     };
     readonly ClassEnrollments: {
       readonly approvedAt: TimestamptzString<6> | null;
@@ -653,6 +674,7 @@ export type FieldOutputTypes = {
       readonly id: CodecTypes['pg/uuid@1']['output'];
       readonly isRenewal: CodecTypes['pg/bool@1']['output'];
       readonly memberId: CodecTypes['pg/uuid@1']['output'];
+      readonly paidPeriodStartsAt: TimestamptzString<6> | null;
       readonly planId: CodecTypes['pg/uuid@1']['output'];
       readonly planNameSnapshot: CodecTypes['pg/jsonb@1']['output'];
       readonly priceAtPurchaseMinor: CodecTypes['pg/int8@1']['output'];
@@ -898,6 +920,27 @@ export type FieldInputTypes = {
       readonly metadata: CodecTypes['pg/jsonb@1']['input'] | null;
       readonly subject: CodecTypes['sql/varchar@1']['input'] | null;
       readonly userAgent: CodecTypes['sql/varchar@1']['input'] | null;
+    };
+    readonly AutomationTasks: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly cancelledAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly claimToken: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly completedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly createdAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly idempotencyKey: CodecTypes['sql/varchar@1']['input'];
+      readonly lastError: CodecTypes['pg/text@1']['input'] | null;
+      readonly localDate: CodecTypes['pg/date-string@1']['input'];
+      readonly lockedUntil: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly memberId: CodecTypes['pg/uuid@1']['input'];
+      readonly nextAttemptAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly outboxId: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['input'];
+      readonly scheduledAt: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly status: CodecTypes['pg/text@1']['input'];
+      readonly subscriptionId: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly taskType: CodecTypes['pg/text@1']['input'];
+      readonly timeZone: CodecTypes['pg/text@1']['input'];
     };
     readonly ClassEnrollments: {
       readonly approvedAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
@@ -1215,6 +1258,7 @@ export type FieldInputTypes = {
       readonly id: CodecTypes['pg/uuid@1']['input'];
       readonly isRenewal: CodecTypes['pg/bool@1']['input'];
       readonly memberId: CodecTypes['pg/uuid@1']['input'];
+      readonly paidPeriodStartsAt: CodecTypes['pg/timestamptz-string@1']['input'] | null;
       readonly planId: CodecTypes['pg/uuid@1']['input'];
       readonly planNameSnapshot: CodecTypes['pg/jsonb@1']['input'];
       readonly priceAtPurchaseMinor: CodecTypes['pg/int8@1']['input'];
@@ -1470,6 +1514,27 @@ export type StorageColumnTypes = {
       readonly metadata: CodecTypes['pg/jsonb@1']['output'] | null;
       readonly subject: Varchar<255> | null;
       readonly user_agent: Varchar<512> | null;
+    };
+    readonly automation_tasks: {
+      readonly attempts: CodecTypes['pg/int4@1']['output'];
+      readonly cancelled_at: TimestamptzString<6> | null;
+      readonly claim_token: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly completed_at: TimestamptzString<6> | null;
+      readonly created_at: TimestamptzString<6>;
+      readonly id: CodecTypes['pg/uuid@1']['output'];
+      readonly idempotency_key: Varchar<192>;
+      readonly last_error: CodecTypes['pg/text@1']['output'] | null;
+      readonly local_date: CodecTypes['pg/date-string@1']['output'];
+      readonly locked_until: TimestamptzString<6> | null;
+      readonly member_id: CodecTypes['pg/uuid@1']['output'];
+      readonly next_attempt_at: TimestamptzString<6>;
+      readonly outbox_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['output'];
+      readonly scheduled_at: TimestamptzString<6>;
+      readonly status: CodecTypes['pg/text@1']['output'];
+      readonly subscription_id: CodecTypes['pg/uuid@1']['output'] | null;
+      readonly task_type: CodecTypes['pg/text@1']['output'];
+      readonly time_zone: CodecTypes['pg/text@1']['output'];
     };
     readonly class_enrollments: {
       readonly approved_at: TimestamptzString<6> | null;
@@ -1777,6 +1842,7 @@ export type StorageColumnTypes = {
       readonly id: CodecTypes['pg/uuid@1']['output'];
       readonly is_renewal: CodecTypes['pg/bool@1']['output'];
       readonly member_id: CodecTypes['pg/uuid@1']['output'];
+      readonly paid_period_starts_at: TimestamptzString<6> | null;
       readonly plan_id: CodecTypes['pg/uuid@1']['output'];
       readonly plan_name_snapshot: CodecTypes['pg/jsonb@1']['output'];
       readonly price_at_purchase_minor: CodecTypes['pg/int8@1']['output'];
@@ -2032,6 +2098,27 @@ export type StorageColumnInputTypes = {
       readonly metadata: CodecTypes['pg/jsonb@1']['input'] | null;
       readonly subject: CodecTypes['sql/varchar@1']['input'] | null;
       readonly user_agent: CodecTypes['sql/varchar@1']['input'] | null;
+    };
+    readonly automation_tasks: {
+      readonly attempts: CodecTypes['pg/int4@1']['input'];
+      readonly cancelled_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly claim_token: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly completed_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly created_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly id: CodecTypes['pg/uuid@1']['input'];
+      readonly idempotency_key: CodecTypes['sql/varchar@1']['input'];
+      readonly last_error: CodecTypes['pg/text@1']['input'] | null;
+      readonly local_date: CodecTypes['pg/date-string@1']['input'];
+      readonly locked_until: CodecTypes['pg/timestamptz-string@1']['input'] | null;
+      readonly member_id: CodecTypes['pg/uuid@1']['input'];
+      readonly next_attempt_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly outbox_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly payload: CodecTypes['pg/jsonb@1']['input'];
+      readonly scheduled_at: CodecTypes['pg/timestamptz-string@1']['input'];
+      readonly status: CodecTypes['pg/text@1']['input'];
+      readonly subscription_id: CodecTypes['pg/uuid@1']['input'] | null;
+      readonly task_type: CodecTypes['pg/text@1']['input'];
+      readonly time_zone: CodecTypes['pg/text@1']['input'];
     };
     readonly class_enrollments: {
       readonly approved_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
@@ -2339,6 +2426,7 @@ export type StorageColumnInputTypes = {
       readonly id: CodecTypes['pg/uuid@1']['input'];
       readonly is_renewal: CodecTypes['pg/bool@1']['input'];
       readonly member_id: CodecTypes['pg/uuid@1']['input'];
+      readonly paid_period_starts_at: CodecTypes['pg/timestamptz-string@1']['input'] | null;
       readonly plan_id: CodecTypes['pg/uuid@1']['input'];
       readonly plan_name_snapshot: CodecTypes['pg/jsonb@1']['input'];
       readonly price_at_purchase_minor: CodecTypes['pg/int8@1']['input'];
@@ -2595,6 +2683,31 @@ export namespace Models {
     actor: public_Users | null;
     readonly [RelationKeys]?: 'actor';
   };
+  export type public_AutomationTasks = {
+    attempts: CodecTypes['pg/int4@1']['output'];
+    cancelledAt: TimestamptzString<6> | null;
+    claimToken: CodecTypes['pg/uuid@1']['output'] | null;
+    completedAt: TimestamptzString<6> | null;
+    createdAt: TimestamptzString<6>;
+    id: CodecTypes['pg/uuid@1']['output'];
+    idempotencyKey: Varchar<192>;
+    lastError: CodecTypes['pg/text@1']['output'] | null;
+    localDate: CodecTypes['pg/date-string@1']['output'];
+    lockedUntil: TimestamptzString<6> | null;
+    memberId: CodecTypes['pg/uuid@1']['output'];
+    nextAttemptAt: TimestamptzString<6>;
+    outboxId: CodecTypes['pg/uuid@1']['output'] | null;
+    payload: CodecTypes['pg/jsonb@1']['output'];
+    scheduledAt: TimestamptzString<6>;
+    status: CodecTypes['pg/text@1']['output'];
+    subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
+    taskType: CodecTypes['pg/text@1']['output'];
+    timeZone: CodecTypes['pg/text@1']['output'];
+    member: public_Members;
+    outbox: public_WhatsAppOutbox | null;
+    subscription: public_Subscriptions | null;
+    readonly [RelationKeys]?: 'member' | 'outbox' | 'subscription';
+  };
   export type public_ClassEnrollments = {
     approvedAt: TimestamptzString<6> | null;
     cancelledAt: TimestamptzString<6> | null;
@@ -2752,6 +2865,7 @@ export namespace Models {
     userId: CodecTypes['pg/uuid@1']['output'];
     whatsappConsent: CodecTypes['pg/jsonb@1']['output'] | null;
     attendances: public_Attendance[];
+    automationTasks: public_AutomationTasks[];
     classEnrollments: public_ClassEnrollments[];
     lockerAssignments: public_LockerAssignments[];
     notifications: public_Notifications[];
@@ -2763,6 +2877,7 @@ export namespace Models {
     workoutPlans: public_WorkoutPlans | null;
     readonly [RelationKeys]?:
       | 'attendances'
+      | 'automationTasks'
       | 'classEnrollments'
       | 'lockerAssignments'
       | 'notifications'
@@ -3003,6 +3118,7 @@ export namespace Models {
     id: CodecTypes['pg/uuid@1']['output'];
     isRenewal: CodecTypes['pg/bool@1']['output'];
     memberId: CodecTypes['pg/uuid@1']['output'];
+    paidPeriodStartsAt: TimestamptzString<6> | null;
     planId: CodecTypes['pg/uuid@1']['output'];
     planNameSnapshot: CodecTypes['pg/jsonb@1']['output'];
     priceAtPurchaseMinor: CodecTypes['pg/int8@1']['output'];
@@ -3012,6 +3128,7 @@ export namespace Models {
     updatedAt: TimestamptzString<6>;
     approvedBy: public_Users | null;
     attendances: public_Attendance[];
+    automationTasks: public_AutomationTasks[];
     currencies: public_Currencies;
     member: public_Members;
     payments: public_Payments[];
@@ -3020,6 +3137,7 @@ export namespace Models {
     readonly [RelationKeys]?:
       | 'approvedBy'
       | 'attendances'
+      | 'automationTasks'
       | 'currencies'
       | 'member'
       | 'payments'
@@ -3175,9 +3293,10 @@ export namespace Models {
     status: CodecTypes['pg/text@1']['output'];
     subscriptionId: CodecTypes['pg/uuid@1']['output'] | null;
     templateName: CodecTypes['pg/text@1']['output'] | null;
+    automationTasks: public_AutomationTasks[];
     members: public_Members | null;
     subscriptions: public_Subscriptions | null;
-    readonly [RelationKeys]?: 'members' | 'subscriptions';
+    readonly [RelationKeys]?: 'automationTasks' | 'members' | 'subscriptions';
   };
   export type public_WhatsAppSignupAttempts = {
     adminId: CodecTypes['pg/uuid@1']['output'];
@@ -3215,6 +3334,7 @@ export declare const models: {
   public: {
     Attendance: Models.public_Attendance;
     AuditLog: Models.public_AuditLog;
+    AutomationTasks: Models.public_AutomationTasks;
     ClassEnrollments: Models.public_ClassEnrollments;
     ClassSessions: Models.public_ClassSessions;
     ContentSections: Models.public_ContentSections;
@@ -3646,6 +3766,229 @@ type ContractBase = Omit<
                     readonly columns: readonly ['id'];
                   };
                   readonly name: 'audit_log_actor_id_fkey';
+                },
+              ];
+            };
+            readonly automation_tasks: {
+              columns: {
+                readonly attempts: {
+                  readonly dataType: 'pg/int4';
+                  readonly codecId: 'pg/int4@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/int4@1', 0>;
+                  };
+                  readonly many: false;
+                };
+                readonly cancelled_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly claim_token: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly completed_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly created_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly default: { readonly kind: 'function'; readonly expression: 'now()' };
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly idempotency_key: {
+                  readonly dataType: 'pg/varchar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly length: 192 };
+                  readonly many: false;
+                };
+                readonly last_error: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly local_date: {
+                  readonly dataType: 'pg/date';
+                  readonly codecId: 'pg/date-string@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly locked_until: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly member_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly next_attempt_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly outbox_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly payload: {
+                  readonly dataType: 'pg/jsonb';
+                  readonly codecId: 'pg/jsonb@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/jsonb@1', {}>;
+                  };
+                  readonly many: false;
+                };
+                readonly scheduled_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: false;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
+                readonly status: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/text@1', 'PENDING'>;
+                  };
+                  readonly many: false;
+                };
+                readonly subscription_id: {
+                  readonly dataType: 'pg/uuid';
+                  readonly codecId: 'pg/uuid@1';
+                  readonly nullable: true;
+                  readonly many: false;
+                };
+                readonly task_type: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly many: false;
+                };
+                readonly time_zone: {
+                  readonly dataType: 'pg/text';
+                  readonly codecId: 'pg/text@1';
+                  readonly nullable: false;
+                  readonly default: {
+                    readonly kind: 'literal';
+                    readonly value: DefaultLiteralValue<'pg/text@1', 'Asia/Beirut'>;
+                  };
+                  readonly many: false;
+                };
+              };
+              primaryKey: {
+                readonly columns: readonly ['id'];
+                readonly name: 'automation_tasks_pkey';
+              };
+              uniques: readonly [
+                {
+                  readonly columns: readonly ['idempotency_key'];
+                  readonly name: 'automation_tasks_idempotency_key_key';
+                },
+                {
+                  readonly columns: readonly ['outbox_id'];
+                  readonly name: 'automation_tasks_outbox_id_key';
+                },
+              ];
+              indexes: readonly [
+                {
+                  readonly name: 'automation_tasks_due_idx_123a1b72';
+                  readonly prefix: 'automation_tasks_due_idx';
+                  readonly columns: readonly ['next_attempt_at', 'scheduled_at', 'id'];
+                  readonly where: "(status = 'PENDING'::text)";
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'automation_tasks_lease_idx_87984414';
+                  readonly prefix: 'automation_tasks_lease_idx';
+                  readonly columns: readonly ['locked_until', 'id'];
+                  readonly where: "(status = 'PROCESSING'::text)";
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'automation_tasks_member_type_idx';
+                  readonly columns: readonly ['member_id', 'task_type'];
+                  readonly unique: false;
+                },
+                {
+                  readonly name: 'automation_tasks_subscription_idx';
+                  readonly columns: readonly ['subscription_id'];
+                  readonly unique: false;
+                },
+              ];
+              foreignKeys: readonly [
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'automation_tasks';
+                    readonly columns: readonly ['member_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'members';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'automation_tasks_member_id_fkey';
+                },
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'automation_tasks';
+                    readonly columns: readonly ['subscription_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'subscriptions';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'automation_tasks_subscription_id_fkey';
+                },
+                {
+                  readonly source: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'automation_tasks';
+                    readonly columns: readonly ['outbox_id'];
+                  };
+                  readonly target: {
+                    readonly namespaceId: 'public' & NamespaceId;
+                    readonly tableName: 'whatsapp_outbox';
+                    readonly columns: readonly ['id'];
+                  };
+                  readonly name: 'automation_tasks_outbox_id_fkey';
                 },
               ];
             };
@@ -6114,6 +6457,13 @@ type ContractBase = Omit<
                   readonly nullable: false;
                   readonly many: false;
                 };
+                readonly paid_period_starts_at: {
+                  readonly dataType: 'pg/timestamptz';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly nullable: true;
+                  readonly typeParams: { readonly precision: 6 };
+                  readonly many: false;
+                };
                 readonly plan_id: {
                   readonly dataType: 'pg/uuid';
                   readonly codecId: 'pg/uuid@1';
@@ -7627,6 +7977,10 @@ type ContractBase = Omit<
       readonly model: 'Attendance';
     };
     readonly audit_log: { readonly namespace: 'public' & NamespaceId; readonly model: 'AuditLog' };
+    readonly automation_tasks: {
+      readonly namespace: 'public' & NamespaceId;
+      readonly model: 'AutomationTasks';
+    };
     readonly class_enrollments: {
       readonly namespace: 'public' & NamespaceId;
       readonly model: 'ClassEnrollments';
@@ -8011,6 +8365,177 @@ type ContractBase = Omit<
                 readonly metadata: { readonly column: 'metadata' };
                 readonly subject: { readonly column: 'subject' };
                 readonly userAgent: { readonly column: 'user_agent' };
+              };
+            };
+          };
+          readonly AutomationTasks: {
+            readonly fields: {
+              readonly attempts: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/int4@1' };
+              };
+              readonly cancelledAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly claimToken: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly completedAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly createdAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly id: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly idempotencyKey: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'sql/varchar@1';
+                  readonly typeParams: { readonly length: 192 };
+                };
+              };
+              readonly lastError: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly localDate: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/date-string@1' };
+              };
+              readonly lockedUntil: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly memberId: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly nextAttemptAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly outboxId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly payload: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/jsonb@1' };
+              };
+              readonly scheduledAt: {
+                readonly nullable: false;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
+              readonly status: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly subscriptionId: {
+                readonly nullable: true;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
+              };
+              readonly taskType: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+              readonly timeZone: {
+                readonly nullable: false;
+                readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/text@1' };
+              };
+            };
+            readonly relations: {
+              readonly member: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Members';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: false;
+                readonly on: {
+                  readonly localFields: readonly ['memberId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+              readonly outbox: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'WhatsAppOutbox';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['outboxId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+              readonly subscription: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'Subscriptions';
+                };
+                readonly cardinality: 'N:1';
+                readonly nullable: true;
+                readonly on: {
+                  readonly localFields: readonly ['subscriptionId'];
+                  readonly targetFields: readonly ['id'];
+                };
+              };
+            };
+            readonly storage: {
+              readonly table: 'automation_tasks';
+              readonly namespaceId: 'public';
+              readonly fields: {
+                readonly attempts: { readonly column: 'attempts' };
+                readonly cancelledAt: { readonly column: 'cancelled_at' };
+                readonly claimToken: { readonly column: 'claim_token' };
+                readonly completedAt: { readonly column: 'completed_at' };
+                readonly createdAt: { readonly column: 'created_at' };
+                readonly id: { readonly column: 'id' };
+                readonly idempotencyKey: { readonly column: 'idempotency_key' };
+                readonly lastError: { readonly column: 'last_error' };
+                readonly localDate: { readonly column: 'local_date' };
+                readonly lockedUntil: { readonly column: 'locked_until' };
+                readonly memberId: { readonly column: 'member_id' };
+                readonly nextAttemptAt: { readonly column: 'next_attempt_at' };
+                readonly outboxId: { readonly column: 'outbox_id' };
+                readonly payload: { readonly column: 'payload' };
+                readonly scheduledAt: { readonly column: 'scheduled_at' };
+                readonly status: { readonly column: 'status' };
+                readonly subscriptionId: { readonly column: 'subscription_id' };
+                readonly taskType: { readonly column: 'task_type' };
+                readonly timeZone: { readonly column: 'time_zone' };
               };
             };
           };
@@ -9012,6 +9537,17 @@ type ContractBase = Omit<
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
                   readonly model: 'Attendance';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['memberId'];
+                };
+              };
+              readonly automationTasks: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'AutomationTasks';
                 };
                 readonly cardinality: '1:N';
                 readonly on: {
@@ -10558,6 +11094,14 @@ type ContractBase = Omit<
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
               };
+              readonly paidPeriodStartsAt: {
+                readonly nullable: true;
+                readonly type: {
+                  readonly kind: 'scalar';
+                  readonly codecId: 'pg/timestamptz-string@1';
+                  readonly typeParams: { readonly precision: 6 };
+                };
+              };
               readonly planId: {
                 readonly nullable: false;
                 readonly type: { readonly kind: 'scalar'; readonly codecId: 'pg/uuid@1' };
@@ -10620,6 +11164,17 @@ type ContractBase = Omit<
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
                   readonly model: 'Attendance';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['subscriptionId'];
+                };
+              };
+              readonly automationTasks: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'AutomationTasks';
                 };
                 readonly cardinality: '1:N';
                 readonly on: {
@@ -10700,6 +11255,7 @@ type ContractBase = Omit<
                 readonly id: { readonly column: 'id' };
                 readonly isRenewal: { readonly column: 'is_renewal' };
                 readonly memberId: { readonly column: 'member_id' };
+                readonly paidPeriodStartsAt: { readonly column: 'paid_period_starts_at' };
                 readonly planId: { readonly column: 'plan_id' };
                 readonly planNameSnapshot: { readonly column: 'plan_name_snapshot' };
                 readonly priceAtPurchaseMinor: { readonly column: 'price_at_purchase_minor' };
@@ -11597,6 +12153,17 @@ type ContractBase = Omit<
               };
             };
             readonly relations: {
+              readonly automationTasks: {
+                readonly to: {
+                  readonly namespace: 'public' & NamespaceId;
+                  readonly model: 'AutomationTasks';
+                };
+                readonly cardinality: '1:N';
+                readonly on: {
+                  readonly localFields: readonly ['id'];
+                  readonly targetFields: readonly ['outboxId'];
+                };
+              };
               readonly members: {
                 readonly to: {
                   readonly namespace: 'public' & NamespaceId;
@@ -11904,6 +12471,14 @@ type ContractBase = Omit<
           readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
           readonly ref: {
             readonly entry: 'audit_log';
+            readonly field: 'id';
+            readonly namespace: 'public';
+          };
+        },
+        {
+          readonly onCreate: { readonly id: 'uuidv7'; readonly kind: 'generator' };
+          readonly ref: {
+            readonly entry: 'automation_tasks';
             readonly field: 'id';
             readonly namespace: 'public';
           };

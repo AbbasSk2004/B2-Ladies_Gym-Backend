@@ -76,10 +76,10 @@ process.on("unhandledRejection", (reason) => {
 
 const app = await bootstrap();
 
-// Calendar jobs must run even when no member visits the site. Hold a single
-// runtime guard for the explicitly enabled scheduler's application lifetime;
-// an arbitrary timeout here would silently miss future birthdays/reminders.
-// JOBS_ENABLED=false retains scale-to-zero. This affects Compute uptime/cost.
+// Transitional calendar/recovery jobs still need an awake process. Preserve
+// this guard until a reliable replacement execution trigger has been selected
+// and verified for every remaining timed job. Event drains use scoped waitUntil.
+// Future task storage alone does not justify releasing this lifetime guard.
 if (app.get<AppConfig>(APP_CONFIG).jobs.enabled) {
   const guard = new KeepAwakeGuard();
   const release = () => guard.release();

@@ -1,0 +1,449 @@
+[
+  {
+    "id": "table.automation_tasks",
+    "label": "Create table \"automation_tasks\"",
+    "summary": "Creates table \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "table",
+        "name": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure table \"automation_tasks\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create table \"automation_tasks\"",
+        "sql": "CREATE TABLE \"public\".\"automation_tasks\" (\n  \"attempts\" int4 DEFAULT 0 NOT NULL,\n  \"cancelled_at\" timestamptz(6),\n  \"claim_token\" uuid,\n  \"completed_at\" timestamptz(6),\n  \"created_at\" timestamptz(6) DEFAULT (now()) NOT NULL,\n  \"id\" uuid NOT NULL,\n  \"idempotency_key\" character varying(192) NOT NULL,\n  \"last_error\" text,\n  \"local_date\" date NOT NULL,\n  \"locked_until\" timestamptz(6),\n  \"member_id\" uuid NOT NULL,\n  \"next_attempt_at\" timestamptz(6) NOT NULL,\n  \"outbox_id\" uuid,\n  \"payload\" jsonb DEFAULT '{}'::jsonb NOT NULL,\n  \"scheduled_at\" timestamptz(6) NOT NULL,\n  \"status\" text DEFAULT 'PENDING' NOT NULL,\n  \"subscription_id\" uuid,\n  \"task_type\" text NOT NULL,\n  \"time_zone\" text DEFAULT 'Asia/Beirut' NOT NULL,\n  CONSTRAINT \"automation_tasks_pkey\" PRIMARY KEY (\"id\"),\n  CONSTRAINT \"automation_allowed_states_fbe20d92\" CHECK ((status IN ('PENDING','PROCESSING','QUEUED','COMPLETED','CANCELLED','SUPPRESSED','FAILED'))),\n  CONSTRAINT \"automation_allowed_task_types_5dde66b3\" CHECK ((task_type IN ('BIRTHDAY','MEMBERSHIP_REMINDER','MEMBERSHIP_EXPIRY'))),\n  CONSTRAINT \"automation_business_timezone_e4f97933\" CHECK ((time_zone = 'Asia/Beirut')),\n  CONSTRAINT \"automation_nonnegative_attempts_226ad9bf\" CHECK ((attempts >= 0))\n)",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify table \"automation_tasks\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "column.public.subscriptions.paid_period_starts_at",
+    "label": "Add column \"paid_period_starts_at\" to \"subscriptions\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "column",
+        "name": "paid_period_starts_at",
+        "table": "subscriptions"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure column \"paid_period_starts_at\" is missing",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "subscriptions",
+          "paid_period_starts_at"
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add column \"paid_period_starts_at\"",
+        "sql": "ALTER TABLE \"public\".\"subscriptions\" ADD COLUMN \"paid_period_starts_at\" timestamptz(6)"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify column \"paid_period_starts_at\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"information_schema\".\"columns\" WHERE (\"table_schema\" = $1 AND \"table_name\" = $2 AND \"column_name\" = $3)) AS \"result\"",
+        "params": [
+          "public",
+          "subscriptions",
+          "paid_period_starts_at"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.automation_tasks.automation_tasks_idempotency_key_key",
+    "label": "Add unique constraint on \"automation_tasks\" (idempotency_key)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "automation_tasks_idempotency_key_key",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"automation_tasks_idempotency_key_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_idempotency_key_key",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"automation_tasks_idempotency_key_key\"",
+        "sql": "ALTER TABLE \"public\".\"automation_tasks\" ADD CONSTRAINT \"automation_tasks_idempotency_key_key\" UNIQUE (\"idempotency_key\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"automation_tasks_idempotency_key_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_idempotency_key_key",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "unique.automation_tasks.automation_tasks_outbox_id_key",
+    "label": "Add unique constraint on \"automation_tasks\" (outbox_id)",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "unique",
+        "name": "automation_tasks_outbox_id_key",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure constraint \"automation_tasks_outbox_id_key\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_outbox_id_key",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add unique constraint \"automation_tasks_outbox_id_key\"",
+        "sql": "ALTER TABLE \"public\".\"automation_tasks\" ADD CONSTRAINT \"automation_tasks_outbox_id_key\" UNIQUE (\"outbox_id\")"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify constraint \"automation_tasks_outbox_id_key\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_outbox_id_key",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.automation_tasks.automation_tasks_due_idx_123a1b72",
+    "label": "Create index \"automation_tasks_due_idx_123a1b72\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "automation_tasks_due_idx_123a1b72",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"automation_tasks_due_idx_123a1b72\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_due_idx_123a1b72\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"automation_tasks_due_idx_123a1b72\"",
+        "sql": "CREATE INDEX \"automation_tasks_due_idx_123a1b72\" ON \"public\".\"automation_tasks\" (\"next_attempt_at\", \"scheduled_at\", \"id\") WHERE ((status = 'PENDING'::text))",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"automation_tasks_due_idx_123a1b72\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_due_idx_123a1b72\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.automation_tasks.automation_tasks_lease_idx_87984414",
+    "label": "Create index \"automation_tasks_lease_idx_87984414\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "automation_tasks_lease_idx_87984414",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"automation_tasks_lease_idx_87984414\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_lease_idx_87984414\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"automation_tasks_lease_idx_87984414\"",
+        "sql": "CREATE INDEX \"automation_tasks_lease_idx_87984414\" ON \"public\".\"automation_tasks\" (\"locked_until\", \"id\") WHERE ((status = 'PROCESSING'::text))",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"automation_tasks_lease_idx_87984414\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_lease_idx_87984414\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.automation_tasks.automation_tasks_member_type_idx",
+    "label": "Create index \"automation_tasks_member_type_idx\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "automation_tasks_member_type_idx",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"automation_tasks_member_type_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_member_type_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"automation_tasks_member_type_idx\"",
+        "sql": "CREATE INDEX \"automation_tasks_member_type_idx\" ON \"public\".\"automation_tasks\" (\"member_id\", \"task_type\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"automation_tasks_member_type_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_member_type_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "index.automation_tasks.automation_tasks_subscription_idx",
+    "label": "Create index \"automation_tasks_subscription_idx\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "index",
+        "name": "automation_tasks_subscription_idx",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure index \"automation_tasks_subscription_idx\" does not exist",
+        "sql": "SELECT (to_regclass($1)) IS NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_subscription_idx\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "create index \"automation_tasks_subscription_idx\"",
+        "sql": "CREATE INDEX \"automation_tasks_subscription_idx\" ON \"public\".\"automation_tasks\" (\"subscription_id\")",
+        "params": []
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify index \"automation_tasks_subscription_idx\" exists",
+        "sql": "SELECT (to_regclass($1)) IS NOT NULL AS \"result\"",
+        "params": [
+          "\"public\".\"automation_tasks_subscription_idx\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.automation_tasks.automation_tasks_member_id_fkey",
+    "label": "Add foreign key \"automation_tasks_member_id_fkey\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "automation_tasks_member_id_fkey",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"automation_tasks_member_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_member_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"automation_tasks_member_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"automation_tasks\"\nADD CONSTRAINT \"automation_tasks_member_id_fkey\"\nFOREIGN KEY (\"member_id\")\nREFERENCES \"public\".\"members\" (\"id\")\nON DELETE RESTRICT\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"automation_tasks_member_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_member_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.automation_tasks.automation_tasks_subscription_id_fkey",
+    "label": "Add foreign key \"automation_tasks_subscription_id_fkey\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "automation_tasks_subscription_id_fkey",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"automation_tasks_subscription_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_subscription_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"automation_tasks_subscription_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"automation_tasks\"\nADD CONSTRAINT \"automation_tasks_subscription_id_fkey\"\nFOREIGN KEY (\"subscription_id\")\nREFERENCES \"public\".\"subscriptions\" (\"id\")\nON DELETE SET NULL\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"automation_tasks_subscription_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_subscription_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  },
+  {
+    "id": "foreignKey.automation_tasks.automation_tasks_outbox_id_fkey",
+    "label": "Add foreign key \"automation_tasks_outbox_id_fkey\" on \"automation_tasks\"",
+    "operationClass": "additive",
+    "target": {
+      "id": "postgres",
+      "details": {
+        "schema": "public",
+        "objectType": "foreignKey",
+        "name": "automation_tasks_outbox_id_fkey",
+        "table": "automation_tasks"
+      }
+    },
+    "precheck": [
+      {
+        "description": "ensure FK \"automation_tasks_outbox_id_fkey\" does not exist",
+        "sql": "SELECT NOT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_outbox_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ],
+    "execute": [
+      {
+        "description": "add FK \"automation_tasks_outbox_id_fkey\"",
+        "sql": "ALTER TABLE \"public\".\"automation_tasks\"\nADD CONSTRAINT \"automation_tasks_outbox_id_fkey\"\nFOREIGN KEY (\"outbox_id\")\nREFERENCES \"public\".\"whatsapp_outbox\" (\"id\")\nON DELETE RESTRICT\nON UPDATE CASCADE"
+      }
+    ],
+    "postcheck": [
+      {
+        "description": "verify FK \"automation_tasks_outbox_id_fkey\" exists",
+        "sql": "SELECT EXISTS (SELECT 1 AS \"one\" FROM \"pg_constraint\" AS \"c\" INNER JOIN \"pg_namespace\" AS \"n\" ON \"n\".\"oid\" = \"c\".\"connamespace\" WHERE (\"c\".\"conname\" = $1 AND \"n\".\"nspname\" = $2 AND \"c\".\"conrelid\" = to_regclass($3))) AS \"result\"",
+        "params": [
+          "automation_tasks_outbox_id_fkey",
+          "public",
+          "\"public\".\"automation_tasks\""
+        ]
+      }
+    ]
+  }
+]

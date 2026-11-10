@@ -162,7 +162,7 @@ export class AttendanceService {
   private async requireSubscription(tx: TxContext, subscriptionId: string, memberId: string, active: boolean) {
     const subscription = await tx.orm.public.Subscriptions
       .where({ id: subscriptionId })
-      .select('id', 'memberId', 'planId', 'planNameSnapshot', 'status', 'startsAt', 'endsAt')
+      .select('id', 'memberId', 'planId', 'planNameSnapshot', 'status', 'startsAt', 'endsAt', 'paidPeriodStartsAt')
       .forUpdate()
       .first();
     if (!subscription || subscription.memberId !== memberId || (active && !isSubscriptionUsable(subscription))) {

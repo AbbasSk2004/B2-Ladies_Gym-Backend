@@ -82,7 +82,8 @@ command -v pg_restore >/dev/null 2>&1 || fail \
 
 # Integrity, when the backup script's manifest travelled with the dump.
 if [[ -f "${DUMP_FILE}.sha256" ]]; then
-  EXPECTED="$(cut -d' ' -f1 < "${DUMP_FILE}.sha256")"
+  # Older manifests contain additional metadata lines after the checksum.
+  EXPECTED="$(head -n 1 "${DUMP_FILE}.sha256" | cut -d' ' -f1)"
   ACTUAL="$(sha256sum "$DUMP_FILE" | cut -d' ' -f1)"
   if [[ "$EXPECTED" != "$ACTUAL" ]]; then
     fail "Checksum mismatch. The file on disk is not the file that was written.

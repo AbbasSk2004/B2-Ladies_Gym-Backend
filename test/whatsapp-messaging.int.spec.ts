@@ -15,6 +15,7 @@ import {
   WhatsAppGraphError,
 } from "../src/domain/whatsapp/whatsapp-graph";
 import { WhatsAppMessagingService } from "../src/domain/whatsapp/whatsapp-messaging.service";
+import { AutomationService } from "../src/domain/automation/automation.service";
 import { resetDatabase } from "./helpers/test-app";
 
 describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
@@ -77,7 +78,15 @@ describe("Durable WhatsApp outbound delivery with mocked Meta", () => {
     };
     const graph = { request, list } as unknown as WhatsAppGraphClient;
     connection = new WhatsAppConnectionService(prisma, graph, config);
-    messaging = new WhatsAppMessagingService(prisma, connection, graph, config);
+    messaging = new WhatsAppMessagingService(
+      prisma,
+      connection,
+      graph,
+      config,
+      new AutomationService(prisma, config),
+    );
+    // Drive delivery explicitly; Meta is mocked and background signals are tested separately.
+    jest.spyOn(messaging, "signalPending").mockImplementation(() => {});
     const timestamp = asTimestamp<User["updatedAt"]>(new Date());
     const user = await prisma.orm.public.Users.create({
       role: "MEMBER",

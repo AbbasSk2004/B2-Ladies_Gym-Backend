@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type { TimestamptzString } from '@prisma/orm-postgres/target/codec-types';
 import { asTimestamp } from '../../core/prisma/types';
-import { isSubscriptionUsable, paidPeriodStart } from '../memberships/subscription-period';
+import { effectiveSubscriptionEnd, isSubscriptionUsable, paidPeriodStart, subscriptionEndAfter, subscriptionEndExpression } from '../memberships/subscription-period';
+import { db } from '../../core/prisma/db';
 import type { TxContext } from '../../core/prisma/db';
 
 /**
@@ -12,7 +13,7 @@ import type { TxContext } from '../../core/prisma/db';
  * has — and only `orm` is read from it either way.
  */
 type OrmClient = Pick<TxContext, 'orm'>;
-const ACCESS_FIELDS = ['id', 'planId', 'status', 'startsAt', 'endsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot', 'isRenewal', 'durationDaysAtPurchase'] as const;
+const ACCESS_FIELDS = ['id', 'planId', 'status', 'startsAt', 'endsAt', 'paidPeriodStartsAt', 'currencyAtPurchaseCode', 'entitlementSnapshot', 'isRenewal', 'durationDaysAtPurchase'] as const;
 
 /** Why a member may or may not take a class. Mirrors the frontend's reasons. */
 export type ClassAccessReason =
@@ -109,7 +110,7 @@ export class ClassPricingService {
       .where((s) => s.memberId.eq(memberId))
       .where((s) => s.status.eq('ACTIVE'))
       .where((s) => s.startsAt.lte(selectionTime))
-      .where((s) => s.endsAt.gt(selectionTime))
+      .where((s) => subscriptionEndAfter(db.raw, s.endsAt, new Date(selectionTime), s.paidPeriodStartsAt))
       .select(...ACCESS_FIELDS)
       // Several plans may now be active; keep the newest plan's pricing rule
       // deterministic, matching the current-membership presentation.
@@ -166,7 +167,7 @@ export class ClassPricingService {
         .where({ memberId })
         .where((s) => s.planId.eq(selectedPlanId))
         .where((s) => s.status.eq('EXPIRED'))
-        .where((s) => s.endsAt.eq(boundary))
+        .where((s) => db.raw.sql`${subscriptionEndExpression(db.raw, s.endsAt, s.paidPeriodStartsAt)}=${boundary}::timestamptz`.returns('pg/bool@1').buildAst())
         .select(...ACCESS_FIELDS)
         .first();
       if (!previous) break;
@@ -184,7 +185,7 @@ export class ClassPricingService {
     // locals so the narrowing reaches the allowance count's predicate closures.
     const periodStart = cycleStart && cycleStart.getTime() <= Date.parse(now)
       ? asTimestamp<TimestamptzString<6>>(cycleStart) : subscription.startsAt;
-    const periodEnd = subscription.endsAt;
+    const periodEnd = subscription.endsAt ? asTimestamp<TimestamptzString<6>>(effectiveSubscriptionEnd(subscription.endsAt, subscription.paidPeriodStartsAt)) : null;
     if (!periodStart || !periodEnd) {
       return sessionPrice({
         mode: 'NONE',

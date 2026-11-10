@@ -236,6 +236,10 @@ export function safeWhatsAppSync(value: unknown) {
 
 @Injectable()
 export class WhatsAppConnectionService {
+  // Only successful schema discovery is stable. Credentials, consent and
+  // connection state are still read for each operation; missing tables retry.
+  private schemaReady = false;
+  private directoryReady = false;
   constructor(
     private readonly prisma: PrismaService,
     private readonly graph: WhatsAppGraphClient,
@@ -248,6 +252,7 @@ export class WhatsAppConnectionService {
       !this.config.whatsapp.webhookVerifyToken
     )
       return false;
+    if (this.schemaReady) return true;
     const [row] = await this.prisma.runtime().query(
       this.prisma.raw.sql`
       SELECT to_regclass('public.whatsapp_inbox') IS NOT NULL
@@ -257,7 +262,8 @@ export class WhatsAppConnectionService {
         .returnsRow({ ready: "pg/bool@1" })
         .build(),
     );
-    return row?.ready === true;
+    this.schemaReady = row?.ready === true;
+    return this.schemaReady;
   }
 
   private async connection() {
@@ -287,15 +293,18 @@ export class WhatsAppConnectionService {
 
   async getStatus() {
     const webhookReady = await this.webhookReady();
-    const [directory] = webhookReady
-      ? await this.prisma.runtime().query(
-          this.prisma.raw.sql`
+    const [directory] = this.directoryReady
+      ? [{ ready: true }]
+      : webhookReady
+        ? await this.prisma.runtime().query(
+            this.prisma.raw.sql`
           SELECT to_regclass('public.whatsapp_contacts') IS NOT NULL AS ready
         `
-            .returnsRow({ ready: "pg/bool@1" })
-            .build(),
-        )
-      : [];
+              .returnsRow({ ready: "pg/bool@1" })
+              .build(),
+          )
+        : [];
+    if (directory?.ready) this.directoryReady = true;
     const row = webhookReady ? await this.connection() : null;
     const [activity] =
       webhookReady && row

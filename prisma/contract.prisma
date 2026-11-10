@@ -90,6 +90,7 @@ namespace public {
   }
 
   model Members {
+    automationTasks AutomationTasks[]
     id                Uuid                  @id(map: "members_pkey") @default(uuid(7))
     userId            Uuid                  @map("user_id")
     memberSince       TimestamptzString(6)  @default(now()) @map("member_since")
@@ -291,6 +292,40 @@ namespace public {
     @@map("job_locks")
   }
 
+  model AutomationTasks {
+    id Uuid @id(map: "automation_tasks_pkey") @default(uuid(7))
+    idempotencyKey VarChar(192) @unique(map: "automation_tasks_idempotency_key_key") @map("idempotency_key")
+    taskType String @map("task_type")
+    memberId Uuid @map("member_id")
+    subscriptionId Uuid? @map("subscription_id")
+    scheduledAt TimestamptzString(6) @map("scheduled_at")
+    nextAttemptAt TimestamptzString(6) @map("next_attempt_at")
+    localDate DateString @map("local_date")
+    timeZone String @default("Asia/Beirut") @map("time_zone")
+    payload Jsonb @default(json`{}`)
+    status String @default("PENDING")
+    attempts Int @default(0)
+    claimToken Uuid? @map("claim_token")
+    lockedUntil TimestamptzString(6)? @map("locked_until")
+    outboxId Uuid? @unique(map: "automation_tasks_outbox_id_key") @map("outbox_id")
+    createdAt TimestamptzString(6) @default(now()) @map("created_at")
+    completedAt TimestamptzString(6)? @map("completed_at")
+    cancelledAt TimestamptzString(6)? @map("cancelled_at")
+    lastError String? @map("last_error")
+    member Members @relation(fields: [memberId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "automation_tasks_member_id_fkey", index: false)
+    subscription Subscriptions? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull, onUpdate: Cascade, map: "automation_tasks_subscription_id_fkey", index: false)
+    outbox WhatsAppOutbox? @relation(fields: [outboxId], references: [id], onDelete: Restrict, onUpdate: Cascade, map: "automation_tasks_outbox_id_fkey", index: false)
+    @@index([nextAttemptAt, scheduledAt, id], name: "automation_tasks_due_idx", where: "(status = 'PENDING'::text)")
+    @@index([lockedUntil, id], name: "automation_tasks_lease_idx", where: "(status = 'PROCESSING'::text)")
+    @@index([memberId, taskType], map: "automation_tasks_member_type_idx")
+    @@index([subscriptionId], map: "automation_tasks_subscription_idx")
+    @@check(expression: "(task_type IN ('BIRTHDAY','MEMBERSHIP_REMINDER','MEMBERSHIP_EXPIRY'))", name: "automation_allowed_task_types")
+    @@check(expression: "(status IN ('PENDING','PROCESSING','QUEUED','COMPLETED','CANCELLED','SUPPRESSED','FAILED'))", name: "automation_allowed_states")
+    @@check(expression: "(attempts >= 0)", name: "automation_nonnegative_attempts")
+    @@check(expression: "(time_zone = 'Asia/Beirut')", name: "automation_business_timezone")
+    @@map("automation_tasks")
+  }
+
   model LockerKeys {
     id                Uuid                 @id(map: "locker_keys_pkey") @default(uuid(7))
     label             VarChar(32)
@@ -434,6 +469,7 @@ namespace public {
   }
 
   model Subscriptions {
+    automationTasks        AutomationTasks[]
     whatsappOutbox         WhatsAppOutbox[]
     id                     Uuid                      @id(map: "subscriptions_pkey") @default(uuid(7))
     memberId               Uuid                      @map("member_id")
@@ -447,6 +483,7 @@ namespace public {
     requestedAt            TimestamptzString(6)      @default(now()) @map("requested_at")
     startsAt               TimestamptzString(6)?     @map("starts_at")
     endsAt                 TimestamptzString(6)?     @map("ends_at")
+    paidPeriodStartsAt     TimestamptzString(6)?     @map("paid_period_starts_at")
     approvedAt             TimestamptzString(6)?     @map("approved_at")
     approvedById           Uuid?                     @map("approved_by_id")
     isRenewal              Boolean                   @default(false) @map("is_renewal")
@@ -751,6 +788,7 @@ namespace public {
   }
 
   model WhatsAppOutbox {
+    automationTasks AutomationTasks[]
     id Uuid @id(map: "whatsapp_outbox_pkey") @default(uuid(7))
     dedupeKey String @unique(map: "whatsapp_outbox_dedupe_key_key") @map("dedupe_key")
     memberId Uuid? @map("member_id")

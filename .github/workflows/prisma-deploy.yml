@@ -50,9 +50,10 @@ on:
       - main
 
 # Prevent concurrent Production deployments, but don't cancel an in-flight
-# deployment halfway through. `github.ref` keeps the lock scoped to the branch.
+# deployment halfway through. The fixed group also serializes future rollbacks.
 concurrency:
-  group: prisma-deploy-${{ github.ref }}
+  # Deployments, cleanup, and any future rollback workflow must use this group.
+  group: prisma-production-b2-api
   cancel-in-progress: false
 
 # OIDC authentication requires id-token write; contents read for checkout
@@ -113,6 +114,9 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run typecheck
+
+      - name: Verify backup and version cleanup safeguards with mocks
+        run: node --test test/scripts/*.test.mjs
 
       - name: Replay checked-in migration graph and verify contract
         env:
@@ -248,6 +252,10 @@ jobs:
 
       # No `stage:` input — `main` is the default branch, so the action derives
       # the production stage. Passing a stage here is what would break that.
+      - name: Record deployment start
+        id: deployment-start
+        run: echo "started-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to Prisma Compute
         id: deploy
         uses: prisma/cloud-deploy-action@v1
@@ -255,6 +263,14 @@ jobs:
           module: compute/module.ts
           build-command: npm run build:compute
           install-command: npm ci
+
+      - name: Verify production health and stop obsolete API versions
+        if: success() && steps.deploy.outcome == 'success'
+        env:
+          DEPLOYMENT_STARTED_AT: ${{ steps.deployment-start.outputs.started-at }}
+        # Reuses GitHub OIDC; no permanent platform token is required.
+        # This never deletes version artifacts, services, branches, or databases.
+        run: node scripts/prisma-version-cleanup.mjs --apply
 
       - name: Deployment summary
         if: success()
@@ -292,12 +308,13 @@ jobs:
       - name: Deployment failed
         if: failure()
         run: |
-          echo "❌ Production deployment failed"
+          echo "❌ Production deployment or verification failed"
           echo ""
           echo "Outcome: ${{ steps.deploy.outputs.outcome }}"
           echo ""
-          echo "Production is still serving the previous build — Composer converges, so"
-          echo "a failed deploy does not take the running version down."
+          echo "Inspect the action outcome and current live version before reporting status."
+          echo "A health or cleanup failure can happen after a deployment became live."
+          echo "Cleanup preserves the protected live version and retained rollback artifacts."
           echo ""
           echo "Common issues:"
           echo "  - Repository not connected to Prisma Console"

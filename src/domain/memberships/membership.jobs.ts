@@ -32,7 +32,7 @@ export class MembershipJobs {
   /** Lapses memberships whose period has ended. Correctness, not housekeeping. */
   @Cron(CronExpression.EVERY_10_MINUTES, { name: "membership-expiry" })
   async expireMemberships(): Promise<void> {
-    if (!this.config.jobs.enabled) return;
+    if (!this.config.jobs.enabled || this.config.automation.enabled) return;
 
     const expired = await this.prisma.withAdvisoryLock(
       JOB_LOCKS.MEMBERSHIP_EXPIRY,
@@ -47,7 +47,7 @@ export class MembershipJobs {
   /** Warns members whose membership is about to end. Runs once each morning. */
   @Cron("0 9 * * *", { name: "membership-reminders", timeZone: GYM_TIME_ZONE })
   async remindExpiring(): Promise<void> {
-    if (!this.config.jobs.enabled) return;
+    if (!this.config.jobs.enabled || this.config.automation.enabled) return;
 
     const warned = await this.prisma.withAdvisoryLock(
       JOB_LOCKS.MEMBERSHIP_REMINDERS,

@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { cleanupVersions, githubCredential, verifyHealth } from '../../scripts/prisma-version-cleanup.mjs';
+
+const workspaceId = 'lduo6jagorlymxj35etpbphq';
+const projectId = 'proj_oylx84p1wtsdq915hgeafuax';
+const service = { id: 'cps_i5jw9r5pk7epxwpjejm1z2g6', name: 'api' };
+const branch = { id: 'br_awnjk9hs59ibfp8yoa5m4kx5', name: 'main', role: 'production' };
+const live = { id: 'live-version', status: 'running', live: true, createdAt: '2026-11-10T12:00:00Z', url: 'https://live.example' };
+const old = { id: 'old-version', status: 'running', live: false, createdAt: '2026-11-01T12:00:00Z', url: 'https://old.example' };
+const deployedAfter = '2026-11-10T11:55:00Z';
+
+function harness({ versions = [live, old], override = () => undefined, health = async () => {} } = {}) {
+  const calls = [];
+  const states = new Map(versions.map((version) => [version.id, { ...version }]));
+  let showCount = 0;
+  const cli = async (args) => {
+    calls.push(args);
+    const changed = override(args, { showCount, states });
+    if (changed !== undefined) return changed;
+    if (args[0] === 'auth') return { authenticated: true, verified: true, workspace: { id: workspaceId } };
+    if (args[0] === 'branch') return { projectId, branches: [branch] };
+    if (args[0] === 'service' && args[1] === 'show') {
+      showCount += 1;
+      assert.deepEqual(args.slice(-4), ['--project', projectId, '--branch', 'main']);
+      return { projectId, service, liveVersion: live, liveUrl: 'https://api.example' };
+    }
+    if (args[2] === 'list') return { projectId, service, versions };
+    if (args[2] === 'show') return { service, version: states.get(args[3]) };
+    if (args[2] === 'stop') {
+      const version = states.get(args[3]);
+      const alreadyInState = version.status === 'stopped';
+      version.status = 'stopped';
+      return { service, version: { ...version, live: null }, alreadyInState };
+    }
+    throw new Error('Unexpected command');
+  };
+  return { calls, states, run: (options = {}) => cleanupVersions({ cli, health, deployedAfter, ...options }) };
+}
+
+test('cleanup preserves live/newer/in-progress/stopped artifacts and only stops older running versions', async () => {
+  const h = harness({ versions: [live, old,
+    { ...old, id: 'newer', createdAt: '2026-11-11T12:00:00Z' },
+    { ...old, id: 'in-progress', status: 'building' },
+    { ...old, id: 'stopped', status: 'stopped' },
+    { ...old, id: 'unknown-live', live: null },
+    { ...old, id: 'invalid-date', createdAt: 'invalid' }] });
+  const result = await h.run({ apply: true });
+  assert.deepEqual(result.stopped, [old.id]);
+  assert.equal(result.liveId, live.id);
+  assert.deepEqual(h.calls.filter((args) => args[2] === 'stop').map((args) => args[3]), [old.id]);
+  assert.ok(h.calls.every((args) => !args.includes('delete')));
+  assert.equal(h.states.get(old.id).url, old.url);
+  assert.equal(h.calls.filter((args) => args[2] === 'show').length, 2, 'resolve candidate before and after stopping');
+  // A second run skips an already-stopped candidate.
+  assert.deepEqual((await h.run({ apply: true })).stopped, []);
+});
+
+test('preview performs verification without mutating any version', async () => {
+  const h = harness();
+  const result = await h.run();
+  assert.deepEqual(result.candidates, [old.id]);
+  assert.deepEqual(result.stopped, []);
+  assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+});
+
+test('wrong workspace, project, production branch ID/role, and service ID fail before a stop', async () => {
+  const cases = [
+    (args) => args[0] === 'auth' ? { authenticated: true, verified: true, workspace: { id: 'wrong' } } : undefined,
+    (args) => args[0] === 'branch' ? { projectId: 'wrong', branches: [branch] } : undefined,
+    (args) => args[0] === 'branch' ? { projectId, branches: [{ ...branch, id: 'preview-branch' }] } : undefined,
+    (args) => args[0] === 'branch' ? { projectId, branches: [{ ...branch, role: 'preview' }] } : undefined,
+    (args) => args[1] === 'show' ? { projectId, service: { ...service, id: 'different-api' }, liveVersion: live, liveUrl: live.url } : undefined,
+    (args) => args[2] === 'list' ? { projectId, service: { ...service, id: 'different-api' }, versions: [old] } : undefined,
+  ];
+  for (const override of cases) {
+    const h = harness({ override });
+    await assert.rejects(h.run({ apply: true }), /verified|identified|scope changed/);
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+});
+
+test('live deployment must be running and created by this successful workflow interval', async () => {
+  for (const badLive of [{ ...live, createdAt: '2026-11-09T12:00:00Z' }, { ...live, live: false }, { ...live, status: 'stopped' }]) {
+    const h = harness({ override: (args) => args[1] === 'show' ? { projectId, service, liveVersion: badLive, liveUrl: live.url } : undefined });
+    await assert.rejects(h.run({ apply: true }), /predates|identified/);
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+  await assert.rejects(harness().run({ deployedAfter: undefined }), /timestamp/);
+});
+
+test('concurrent routing change aborts before stopping the old version', async () => {
+  const h = harness({ override: (args, { showCount }) => args[1] === 'show' && showCount > 0
+    ? { projectId, service, liveVersion: { ...live, id: old.id }, liveUrl: live.url } : undefined });
+  await assert.rejects(h.run({ apply: true }), /Live version changed/);
+  assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+});
+
+test('candidate ownership/live/creation changes abort instead of stopping', async () => {
+  for (const candidate of [
+    { service: { ...service, id: 'other-service' }, version: old },
+    { service, version: { ...old, live: true } },
+    { service, version: { ...old, createdAt: live.createdAt } },
+  ]) {
+    const h = harness({ override: (args) => args[2] === 'show' ? candidate : undefined });
+    await assert.rejects(h.run({ apply: true }), /changed|older/);
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+});
+
+test('unhealthy production never permits a stop', async () => {
+  const h = harness({ health: async () => { throw new Error('not ready'); } });
+  await assert.rejects(h.run({ apply: true }), /not ready/);
+  assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+});
+
+test('failed stop verification fails the workflow', async () => {
+  const h = harness({ override: (args) => args[2] === 'stop' ? { service, version: old } : undefined });
+  await assert.rejects(h.run({ apply: true }), /Stop result/);
+});
+
+test('post-stop routing or retained artifact change cannot be reported as successful', async () => {
+  for (const change of [{ live: true }, { url: 'https://different-artifact.example' }]) {
+    const h = harness({ override: (args, { states }) => args[2] === 'show' && states.get(args[3])?.status === 'stopped'
+      ? { service, version: { ...states.get(args[3]), ...change } } : undefined });
+    await assert.rejects(h.run({ apply: true }), /state\/artifact/);
+    assert.deepEqual(h.calls.filter((args) => args[2] === 'stop').map((args) => args[3]), [old.id]);
+  }
+});
+
+test('health uses public unprefixed paths and validates readiness JSON, HTTPS and redirect refusal', async () => {
+  const urls = [];
+  await verifyHealth('https://api.example/api/v1', async (url, options) => {
+    urls.push(url.pathname);
+    assert.equal(options.redirect, 'error');
+    return { ok: true, json: async () => url.pathname === '/ready' ? { status: 'ok', database: true } : { status: 'ok' } };
+  });
+  assert.deepEqual(urls, ['/health', '/ready']);
+  await assert.rejects(verifyHealth('http://localhost', async () => {}), /HTTPS/);
+  for (const response of [
+    { ok: false },
+    { ok: true, json: async () => ({ status: 'error' }) },
+    { ok: true, json: async () => ({ status: 'ok', database: false }) },
+    { ok: true, json: async () => { throw new Error('invalid private output'); } },
+  ]) await assert.rejects(verifyHealth('https://api.example', async () => response), /failed|not ready|invalid health JSON/);
+});
+
+test('GitHub OIDC uses prisma-cloud audience and rejects a credential from a different workspace', async () => {
+  const env = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.example/oidc?request=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-request-secret' };
+  for (const id of [workspaceId, 'wrong-workspace']) {
+    const request = async (url, options) => {
+      if (url instanceof URL) {
+        assert.equal(url.searchParams.get('audience'), 'prisma-cloud');
+        assert.equal(options.headers.Authorization, 'Bearer github-request-secret');
+        return { ok: true, json: async () => ({ value: 'oidc-secret' }) };
+      }
+      assert.equal(url, 'https://api.prisma.io/v1/auth/github-actions/token');
+      assert.deepEqual(JSON.parse(options.body), { token: 'oidc-secret', expiresInSeconds: 600 });
+      return { ok: true, json: async () => ({ data: { workspaceId: id, type: 'serviceToken', value: 'prisma-secret' } }) };
+    };
+    if (id === workspaceId) assert.equal(await githubCredential(env, request), 'prisma-secret');
+    else await assert.rejects(githubCredential(env, request), /unexpected workspace/);
+  }
+  await assert.rejects(githubCredential({}), /OIDC credentials/);
+});

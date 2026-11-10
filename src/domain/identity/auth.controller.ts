@@ -59,6 +59,14 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  @Post('signup/verification/resend')
+  @HttpCode(HttpStatus.OK)
+  resendSignupVerification(@Body() body: SignupVerificationDto) {
+    return this.identity.resendWhatsAppSignup(body.pollToken);
+  }
+
+  @Public()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
@@ -66,8 +74,12 @@ export class AuthController {
     @Body() body: SignInDto,
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
-  ): Promise<{ ok: true }> {
+  ): Promise<{ ok: true } | Extract<Awaited<ReturnType<IdentityService['signIn']>>, { status: 'verification_required' }>> {
     const user = await this.identity.signIn(body, meta(req));
+    if ('status' in user) {
+      this.sessions.clearCookie(res, 'MEMBER');
+      return user;
+    }
     const token = await this.sessions.create(user.id, 'MEMBER', meta(req));
     this.sessions.setCookie(res, 'MEMBER', token);
     return { ok: true };

@@ -12,6 +12,9 @@ import {
 import { Throttle } from "@nestjs/throttler";
 import {
   IsBoolean,
+  IsInt,
+  Min,
+  Max,
   IsOptional,
   IsString,
   IsUUID,
@@ -24,6 +27,8 @@ import type { SessionUser } from "../../core/auth/session.service";
 import { WhatsAppConnectionService } from "./whatsapp-connection.service";
 import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
 import { PaginationQuery } from "../../core/http/pagination";
+import { AutomationService } from "../automation/automation.service";
+import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
 
 class CompleteSignupDto {
   @IsUUID() attemptId!: string;
@@ -38,6 +43,13 @@ class SyncDto {
 class AutomationsDto {
   @IsBoolean() enabled!: boolean;
 }
+class DispatchDto {
+  @IsOptional() @IsInt() @Min(1) @Max(50) limit?: number;
+}
+class BootstrapDto {
+  @IsOptional() @IsInt() @Min(1) @Max(100) limit?: number;
+  @IsOptional() @IsUUID() afterId?: string;
+}
 
 /** Existing admin audience, role and browser CSRF guards apply to every action. */
 @Controller("admin/whatsapp")
@@ -47,6 +59,8 @@ export class WhatsAppAdminController {
   constructor(
     private readonly connection: WhatsAppConnectionService,
     private readonly conversations: WhatsAppConversationsService,
+    private readonly tasks: AutomationService,
+    private readonly messages: WhatsAppMessagingService,
   ) {}
 
   @Get("conversations")
@@ -98,5 +112,23 @@ export class WhatsAppAdminController {
   @HttpCode(HttpStatus.OK)
   automations(@Body() input: AutomationsDto) {
     return this.connection.setAutomations(input.enabled);
+  }
+
+  /** Manual authenticated entry point; no production clock is registered. */
+  @Post("tasks/dispatch")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  async dispatch(@Body() input: DispatchDto) {
+    const result = await this.tasks.dispatchDue(input.limit);
+    if (result.queued) this.messages.signalPending();
+    return result;
+  }
+
+  /** Explicit, paginated rollout operation for accounts that predate the task hooks. */
+  @Post("tasks/bootstrap")
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  bootstrap(@Body() input: BootstrapDto) {
+    return this.tasks.bootstrapMembers(input.limit, input.afterId);
   }
 }

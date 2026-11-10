@@ -1,42 +1,8 @@
-name: Database backup
-
-# A nightly PostgreSQL dump, uploaded to Backblaze B2, keeping the newest ten.
-#
-# ─── TWO JOBS, AND WHY ───────────────────────────────────────────────────────
-#
-# `keepalive` exists because GitHub disables a repository's scheduled workflows
-# after 60 days without a commit. A gym's backend is exactly the kind of
-# repository that sits untouched for months, and a backup that silently stops is
-# worse than no backup at all — nobody notices until a restore is needed. The job
-# commits a one-line heartbeat whenever the tree is going stale, which resets the
-# clock.
-#
-# `backup` does the work.
-#
-# ─── WHAT IT NEEDS BEFORE IT CAN RUN ─────────────────────────────────────────
-#
-#   BACKUP_DATABASE_URL   A PostgreSQL connection string the runner can reach.
-#                         NOT the application's DATABASE_URL — see docs/deployment.md.
-#   B2_KEY_ID             Backblaze application key id.
-#   B2_APP_KEY            Backblaze application key.
-#   B2_BUCKET             The bucket name.
-#   B2_ENDPOINT           e.g. https://s3.us-west-004.backblazeb2.com
-#
-# Until those exist the job fails on purpose, loudly. A backup that runs and
-# uploads nowhere is not a backup, and a green tick would say it was.
-#
-# ─── THE RUNNER MUST BE ABLE TO REACH THE DATABASE ───────────────────────────
-#
-# GitHub's runners are on the public internet, so this requires the database to
-# accept a connection from outside the host. That is a real exposure and
-# docs/deployment.md sets out the safer alternative (run the dump on the server
-# over SSH). Whichever is used, the account in BACKUP_DATABASE_URL should be a
-# read-only role that can connect from the runner's addresses and nothing else.
+name: PostgreSQL backup to Backblaze B2
 
 on:
   schedule:
-    # 23:00 UTC ≈ 02:00 Asia/Beirut during summer time, 01:00 during winter.
-    # GitHub's cron is always UTC and does not follow daylight saving.
+    # The existing schedule remains 23:00 UTC (01:00 Beirut in winter).
     - cron: '0 23 * * *'
   workflow_dispatch:
     inputs:
@@ -45,178 +11,85 @@ on:
         required: false
         default: manual
 
-# The keepalive job pushes a commit; nothing else needs to write to the repo.
 permissions:
-  contents: write
+  contents: read
 
-# One backup at a time. A manual run must not race the nightly one into the same
-# object key.
 concurrency:
   group: db-backup
   cancel-in-progress: false
 
 jobs:
-  keepalive:
-    name: Keep the schedule alive
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Full history so the age of the newest commit can be read.
-          fetch-depth: 0
-
-      - name: Commit a heartbeat if the repository is going stale
-        run: |
-          set -euo pipefail
-
-          last_commit_epoch="$(git log -1 --format=%ct)"
-          now_epoch="$(date +%s)"
-          age_days=$(( (now_epoch - last_commit_epoch) / 86400 ))
-
-          echo "The newest commit is ${age_days} day(s) old."
-
-          # Comfortably inside GitHub's 60-day window, and far outside any
-          # normal working rhythm, so this only fires on a genuinely idle repo.
-          if [ "$age_days" -lt 40 ]; then
-            echo "Recent enough — GitHub will not disable this workflow yet."
-            exit 0
-          fi
-
-          echo "Older than 40 days. Committing a heartbeat to reset the timer."
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          mkdir -p .github/keepalive
-          {
-            echo "This file exists only to keep the repository active."
-            echo "GitHub disables scheduled workflows after 60 days without a commit,"
-            echo "and the nightly database backup must not stop on its own."
-            echo "The workflow rewrites it when the newest commit is over 40 days old."
-            echo
-            echo "last heartbeat: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-          } > .github/keepalive/README.txt
-
-          git add .github/keepalive/README.txt
-          git commit -m "chore(ci): keep scheduled workflows enabled"
-          git push
-        env:
-          # The default GITHUB_TOKEN is enough for a push to this repository.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   backup:
-    name: Dump and upload
-    runs-on: ubuntu-latest
-    needs: keepalive
+    name: Validate dump and verify private Backblaze upload
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+      BACKBLAZE_ENDPOINT: ${{ secrets.BACKBLAZE_ENDPOINT }}
+      BACKBLAZE_REGION: ${{ secrets.BACKBLAZE_REGION }}
+      BACKBLAZE_BUCKET: ${{ secrets.BACKBLAZE_BUCKET }}
+      BACKBLAZE_KEY_ID: ${{ secrets.BACKBLAZE_KEY_ID }}
+      BACKBLAZE_APPLICATION_KEY: ${{ secrets.BACKBLAZE_APPLICATION_KEY }}
+      # Set only after an isolated bucket test proves create-only conditional PUT.
+      BACKBLAZE_CONDITIONAL_WRITE_VERIFIED: ${{ vars.BACKBLAZE_CONDITIONAL_WRITE_VERIFIED }}
+      BACKUP_DIR: ${{ runner.temp }}/b2-postgres-backup
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install the PostgreSQL client
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check required configuration before any database connection
         run: |
-          set -euo pipefail
+          node --input-type=module - <<'JS'
+          import { backblazeConfig } from './scripts/backblaze-upload.mjs';
+          try {
+            if (!process.env.BACKUP_DATABASE_URL) throw new Error('Missing configuration: BACKUP_DATABASE_URL.');
+            backblazeConfig(process.env);
+            console.log('Backup configuration present; secret values remain hidden.');
+          } catch (error) { console.error(error.message); process.exitCode = 1; }
+          JS
+
+      - name: Install matching PostgreSQL client and verify AWS CLI
+        run: |
+          # Use the official PGDG repository; Ubuntu's default client may be older.
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends postgresql-client
+          sudo apt-get install -y --no-install-recommends postgresql-client-18
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/18/bin/pg_restore --version
+          aws --version
+          aws s3api put-object --generate-cli-skeleton input | node -e 'let input="";process.stdin.on("data",chunk=>input+=chunk);process.stdin.on("end",()=>{if(!Object.hasOwn(JSON.parse(input),"IfNoneMatch"))throw new Error("AWS CLI lacks conditional PUT support")})'
 
-      - name: Check the configuration this job needs
+      - name: Create and validate the custom-format dump
         env:
-          BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
-          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
-          B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
-          B2_BUCKET: ${{ secrets.B2_BUCKET }}
-          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          missing=""
-          for name in BACKUP_DATABASE_URL B2_KEY_ID B2_APP_KEY B2_BUCKET B2_ENDPOINT; do
-            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::Missing repository secret(s):$missing"
-            echo "See docs/deployment.md § Backups. Nothing was backed up."
-            exit 1
-          fi
-          echo "Configuration present."
+          PG_DUMP_BIN: /usr/lib/postgresql/18/bin/pg_dump
+          PG_RESTORE_BIN: /usr/lib/postgresql/18/bin/pg_restore
+        run: node scripts/db-backup.mjs
 
-      - name: Take the dump
+      - name: Upload without overwriting and verify downloaded SHA-256
         env:
-          # A dedicated connection string for backups, not the application's.
-          DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
-          BACKUP_DIR: ${{ runner.temp }}/backup
-          # Retention is enforced in the bucket below; keeping ten copies on the
-          # runner as well would only waste the runner's disk.
-          BACKUP_KEEP: '0'
+          PG_RESTORE_BIN: /usr/lib/postgresql/18/bin/pg_restore
+        run: node scripts/backblaze-upload.mjs
+
+      - name: Record verified backup completion
+        if: success()
         run: |
-          set -euo pipefail
-          mkdir -p "$BACKUP_DIR"
-          bash scripts/db-backup.sh
-          ls -lh "$BACKUP_DIR"
+          echo "Custom PostgreSQL archive and integrity manifests uploaded to the private Backblaze bucket and read back for SHA-256 verification." >> "$GITHUB_STEP_SUMMARY"
+          echo "Historical backups are never deleted by this workflow. Retention is configured in Backblaze bucket lifecycle settings." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload to Backblaze B2
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APP_KEY }}
-          AWS_DEFAULT_REGION: us-east-1
-          B2_BUCKET: ${{ secrets.B2_BUCKET }}
-          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
-          BACKUP_DIR: ${{ runner.temp }}/backup
+      - name: Remove runner temporary backup files
+        if: always()
         run: |
-          set -euo pipefail
-
-          # Two objects per backup: the archive and its checksum manifest. The
-          # manifest is what a restore reads to prove the file it has is the file
-          # that was written.
-          for file in "$BACKUP_DIR"/*.dump "$BACKUP_DIR"/*.dump.sha256; do
-            [ -e "$file" ] || continue
-            echo "Uploading $(basename "$file")"
-            aws s3 cp "$file" "s3://${B2_BUCKET}/postgres/$(basename "$file")" \
-              --endpoint-url "$B2_ENDPOINT" \
-              --only-show-errors
-          done
-
-      - name: Keep only the newest ten backups
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_APP_KEY }}
-          AWS_DEFAULT_REGION: us-east-1
-          B2_BUCKET: ${{ secrets.B2_BUCKET }}
-          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
-          KEEP: '10'
-        run: |
-          set -euo pipefail
-
-          # Keys are `postgres/ladies_gym_<UTC timestamp>.dump`, so sorting them
-          # is sorting them by age — no listing metadata is needed.
-          mapfile -t keys < <(
-            aws s3api list-objects-v2 \
-              --bucket "$B2_BUCKET" \
-              --prefix "postgres/" \
-              --endpoint-url "$B2_ENDPOINT" \
-              --query 'Contents[].Key' --output text \
-              | tr '\t' '\n' | grep -E '\.dump$' | sort
-          )
-
-          total="${#keys[@]}"
-          echo "Archive objects in the bucket: $total"
-
-          if (( total <= KEEP )); then
-            echo "Nothing to prune (keeping $KEEP)."
-            exit 0
-          fi
-
-          drop=$(( total - KEEP ))
-          echo "Removing the $drop oldest archive(s), and their manifests."
-
-          for (( i = 0; i < drop; i++ )); do
-            key="${keys[$i]}"
-            echo "  deleting $key"
-            aws s3api delete-object --bucket "$B2_BUCKET" --key "$key" \
-              --endpoint-url "$B2_ENDPOINT" --only-show-errors
-            # The manifest is derived from the archive's name, so it can be
-            # deleted by name rather than by listing again.
-            aws s3api delete-object --bucket "$B2_BUCKET" --key "${key}.sha256" \
-              --endpoint-url "$B2_ENDPOINT" --only-show-errors || true
-          done
-
-          echo "Retention applied; $KEEP archive(s) remain."
+          node --input-type=module - <<'JS'
+          import { rm } from 'node:fs/promises';
+          import path from 'node:path';
+          const expected = path.resolve(process.env.RUNNER_TEMP, 'b2-postgres-backup');
+          if (path.resolve(process.env.BACKUP_DIR) !== expected) throw new Error('Unexpected backup cleanup directory.');
+          await rm(expected, { recursive: true, force: true });
+          JS

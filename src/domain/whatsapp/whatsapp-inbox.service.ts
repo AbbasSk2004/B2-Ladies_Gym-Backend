@@ -1,6 +1,7 @@
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { PrismaService } from "../../core/prisma/prisma.service";
+import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { IdentityService } from "../identity/identity.service";
 import { WhatsAppConnectionService } from "./whatsapp-connection.service";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
@@ -19,11 +20,13 @@ import {
 /** The whole signed envelope commits before the HTTP request is acknowledged. */
 @Injectable()
 export class WhatsAppInboxService implements WhatsAppEventAcceptor {
+  private readonly logger = new Logger(WhatsAppInboxService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly identity: IdentityService,
     private readonly connection: WhatsAppConnectionService,
     private readonly messaging: WhatsAppMessagingService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
   async accept(events: readonly WhatsAppWebhookEvent[]): Promise<void> {
@@ -46,19 +49,38 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
         );
       }
     });
+    // Promptly handle a bounded fresh message/status batch after durable commit.
+    // Bulk contact/history changes and interrupted work stay available to recovery.
+    const eventKeys = events.filter((event) => event.kind !== "change").map((event) => event.eventKey);
+    if (eventKeys.length) {
+      try {
+        const { waitUntil } = await import("@prisma/compute");
+        const drain = this.processPending({ eventKeys, maxEvents: 3, deadlineAt: Date.now() + 3_000 }).then(() => this.messaging.signalPending()).catch(() => {
+          this.logger.error("WhatsApp accepted-event drain failed; durable events remain retryable");
+        });
+        waitUntil(drain, { signal: AbortSignal.timeout(30_000) });
+      } catch {
+        // Acceptance already committed. A drain failure must not reject durable delivery.
+        this.logger.error("WhatsApp accepted-event drain unavailable; durable events remain retryable");
+      }
+    }
   }
 
-  async processPending(): Promise<void> {
+  async processPending(options: { eventKeys?: readonly string[]; maxEvents?: number; deadlineAt?: number } = {}): Promise<void> {
     // One at a time keeps live status transitions ordered; per-row claims also
     // make a second worker and recovery after a crash safe.
-    for (let count = 0; count < 50; count++) {
+    const maximum = Math.min(50, Math.max(0, options.maxEvents ?? 50));
+    if (options.eventKeys?.length === 0) return;
+    for (let count = 0; count < maximum; count++) {
+      if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) break;
       const claim = randomUUID();
       const [event] = await this.prisma.runtime().query(
         this.prisma.raw.sql`
         UPDATE whatsapp_inbox SET status='PROCESSING',claim_token=${claim}::uuid,
           locked_until=now()+interval '2 minutes',attempts=attempts+1
         WHERE id=(SELECT id FROM whatsapp_inbox
-          WHERE (status='PENDING' AND next_attempt_at<=now()) OR (status='PROCESSING' AND locked_until<now())
+          WHERE ((status='PENDING' AND next_attempt_at<=now()) OR (status='PROCESSING' AND locked_until<now()))
+            AND (${options.eventKeys === undefined}::boolean OR event_key IN (SELECT jsonb_array_elements_text(${JSON.stringify(options.eventKeys ?? [])}::jsonb)))
           ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING id,event_key,kind,event_type,business_account_id,phone_number_id,occurred_at,payload,attempts
       `
@@ -113,6 +135,9 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
             const message = event.payload;
             const age = Date.now() / 1000 - Number(event.occurred_at);
             if (
+              event.phone_number_id === account?.phone_number_id &&
+              (!this.config.whatsapp.phoneNumberId || event.phone_number_id === this.config.whatsapp.phoneNumberId) &&
+              (!this.config.whatsapp.businessAccountId || event.business_account_id === this.config.whatsapp.businessAccountId) &&
               age >= -300 &&
               age < 24 * 60 * 60 &&
               message.type === "text" &&
@@ -284,7 +309,7 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
   async cleanupPendingSignups(): Promise<void> {
     await this.prisma.runtime().execute(
       this.prisma.raw.sql`
-      DELETE FROM pending_signups WHERE expires_at < now()-interval '7 days'
+      DELETE FROM pending_signups WHERE consumed_at IS NOT NULL AND expires_at < now()-interval '7 days'
     `
         .affectedCount()
         .build(),

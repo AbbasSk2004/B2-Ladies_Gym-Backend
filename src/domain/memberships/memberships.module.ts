@@ -6,6 +6,7 @@ import { PaymentsModule } from "../payments/payments.module";
 import { WhatsAppModule } from "../whatsapp/whatsapp.module";
 import { MembershipJobs } from "./membership.jobs";
 import { MembershipsService } from "./memberships.service";
+import { AutomationModule } from '../automation/automation.module';
 import {
   AdminMembershipsController,
   MySubscriptionsController,
@@ -18,6 +19,7 @@ import {
     PaymentsModule,
     NotificationsModule,
     WhatsAppModule,
+    AutomationModule,
   ],
   controllers: [MySubscriptionsController, AdminMembershipsController],
   providers: [MembershipsService, MembershipJobs],

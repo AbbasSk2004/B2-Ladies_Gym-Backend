@@ -272,56 +272,36 @@ change up on its hourly timer.
 
 ## 7. Backups
 
-`scripts/db-backup.sh` and `scripts/db-restore.sh`, plus
-`.github/workflows/db-backup.yaml` for a nightly run.
+The nightly `.github/workflows/db-backup.yaml` prepares private Backblaze B2
+backups at the existing **23:00 UTC** schedule, with manual dispatch available.
+It uses `scripts/db-backup.mjs` and `scripts/backblaze-upload.mjs`; the shell
+backup command remains a compatibility wrapper. Each dump has a UTC timestamp,
+random UUID, custom-format compression, SHA-256 checksum and JSON manifest.
+The workflow validates archive readability and verifies uploaded size and
+downloaded SHA-256. It never deletes historical backups, commits, or pushes.
 
-```bash
-# A nightly dump, written to ./backups/<timestamp>.dump with a checksum manifest
-BACKUP_DIR=/var/backups/gym ./scripts/db-backup.sh
+See [Backups and production version cleanup](backups-and-version-cleanup.md)
+for the six required secrets, restricted private-bucket key, PGDG PostgreSQL 18
+client installation, lifecycle retention, and the conditional-write capability
+gate. The Backblaze conditional PUT header requires an isolated bucket test
+before `BACKBLAZE_CONDITIONAL_WRITE_VERIFIED=true` is set. Unconfigured or
+unverified cloud setup fails before any database dump. Bucket lifecycle settings
+own retention; the former ten-archive deletion and heartbeat commit jobs were
+removed. If GitHub disables scheduled workflows after public-repository
+inactivity, re-enable them manually and verify the next backup run.
 
-# Check an archive without changing anything
-./scripts/db-restore.sh --file backups/ladies_gym_20261010T020000Z.dump --verify-only
+Use `scripts/db-restore-rehearsal.mjs` for verification into a new, empty
+**localhost** database named `ladies_gym_restore_*`. Supply its connection through
+`RESTORE_DATABASE_URL`; the script checks the checksum and archive before an
+atomic restore and refuses remote or nonempty targets. The runbook includes
+representative row and constraint verification, plus exact scratch cleanup.
+`scripts/db-restore.sh` remains an operator disaster-recovery utility and is not
+used by automated backups or rehearsals.
 
-# Rehearse the restore into a disposable database
-createdb ladies_gym_rehearsal
-./scripts/db-restore.sh --file <dump> --target-url postgresql://…/ladies_gym_rehearsal
-dropdb ladies_gym_rehearsal
-```
-
-The backup verifies its own output: `pg_restore --list` must be able to read the
-archive before the script reports success, and the file is renamed out of its
-`.partial` name only after that. A dump truncated by a full disk is the failure
-mode that matters most, because it looks like a backup.
-
-**The restore refuses to overwrite the database `DATABASE_URL` points at**
-unless `--allow-overwrite` is passed. The check is on the connection details, not
-on a name that looks like production, because `ladies_gym` is exactly what a
-production database is called.
-
-Retention: the nightly workflow keeps the ten newest archives in object storage.
-A restore rehearsal has been performed against a disposable database; **no
-restore has been rehearsed against a production-sized dataset, and no backup has
-been restored from object storage**, because Backblaze is not configured yet.
-
-### Before the workflow can run
-
-The runner is on the public internet, so it needs a `BACKUP_DATABASE_URL` it can
-reach. That means the database must accept a connection from outside its host,
-which is a real exposure. The safer shape is to run the dump on the server and
-have the runner trigger it over SSH; the workflow supports the direct-connection
-form today because that is the one that needs no additional infrastructure.
-
-Whichever is used, the account in `BACKUP_DATABASE_URL` should be a read-only
-role that can connect from the runner's addresses and nothing else.
-
-### Keeping the schedule alive
-
-GitHub disables a repository's scheduled workflows after 60 days without a
-commit. A gym's backend is exactly the kind of repository that sits untouched for
-months, and a backup that silently stops is worse than no backup. The workflow's
-`keepalive` job commits a one-line heartbeat whenever the newest commit is over
-40 days old, which resets the clock. It needs `contents: write`; branch
-protection that blocks direct pushes will need an exemption for it.
+No real Backblaze upload or object-storage restore has been performed during
+this preparation. Production-sized data and cloud recovery remain explicit
+handoff requirements. The backup connection needs a read-only PostgreSQL role
+with the required application table/sequence access and correct SSL options.
 
 ---
 

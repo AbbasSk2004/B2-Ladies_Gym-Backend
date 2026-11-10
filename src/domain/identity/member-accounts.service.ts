@@ -19,6 +19,7 @@ import {
   normalizePhone,
 } from '../../core/util/normalize';
 import type { SignUpDto } from './dto/auth.dto';
+import { AutomationService } from '../automation/automation.service';
 
 type Identity = Pick<
   SignUpDto,
@@ -59,6 +60,7 @@ export class MemberAccountsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly automation: AutomationService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
@@ -225,6 +227,7 @@ export class MemberAccountsService {
         },
         tx,
       );
+      await this.automation.refreshMember(member.id, tx);
       return { user, member };
   }
 }
