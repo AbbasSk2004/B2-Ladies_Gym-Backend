@@ -56,9 +56,28 @@ export function cliClient(env) {
   };
 }
 
-export async function cleanupVersions({ cli, health, deployedAfter, apply = false, report = () => {} }) {
-  const deploymentStartedAt = Date.parse(deployedAfter);
-  if (!Number.isFinite(deploymentStartedAt)) throw new Error('The successful deployment start timestamp is required.');
+export function buildClient(token, request = fetch) {
+  return async (buildId) => {
+    if (typeof buildId !== 'string' || !/^bld_[a-z0-9]+$/.test(buildId)) throw new Error('A valid Prisma deployment build ID is required.');
+    let response;
+    try {
+      response = await request(`https://api.prisma.io/v1/builds/${buildId}`, {
+        headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15000),
+      });
+    } catch { throw new Error('Prisma deployment build lookup failed; raw output was suppressed.'); }
+    if (!response.ok) {
+      const status = Number.isInteger(response.status) ? ` (HTTP ${response.status})` : '';
+      throw new Error(`Prisma deployment build lookup was rejected${status}; raw output was suppressed.`);
+    }
+    try { return (await response.json()).data; }
+    catch { throw new Error('Prisma deployment build returned invalid JSON; raw output was suppressed.'); }
+  };
+}
+
+export async function cleanupVersions({ cli, health, getBuild, buildId, commitSha, runUrl, runAttempt = '1', apply = false, report = () => {} }) {
+  if (typeof buildId !== 'string' || !/^bld_[a-z0-9]+$/.test(buildId) || typeof commitSha !== 'string' || !/^[a-f0-9]{40}$/.test(commitSha) || typeof getBuild !== 'function') {
+    throw new Error('The current Prisma deployment build ID, commit SHA and build lookup are required.');
+  }
   let identity = await cli(['auth', 'whoami']);
   // The CLI bounds remote identity confirmation to three seconds. Retry one
   // inconclusive lookup, but never retry a signed-out or wrong-workspace identity.
@@ -75,7 +94,26 @@ export async function cleanupVersions({ cli, health, deployedAfter, apply = fals
   const serviceId = initial.service.id;
   const liveId = initial.liveVersion.id;
   const liveCreatedAt = Date.parse(initial.liveVersion.createdAt);
-  if (!Number.isFinite(liveCreatedAt) || liveCreatedAt < deploymentStartedAt) throw new Error('Live deployment predates this successful workflow run; cleanup aborted.');
+  if (!Number.isFinite(liveCreatedAt)) throw new Error('The live version creation time is invalid; cleanup aborted.');
+  const build = await getBuild(buildId);
+  const expectedBuild = { id: buildId, source: 'ci', state: 'succeeded', commitSha, projectId: PROJECT, branchName: BRANCH };
+  const mismatches = Object.keys(expectedBuild).filter((field) => build?.[field] !== expectedBuild[field]);
+  if (mismatches.length > 0) {
+    throw new Error(`Prisma build does not match this production deployment (${mismatches.join(', ')}); cleanup aborted.`);
+  }
+  // These fields are nullable in the API (including real run #48). When the
+  // platform records them, validate them; target branch ownership is also
+  // independently verified above through the authenticated service CLI.
+  if ((build.branchId != null && build.branchId !== BRANCH_ID) || (build.externalLogUrl != null && ![runUrl, runUrl && `${runUrl}/attempts/${runAttempt}`].includes(build.externalLogUrl))) {
+    throw new Error('Prisma build branch or workflow identity changed; cleanup aborted.');
+  }
+  // An unchanged Composer deploy reconciles its existing version and reports
+  // `acted_on`. Its original createdAt remains valid; provenance comes from
+  // this build's exact version resource, never from a recent-creation guess.
+  if (!Array.isArray(build.resources) || !build.resources.some((resource) => resource?.resourceType === 'deployment' && resource.resourceId === liveId && ['created', 'acted_on'].includes(resource.action))) {
+    throw new Error(`Prisma build ${buildId} did not report creating or acting on live version ${liveId}; cleanup aborted.`);
+  }
+  report(`Verified Prisma build ${buildId} acted on protected live version ${liveId}.`);
   await health(initial.liveUrl);
   const listed = await cli(['service', 'version', 'list', serviceId, ...scoped]);
   if (listed.projectId !== PROJECT || listed.service?.id !== serviceId || !Array.isArray(listed.versions)) throw new Error('Version listing scope changed.');
@@ -105,7 +143,7 @@ export async function cleanupVersions({ cli, health, deployedAfter, apply = fals
   const final = await cli(['service', 'show', serviceId, ...scoped]);
   if (final.projectId !== PROJECT || final.service?.id !== serviceId || final.liveVersion?.id !== liveId || final.liveVersion.live !== true || final.liveVersion.status !== 'running') throw new Error('Live version changed at final verification.');
   await health(final.liveUrl);
-  return { serviceId, liveId, stopped, candidates: candidates.map(({ id }) => id), applied: apply };
+  return { buildId, serviceId, liveId, stopped, candidates: candidates.map(({ id }) => id), applied: apply };
 }
 
 export async function verifyHealth(url, request = fetch) {
@@ -126,8 +164,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const token = await githubCredential(process.env);
     // The credential is passed directly to child environments, never printed or persisted.
     const result = await cleanupVersions({ cli: cliClient({ ...process.env, PRISMA_SERVICE_TOKEN: token, PRISMA_WORKSPACE_ID: API_WORKSPACE }),
-      health: verifyHealth, deployedAfter: process.env.DEPLOYMENT_STARTED_AT, apply: process.argv.includes('--apply'), report: console.log });
-    const summary = `Production API cleanup ${result.applied ? 'completed' : 'previewed'}. Live version ${result.liveId} protected; ${result.stopped.length} older running versions stopped; build artifacts retained.\n`;
+      health: verifyHealth, getBuild: buildClient(token), buildId: process.env.DEPLOYMENT_BUILD_ID, commitSha: process.env.GITHUB_SHA,
+      runUrl: `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+      runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? '1', apply: process.argv.includes('--apply'), report: console.log });
+    const summary = `Production API cleanup ${result.applied ? 'completed' : 'previewed'} for build ${result.buildId}. Live version ${result.liveId} protected; ${result.stopped.length} older running versions stopped; build artifacts retained.\n`;
     console.log(summary.trim());
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

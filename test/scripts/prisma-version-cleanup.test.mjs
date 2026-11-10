@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanupVersions, githubCredential, verifyHealth } from '../../scripts/prisma-version-cleanup.mjs';
+import { buildClient, cleanupVersions, githubCredential, verifyHealth } from '../../scripts/prisma-version-cleanup.mjs';
 
 const workspaceId = 'lduo6jagorlymxj35etpbphq';
 const apiWorkspaceId = `wksp_${workspaceId}`;
@@ -9,9 +9,13 @@ const service = { id: 'cps_i5jw9r5pk7epxwpjejm1z2g6', name: 'api' };
 const branch = { id: 'br_awnjk9hs59ibfp8yoa5m4kx5', name: 'main', role: 'production' };
 const live = { id: 'live-version', status: 'running', live: true, createdAt: '2026-11-10T12:00:00Z', url: 'https://live.example' };
 const old = { id: 'old-version', status: 'running', live: false, createdAt: '2026-11-01T12:00:00Z', url: 'https://old.example' };
-const deployedAfter = '2026-11-10T11:55:00Z';
+const buildId = 'bld_fixture';
+const commitSha = 'a'.repeat(40);
+const runUrl = 'https://github.com/AbbasSk2004/B2-Ladies_Gym-Backend/actions/runs/123';
+const successfulBuild = { id: buildId, source: 'ci', state: 'succeeded', commitSha, projectId, branchName: 'main',
+  branchId: null, externalLogUrl: null, resources: [{ resourceType: 'deployment', resourceId: live.id, action: 'acted_on' }] };
 
-function harness({ versions = [live, old], override = () => undefined, health = async () => {} } = {}) {
+function harness({ versions = [live, old], override = () => undefined, health = async () => {}, build = successfulBuild } = {}) {
   const calls = [];
   const states = new Map(versions.map((version) => [version.id, { ...version }]));
   let showCount = 0;
@@ -36,7 +40,8 @@ function harness({ versions = [live, old], override = () => undefined, health = 
     }
     throw new Error('Unexpected command');
   };
-  return { calls, states, run: (options = {}) => cleanupVersions({ cli, health, deployedAfter, ...options }) };
+  const getBuild = async (id) => { assert.equal(id, buildId); return build; };
+  return { calls, states, run: (options = {}) => cleanupVersions({ cli, health, getBuild, buildId, commitSha, runUrl, ...options }) };
 }
 
 test('cleanup preserves live/newer/in-progress/stopped artifacts and only stops older running versions', async () => {
@@ -123,13 +128,78 @@ test('wrong workspace, project, production branch ID/role, and service ID fail b
   }
 });
 
-test('live deployment must be running and created by this successful workflow interval', async () => {
-  for (const badLive of [{ ...live, createdAt: '2026-11-09T12:00:00Z' }, { ...live, live: false }, { ...live, status: 'stopped' }]) {
+test('live deployment must be running/live and have a valid creation time', async () => {
+  for (const badLive of [{ ...live, createdAt: 'invalid' }, { ...live, live: false }, { ...live, status: 'stopped' }]) {
     const h = harness({ override: (args) => args[1] === 'show' ? { projectId, service, liveVersion: badLive, liveUrl: live.url } : undefined });
-    await assert.rejects(h.run({ apply: true }), /predates|identified/);
+    await assert.rejects(h.run({ apply: true }), /creation time|identified/);
     assert.ok(h.calls.every((args) => args[2] !== 'stop'));
   }
-  await assert.rejects(harness().run({ deployedAfter: undefined }), /timestamp/);
+});
+
+test('successful builds protect both newly created and reused older live versions', async () => {
+  for (const action of ['created', 'acted_on']) {
+    const reusedLive = { ...live, createdAt: '2026-11-09T12:00:00Z' };
+    const h = harness({ build: { ...successfulBuild, resources: [{ resourceType: 'deployment', resourceId: live.id, action }] },
+      override: (args) => args[0] === 'service' && args[1] === 'show'
+        ? { projectId, service, liveVersion: reusedLive, liveUrl: live.url } : undefined });
+    const result = await h.run({ apply: true });
+    assert.equal(result.buildId, buildId);
+    assert.equal(result.liveId, reusedLive.id);
+    assert.deepEqual(result.stopped, [old.id]);
+  }
+});
+
+test('missing, failed or mismatched build provenance never permits a version stop', async () => {
+  const cases = [undefined, null,
+    { id: 'bld_other' }, { source: 'cli' }, { state: 'failed' }, { commitSha: 'b'.repeat(40) },
+    { projectId: 'other-project' }, { branchName: 'preview' }, { branchId: 'other-branch' },
+    { externalLogUrl: `${runUrl}4` }, { resources: undefined }, { resources: [] }, { resources: [null] },
+    { resources: [{ resourceType: 'deployment', resourceId: old.id, action: 'acted_on' }] },
+    { resources: [{ resourceType: 'app', resourceId: live.id, action: 'created' }] },
+    { resources: [{ resourceType: 'deployment', resourceId: live.id, action: 'deleted' }] },
+  ];
+  for (const changed of cases) {
+    const build = changed == null ? changed : { ...successfulBuild, ...changed };
+    const h = harness({ build });
+    // Undefined is also an explicitly missing API response, not the harness default.
+    await assert.rejects(h.run({ apply: true, getBuild: async () => build }), /build|workflow identity/);
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+  for (const options of [{ buildId: undefined }, { buildId: 'build_stub_123' }, { commitSha: undefined }, { commitSha: 'invalid' }, { getBuild: undefined }]) {
+    const h = harness();
+    await assert.rejects(h.run(options), /build ID, commit SHA/);
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test('recorded build branch and both documented GitHub run URL forms are verified when present', async () => {
+  for (const externalLogUrl of [runUrl, `${runUrl}/attempts/1`]) {
+    const h = harness({ build: { ...successfulBuild, branchId: branch.id, externalLogUrl } });
+    assert.equal((await h.run()).liveId, live.id);
+  }
+});
+
+test('build API authenticates in memory and suppresses raw failures and credentials', async () => {
+  const lookup = buildClient('private-token', async (url, options) => {
+    assert.equal(url, `https://api.prisma.io/v1/builds/${buildId}`);
+    assert.equal(options.headers.Authorization, 'Bearer private-token');
+    assert.equal(options.redirect, 'error');
+    return { ok: true, json: async () => ({ data: successfulBuild }) };
+  });
+  assert.deepEqual(await lookup(buildId), successfulBuild);
+  for (const request of [
+    async () => { throw new Error('private-token network error'); },
+    async () => ({ ok: false, status: 403 }),
+    async () => ({ ok: true, json: async () => { throw new Error('private-token malformed JSON'); } }),
+  ]) {
+    await assert.rejects(buildClient('private-token', request)(buildId), (failure) => {
+      assert.match(failure.message, /lookup|invalid JSON/);
+      assert.doesNotMatch(failure.message, /private-token/);
+      return true;
+    });
+  }
+  await assert.rejects(buildClient('private-token', async () => ({ ok: false, status: 403 }))(buildId), /HTTP 403/);
+  await assert.rejects(lookup('../private-token'), /valid Prisma/);
 });
 
 test('concurrent routing change aborts before stopping the old version', async () => {

@@ -252,10 +252,6 @@ jobs:
 
       # No `stage:` input — `main` is the default branch, so the action derives
       # the production stage. Passing a stage here is what would break that.
-      - name: Record deployment start
-        id: deployment-start
-        run: echo "started-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
       - name: Deploy to Prisma Compute
         id: deploy
         uses: prisma/cloud-deploy-action@v1
@@ -268,7 +264,7 @@ jobs:
         id: cleanup
         if: success() && steps.deploy.outputs.outcome == 'succeeded'
         env:
-          DEPLOYMENT_STARTED_AT: ${{ steps.deployment-start.outputs.started-at }}
+          DEPLOYMENT_BUILD_ID: ${{ steps.deploy.outputs.build-id }}
         # Reuses GitHub OIDC; no permanent platform token is required.
         # This never deletes version artifacts, services, branches, or databases.
         run: node scripts/prisma-version-cleanup.mjs --apply
