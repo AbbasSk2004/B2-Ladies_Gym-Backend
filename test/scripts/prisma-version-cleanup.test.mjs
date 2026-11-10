@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanupVersions, githubCredential, verifyHealth } from '../../scripts/prisma-version-cleanup.mjs';
 
 const workspaceId = 'lduo6jagorlymxj35etpbphq';
+const apiWorkspaceId = `wksp_${workspaceId}`;
 const projectId = 'proj_oylx84p1wtsdq915hgeafuax';
 const service = { id: 'cps_i5jw9r5pk7epxwpjejm1z2g6', name: 'api' };
 const branch = { id: 'br_awnjk9hs59ibfp8yoa5m4kx5', name: 'main', role: 'production' };
@@ -64,9 +65,51 @@ test('preview performs verification without mutating any version', async () => {
   assert.ok(h.calls.every((args) => args[2] !== 'stop'));
 });
 
+test('verified identity accepts both exact Prisma forms of the pinned workspace', async () => {
+  for (const id of [workspaceId, apiWorkspaceId]) {
+    const h = harness({ override: (args) => args[0] === 'auth'
+      ? { authenticated: true, verified: true, workspace: { id } } : undefined });
+    assert.deepEqual((await h.run()).candidates, [old.id]);
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+});
+
+test('one inconclusive identity lookup is retried, but remote verification remains required', async () => {
+  for (const recovered of [true, false]) {
+    let checks = 0;
+    const h = harness({ override: (args) => {
+      if (args[0] !== 'auth') return undefined;
+      checks += 1;
+      return { authenticated: true, verified: recovered && checks === 2, workspace: { id: apiWorkspaceId } };
+    } });
+    if (recovered) assert.deepEqual((await h.run()).candidates, [old.id]);
+    else {
+      await assert.rejects(h.run({ apply: true }), /authentication\/workspace/);
+      assert.ok(h.calls.every((args) => args[0] === 'auth'), 'no version commands before remote verification');
+    }
+    assert.equal(checks, 2, 'identity confirmation is retried only once');
+    assert.ok(h.calls.every((args) => args[2] !== 'stop'));
+  }
+});
+
+test('signed-out, malformed and wrong-workspace identities fail without retrying', async () => {
+  for (const identity of [
+    { authenticated: false, verified: false, workspace: { id: apiWorkspaceId } },
+    { authenticated: true, verified: false, workspace: { id: 'wksp_other' } },
+    { authenticated: true, verified: 'true', workspace: { id: apiWorkspaceId } },
+    { authenticated: 'true', verified: true, workspace: { id: apiWorkspaceId } },
+  ]) {
+    const h = harness({ override: (args) => args[0] === 'auth' ? identity : undefined });
+    await assert.rejects(h.run({ apply: true }), /authentication\/workspace/);
+    assert.equal(h.calls.length, 1);
+  }
+});
+
 test('wrong workspace, project, production branch ID/role, and service ID fail before a stop', async () => {
   const cases = [
     (args) => args[0] === 'auth' ? { authenticated: true, verified: true, workspace: { id: 'wrong' } } : undefined,
+    (args) => args[0] === 'auth' ? { authenticated: true, verified: true, workspace: { id: 'wksp_wrong' } } : undefined,
+    (args) => args[0] === 'auth' ? { authenticated: true, verified: false, workspace: { id: apiWorkspaceId } } : undefined,
     (args) => args[0] === 'branch' ? { projectId: 'wrong', branches: [branch] } : undefined,
     (args) => args[0] === 'branch' ? { projectId, branches: [{ ...branch, id: 'preview-branch' }] } : undefined,
     (args) => args[0] === 'branch' ? { projectId, branches: [{ ...branch, role: 'preview' }] } : undefined,
@@ -145,9 +188,10 @@ test('health uses public unprefixed paths and validates readiness JSON, HTTPS an
   ]) await assert.rejects(verifyHealth('https://api.example', async () => response), /failed|not ready|invalid health JSON/);
 });
 
-test('GitHub OIDC follows the deploy action token/workspace contract without assuming a token type', async () => {
+test('GitHub OIDC accepts the management API workspace prefix and bare token-claim form', async () => {
   const env = { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://github.example/oidc?request=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'github-request-secret' };
-  for (const metadata of [{}, { id: 'itgr_fixture', type: 'integration-credential', expiresAt: '2026-11-10T12:10:00Z' }]) {
+  for (const id of [apiWorkspaceId, workspaceId]) {
+    const metadata = { id: 'itgr_fixture', type: 'integration-credential', expiresAt: '2026-11-10T12:10:00Z' };
     const request = async (url, options) => {
       if (url instanceof URL) {
         assert.equal(url.searchParams.get('audience'), 'prisma-cloud');
@@ -156,7 +200,7 @@ test('GitHub OIDC follows the deploy action token/workspace contract without ass
       }
       assert.equal(url, 'https://api.prisma.io/v1/auth/github-actions/token');
       assert.deepEqual(JSON.parse(options.body), { token: 'oidc-secret', expiresInSeconds: 600 });
-      return { ok: true, json: async () => ({ data: { ...metadata, workspaceId, value: 'prisma-secret' } }) };
+      return { ok: true, json: async () => ({ data: { ...metadata, workspaceId: id, value: 'prisma-secret' } }) };
     };
     assert.equal(await githubCredential(env, request), 'prisma-secret');
   }
@@ -168,6 +212,7 @@ test('GitHub OIDC rejects wrong workspace and unusable token values without expo
   const cases = [
     { data: undefined, error: /unexpected workspace/ },
     { data: { workspaceId: 'wrong-workspace', value: 'private-token' }, error: /unexpected workspace/ },
+    ...['wksp_wrong-workspace', `wksp_${apiWorkspaceId}`, `other_${workspaceId}`, ` ${apiWorkspaceId}`, null, 123].map((id) => ({ data: { workspaceId: id, value: 'private-token' }, error: /unexpected workspace/ })),
     ...[undefined, null, '', '   ', 123, { secret: 'private-token' }].map((value) => ({ data: { workspaceId, value }, error: /no usable token/ })),
   ];
   for (const { data, error } of cases) {
