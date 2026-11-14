@@ -1,5 +1,15 @@
 # Event-created birthday and membership tasks
 
+## November 12 scheduler continuation
+
+The local implementation now includes the isolated [Cloudflare SQLite Durable Object scheduler](../cloudflare-scheduler/README.md), signed backend machine endpoints, post-commit synchronization and five-minute external reconciliation. PostgreSQL and the existing inbox/outbox workers remain authoritative. All scheduler and business flags still default to false; production activation is a separate release step.
+
+Birthday scheduling now maintains the next occurrence and the following year's occurrence, replenishing after conclusive delivery. An unrelated profile edit preserves an already registered birthday or membership reminder on its Beirut business date after 08:00, with current eligibility rechecked. Cancelled or absent late occurrences are not revived. See the [November 12 engineering and verification report](security-automation-report-2026-11-12.md) for the complete current behavior and release requirements.
+
+The remaining sections record the November 10 implementation and database-application history. Statements that external scheduling was deferred describe that historical snapshot.
+
+## November 10 implementation snapshot
+
 The implementation prepares future business occurrences in `automation_tasks` and materializes outbound messages in the existing `whatsapp_outbox`. The task table records future dates, cancellations, claims and delivery completion; it is not a second message sender. The November 10 cleanup removed the backend's legacy scheduled jobs, polling recovery, scheduler registration and lifetime Compute guard. `JOBS_ENABLED` is no longer an application setting.
 
 `AUTOMATION_TASKS_ENABLED` defaults to `false`. Disabled task hooks, bootstrap and dispatcher return before querying task tables. There is no legacy expiry/reminder fallback. The user explicitly deferred external scheduling: task execution and bootstrap currently have manual authenticated admin entry points only. Storing a future instant or enabling this flag does not wake the backend or execute a task automatically.

@@ -112,6 +112,9 @@ jobs:
       - name: Emit Prisma contract
         run: npm run contract:emit
 
+      - name: Audit production dependency vulnerabilities
+        run: npm audit --omit=dev --audit-level=high
+
       - name: TypeScript typecheck
         run: npm run typecheck
 
@@ -166,6 +169,15 @@ jobs:
       - name: Build Compute bundle
         run: npm run build:compute
 
+      - name: Verify Cloudflare scheduler
+        working-directory: cloudflare-scheduler
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          npm run test:runtime
+
       - name: Verify Compute bundle
         run: |
           if [ ! -f dist-compute/server.mjs ]; then
@@ -192,6 +204,7 @@ jobs:
             echo ""
             echo "- Lockfile integrity"
             echo "- Contract emission"
+            echo "- Production dependency audit (high and critical gate)"
             echo "- TypeScript compilation (app and Compute)"
             echo "- Migration replay from an empty database"
             echo "- Contract and schema verification"
@@ -199,6 +212,7 @@ jobs:
             echo "- Integration tests"
             echo "- Standard NestJS build"
             echo "- Compute bundle build"
+            echo "- Cloudflare scheduler types, native and SQLite runtime tests, and build"
             echo ""
             echo "Production stage is derived from the default branch \`main\`."
           } >> "$GITHUB_STEP_SUMMARY"

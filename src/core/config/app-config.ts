@@ -152,6 +152,12 @@ export interface AppConfig {
   throttle: { enabled: boolean };
   /** Durable future tasks remain inactive until their execution trigger is selected and verified. */
   automation: { enabled: boolean };
+  scheduler: {
+    enabled: boolean;
+    workerUrl: string;
+    syncSecret: string;
+    callbackSecret: string;
+  };
 
   /**
    * How many proxies in front of this process are believed when deriving the
@@ -469,6 +475,41 @@ export function loadConfiguration(): AppConfig {
     );
   }
 
+  const schedulerEnabled = bool("AUTOMATION_SCHEDULER_ENABLED", false);
+  const schedulerUrl = optional("CLOUDFLARE_SCHEDULER_URL", "");
+  const syncSecret = optional("SCHEDULER_SYNC_SECRET", "");
+  const callbackSecret = optional("SCHEDULER_CALLBACK_SECRET", "");
+  if (schedulerEnabled) {
+    let validOrigin = false;
+    try {
+      const url = new URL(schedulerUrl);
+      validOrigin =
+        !url.username &&
+        !url.password &&
+        !url.search &&
+        !url.hash &&
+        url.pathname === "/" &&
+        (url.protocol === "https:" ||
+          (!isProduction &&
+            url.protocol === "http:" &&
+            url.hostname === "localhost"));
+    } catch {
+      /* Invalid URLs are rejected without echoing their value. */
+    }
+    if (!validOrigin)
+      throw new ConfigError(
+        "CLOUDFLARE_SCHEDULER_URL must be an HTTPS origin (localhost HTTP is allowed outside production).",
+      );
+    if (
+      Buffer.byteLength(syncSecret) < 32 ||
+      Buffer.byteLength(callbackSecret) < 32 ||
+      syncSecret === callbackSecret
+    )
+      throw new ConfigError(
+        "Scheduler requires two distinct secrets of at least 32 bytes: SCHEDULER_SYNC_SECRET and SCHEDULER_CALLBACK_SECRET.",
+      );
+  }
+
   return Object.freeze({
     env,
     isProduction,
@@ -576,6 +617,12 @@ export function loadConfiguration(): AppConfig {
 
     throttle: { enabled: bool("THROTTLE_ENABLED", true) },
     automation: { enabled: bool("AUTOMATION_TASKS_ENABLED", false) },
+    scheduler: {
+      enabled: schedulerEnabled,
+      workerUrl: schedulerUrl.replace(/\/+$/, ""),
+      syncSecret,
+      callbackSecret,
+    },
 
     cloudinary: {
       cloudName: cloudinaryCloudName,

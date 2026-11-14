@@ -1,10 +1,11 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { PrismaService } from "../../core/prisma/prisma.service";
 import type { TxContext } from "../../core/prisma/db";
 import { normalizePhone } from "../../core/util/normalize";
 import { AutomationService } from "../automation/automation.service";
+import { SchedulerSyncService } from "../automation/scheduler-sync.service";
 import {
   isWhatsAppBirthdayEligible,
   isWhatsAppReminderEligible,
@@ -76,6 +77,7 @@ export class WhatsAppMessagingService {
     private readonly graph: WhatsAppGraphClient,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly automation: AutomationService,
+    @Optional() private readonly scheduler?: SchedulerSyncService,
   ) {}
 
   /** Event-triggered acceleration; durable leases and recovery own restart safety. */
@@ -141,6 +143,10 @@ export class WhatsAppMessagingService {
     const rows = await (tx
       ? tx.query(plan)
       : this.prisma.runtime().query(plan));
+    if (rows.length > 0) {
+      if (tx) this.scheduler?.afterCommit(tx);
+      else this.scheduler?.signal();
+    }
     return rows.length > 0;
   }
 
@@ -148,6 +154,17 @@ export class WhatsAppMessagingService {
   async processPending(
     now = new Date(),
     options: { limit?: number; deadlineAt?: number } = {},
+  ): Promise<number> {
+    try {
+      return await this.drainPending(now, options);
+    } finally {
+      this.scheduler?.signal();
+    }
+  }
+
+  private async drainPending(
+    now: Date,
+    options: { limit?: number; deadlineAt?: number },
   ): Promise<number> {
     // The production-only guard also prevents accidental real messages from local databases.
     if (this.config.env !== "production") return 0;
@@ -170,7 +187,10 @@ export class WhatsAppMessagingService {
       credentials.automationsEnabled
     ) {
       try {
-        templates = await this.connection.approvedTemplates(credentials);
+        templates = await this.connection.approvedTemplates(
+          credentials,
+          options.deadlineAt,
+        );
       } catch {
         return 0;
       } // Token/template inspection failed before any send; durable rows stay pending.
@@ -221,7 +241,7 @@ export class WhatsAppMessagingService {
           await this.finish(
             row.id,
             claimToken,
-            "RETRY",
+            row.attempts < 5 ? "RETRY" : "FAILED",
             "Connection unavailable",
             60,
           );
@@ -268,7 +288,7 @@ export class WhatsAppMessagingService {
             await this.finish(
               row.id,
               claimToken,
-              "RETRY",
+              row.attempts < 5 ? "RETRY" : "FAILED",
               "Automations disabled",
               60,
             );
@@ -353,6 +373,9 @@ export class WhatsAppMessagingService {
           current.accessToken,
           {
             method: "POST",
+            ...(options.deadlineAt === undefined
+              ? {}
+              : { deadlineAt: options.deadlineAt }),
             body: {
               messaging_product: "whatsapp",
               to: row.recipient.replace(/^\+/, ""),

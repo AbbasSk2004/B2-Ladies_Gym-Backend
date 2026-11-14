@@ -1,0 +1,6 @@
+# Copy to ignored .dev.vars for manual localhost development only.
+# Use separate randomly generated secrets in each environment and direction.
+SCHEDULER_SYNC_SECRET=replace-with-a-random-sync-secret-at-least-32-bytes
+SCHEDULER_CALLBACK_SECRET=replace-with-a-random-callback-secret-at-least-32-bytes
+BACKEND_BASE_URL=http://localhost:3001
+SCHEDULER_ENABLED=false

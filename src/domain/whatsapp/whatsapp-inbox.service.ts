@@ -1,10 +1,11 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { PrismaService } from "../../core/prisma/prisma.service";
 import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { IdentityService } from "../identity/identity.service";
 import { WhatsAppConnectionService } from "./whatsapp-connection.service";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
+import { SchedulerSyncService } from "../automation/scheduler-sync.service";
 import type {
   WhatsAppEventAcceptor,
   WhatsAppWebhookEvent,
@@ -27,6 +28,7 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
     private readonly connection: WhatsAppConnectionService,
     private readonly messaging: WhatsAppMessagingService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly scheduler?: SchedulerSyncService,
   ) {}
 
   async accept(events: readonly WhatsAppWebhookEvent[]): Promise<void> {
@@ -50,29 +52,59 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
       }
     });
     // Every signed event kind is eligible for immediate processing after commit.
+    this.scheduler?.signal();
     // The bounded drain also covers contact/history changes without a cron worker.
     const eventKeys = events.map((event) => event.eventKey);
     if (eventKeys.length) {
       try {
         const { waitUntil } = await import("@prisma/compute");
-        const drain = this.processPending({ eventKeys, maxEvents: 50, deadlineAt: Date.now() + 15_000 }).then(() => this.messaging.signalPending()).catch(() => {
-          this.logger.error("WhatsApp accepted-event drain failed; durable events remain retryable");
-        });
+        const drain = this.processPending({
+          eventKeys,
+          maxEvents: 50,
+          deadlineAt: Date.now() + 15_000,
+        })
+          .then(() => this.messaging.signalPending())
+          .catch(() => {
+            this.logger.error(
+              "WhatsApp accepted-event drain failed; durable events remain retryable",
+            );
+          });
         waitUntil(drain, { signal: AbortSignal.timeout(60_000) });
       } catch {
         // Acceptance already committed. A drain failure must not reject durable delivery.
-        this.logger.error("WhatsApp accepted-event drain unavailable; durable events remain retryable");
+        this.logger.error(
+          "WhatsApp accepted-event drain unavailable; durable events remain retryable",
+        );
       }
     }
   }
 
-  async processPending(options: { eventKeys?: readonly string[]; maxEvents?: number; deadlineAt?: number } = {}): Promise<void> {
+  async processPending(
+    options: {
+      eventKeys?: readonly string[];
+      maxEvents?: number;
+      deadlineAt?: number;
+    } = {},
+  ): Promise<void> {
+    try {
+      await this.drainPending(options);
+    } finally {
+      this.scheduler?.signal();
+    }
+  }
+
+  private async drainPending(options: {
+    eventKeys?: readonly string[];
+    maxEvents?: number;
+    deadlineAt?: number;
+  }): Promise<void> {
     // One at a time keeps live status transitions ordered; per-row claims also
     // make a second worker and recovery after a crash safe.
     const maximum = Math.min(50, Math.max(0, options.maxEvents ?? 50));
     if (options.eventKeys?.length === 0) return;
     for (let count = 0; count < maximum; count++) {
-      if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt) break;
+      if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt)
+        break;
       const claim = randomUUID();
       const [event] = await this.prisma.runtime().query(
         this.prisma.raw.sql`
@@ -136,8 +168,11 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
             const age = Date.now() / 1000 - Number(event.occurred_at);
             if (
               event.phone_number_id === account?.phone_number_id &&
-              (!this.config.whatsapp.phoneNumberId || event.phone_number_id === this.config.whatsapp.phoneNumberId) &&
-              (!this.config.whatsapp.businessAccountId || event.business_account_id === this.config.whatsapp.businessAccountId) &&
+              (!this.config.whatsapp.phoneNumberId ||
+                event.phone_number_id === this.config.whatsapp.phoneNumberId) &&
+              (!this.config.whatsapp.businessAccountId ||
+                event.business_account_id ===
+                  this.config.whatsapp.businessAccountId) &&
               age >= -300 &&
               age < 24 * 60 * 60 &&
               message.type === "text" &&
@@ -305,5 +340,4 @@ export class WhatsAppInboxService implements WhatsAppEventAcceptor {
       );
     });
   }
-
 }

@@ -696,11 +696,15 @@ export class WhatsAppConnectionService {
     }
   }
 
-  async approvedTemplates(credentials: WhatsAppCredentials) {
+  async approvedTemplates(
+    credentials: WhatsAppCredentials,
+    deadlineAt?: number,
+  ) {
     return this.graph.list(
       `${credentials.businessAccountId}/message_templates`,
       credentials.accessToken,
       "name,status,language,category,components",
+      deadlineAt,
     );
   }
 

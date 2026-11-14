@@ -10,10 +10,19 @@ import { WhatsAppGraphClient } from "./whatsapp-graph";
 import { WhatsAppMessagingService } from "./whatsapp-messaging.service";
 import { WhatsAppAdminController } from "./whatsapp-admin.controller";
 import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
+import { AutomationSchedulerService } from "../automation/automation-scheduler.service";
+import {
+  AutomationSchedulerController,
+  SchedulerAuthGuard,
+} from "../automation/automation-scheduler.controller";
 
 @Module({
   imports: [IdentityModule, AutomationModule],
-  controllers: [WhatsAppWebhookController, WhatsAppAdminController],
+  controllers: [
+    WhatsAppWebhookController,
+    WhatsAppAdminController,
+    AutomationSchedulerController,
+  ],
   providers: [
     WhatsAppWebhookService,
     WhatsAppInboxService,
@@ -21,6 +30,8 @@ import { WhatsAppConversationsService } from "./whatsapp-conversations.service";
     WhatsAppGraphClient,
     WhatsAppMessagingService,
     WhatsAppConversationsService,
+    AutomationSchedulerService,
+    SchedulerAuthGuard,
     {
       provide: WHATSAPP_EVENT_ACCEPTOR,
       useExisting: WhatsAppInboxService,

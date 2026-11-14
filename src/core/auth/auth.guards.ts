@@ -4,20 +4,33 @@ import {
   Inject,
   Injectable,
   Logger,
-} from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
-import type { SessionAudience, UserRole } from '../prisma/types';
-import type { Request } from 'express';
-import { APP_CONFIG, type AppConfig } from '../config/app-config';
-import { AppError } from '../errors/app-error';
-import { ErrorCode } from '../errors/error-codes';
-import { AUDIENCE, IS_PUBLIC, ROLES, SKIP_CSRF } from './auth.decorators';
-import { SessionService, type SessionUser } from './session.service';
+} from "@nestjs/common";
+import { Reflector } from "@nestjs/core";
+import type { SessionAudience, UserRole } from "../prisma/types";
+import type { Request } from "express";
+import { APP_CONFIG, type AppConfig } from "../config/app-config";
+import { AppError } from "../errors/app-error";
+import { ErrorCode } from "../errors/error-codes";
+import {
+  AUDIENCE,
+  IS_PUBLIC,
+  ROLES,
+  SKIP_CSRF,
+  SKIP_SESSION,
+} from "./auth.decorators";
+import { SessionService, type SessionUser } from "./session.service";
 
 type GuardedRequest = Request & { user?: SessionUser };
 
-function readMetadata<T>(reflector: Reflector, key: string, ctx: ExecutionContext): T | undefined {
-  return reflector.getAllAndOverride<T>(key, [ctx.getHandler(), ctx.getClass()]);
+function readMetadata<T>(
+  reflector: Reflector,
+  key: string,
+  ctx: ExecutionContext,
+): T | undefined {
+  return reflector.getAllAndOverride<T>(key, [
+    ctx.getHandler(),
+    ctx.getClass(),
+  ]);
 }
 
 /**
@@ -36,9 +49,11 @@ export class AuthenticationGuard implements CanActivate {
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     const isPublic = readMetadata<boolean>(this.reflector, IS_PUBLIC, ctx);
+    if (isPublic && readMetadata<boolean>(this.reflector, SKIP_SESSION, ctx))
+      return true;
     const request = ctx.switchToHttp().getRequest<GuardedRequest>();
     const audience: SessionAudience =
-      readMetadata<SessionAudience>(this.reflector, AUDIENCE, ctx) ?? 'MEMBER';
+      readMetadata<SessionAudience>(this.reflector, AUDIENCE, ctx) ?? "MEMBER";
 
     const token = this.sessions.readToken(request, audience);
 
@@ -100,7 +115,7 @@ export class CsrfGuard implements CanActivate {
   canActivate(ctx: ExecutionContext): boolean {
     const request = ctx.switchToHttp().getRequest<Request>();
 
-    const safeMethod = ['GET', 'HEAD', 'OPTIONS'].includes(request.method);
+    const safeMethod = ["GET", "HEAD", "OPTIONS"].includes(request.method);
     if (safeMethod) return true;
 
     if (readMetadata<boolean>(this.reflector, SKIP_CSRF, ctx)) return true;
@@ -113,8 +128,8 @@ export class CsrfGuard implements CanActivate {
         `CSRF header missing or wrong on ${request.method} ${request.url}`,
       );
       throw new AppError(ErrorCode.FORBIDDEN, {
-        message: 'Missing or invalid request header',
-        context: { reason: 'csrf' },
+        message: "Missing or invalid request header",
+        context: { reason: "csrf" },
       });
     }
 

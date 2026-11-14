@@ -30,7 +30,9 @@ prod-preimage/
 
 # Private database recovery archives and local migration evidence
 /backups/
+/.scheduler-secrets/
 /.automation-migration-checks/
+/.security-work/
 
 # Logs
 *.log

@@ -65,6 +65,19 @@ export function nextBirthday(
   return occurrence;
 }
 
+/** Prepare the next two calendar occurrences using the same Beirut/leap-day rules. */
+export function birthdayHorizon(
+  birthDate: string,
+  now = new Date(),
+  afterYear?: number,
+): [BusinessOccurrence, BusinessOccurrence] {
+  const upcoming = nextBirthday(birthDate, now, afterYear);
+  return [
+    upcoming,
+    birthdayInYear(birthDate, Number(upcoming.localDate.slice(0, 4)) + 1),
+  ];
+}
+
 /** A stored paid-period snapshot marks new exclusive boundaries; every legacy end is an inclusive date. */
 export function expirationDate(endsAt: string, normalized = false): string {
   const local = Temporal.Instant.from(endsAt).toZonedDateTimeISO(GYM_TIME_ZONE);

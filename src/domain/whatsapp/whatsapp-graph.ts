@@ -29,11 +29,17 @@ export class WhatsAppGraphClient {
       method?: "GET" | "POST";
       query?: Record<string, string>;
       body?: Record<string, unknown>;
+      deadlineAt?: number;
     } = {},
   ): Promise<Record<string, unknown>> {
     if (!/^[a-zA-Z0-9_/]+$/.test(path))
       throw new WhatsAppGraphError("INVALID_PATH", false, false);
     const method = options.method ?? "GET";
+    const remaining =
+      options.deadlineAt === undefined
+        ? 15_000
+        : options.deadlineAt - Date.now();
+    if (remaining <= 0) throw new WhatsAppGraphError("DEADLINE", true, false);
     const url = new URL(
       `https://graph.facebook.com/${this.config.whatsapp.graphApiVersion}/${path}`,
     );
@@ -48,7 +54,9 @@ export class WhatsAppGraphClient {
           "Content-Type": "application/json",
         },
         ...(options.body ? { body: JSON.stringify(options.body) } : {}),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(
+          Math.max(1, Math.min(15_000, Math.floor(remaining))),
+        ),
         redirect: "error",
       });
     } catch {
@@ -104,12 +112,14 @@ export class WhatsAppGraphClient {
     path: string,
     token: string,
     fields: string,
+    deadlineAt?: number,
   ): Promise<Record<string, unknown>[]> {
     const rows: Record<string, unknown>[] = [];
     let after: string | undefined;
     for (let page = 0; page < 20; page++) {
       const payload = await this.request(path, token, {
         query: { fields, limit: "100", ...(after ? { after } : {}) },
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
       });
       if (!Array.isArray(payload.data) || !payload.data.every(isRecord))
         throw new WhatsAppGraphError("INVALID_LIST", false, false);

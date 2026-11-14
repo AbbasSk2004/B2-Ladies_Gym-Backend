@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "b2-gym-scheduler",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-12",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "SCHEDULER_ENABLED": "false",
+    "BACKEND_BASE_URL": "https://api.b2-ladies-gym.com",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SCHEDULER", "class_name": "GymScheduler" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GymScheduler"] }],
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+  },
+}

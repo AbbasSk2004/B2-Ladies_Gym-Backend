@@ -30,6 +30,7 @@ describe("event-created automation tasks", () => {
   let prisma: PrismaService;
   let service: AutomationService;
   let messaging: WhatsAppMessagingService;
+  let connection: WhatsAppConnectionService;
   let config: AppConfig;
   let memberId: string;
   const request = jest.fn<WhatsAppGraphClient["request"]>();
@@ -104,7 +105,7 @@ describe("event-created automation tasks", () => {
     request
       .mockReset()
       .mockResolvedValue({ messages: [{ id: "wamid.mock-automation" }] });
-    const connection = {
+    connection = {
       credentials: async () => ({
         accessToken: "mock-token",
         businessAccountId: "12345678901",
@@ -221,9 +222,12 @@ describe("event-created automation tasks", () => {
     return id;
   }
 
-  it("creates one next birthday under duplicate and concurrent business events, then replaces a changed pending date", async () => {
+  it("creates two birthday occurrences under duplicate and concurrent business events, then replaces both changed dates", async () => {
     await Promise.all([refresh(), refresh(), refresh()]);
-    expect((await tasks()).map((task) => task.date)).toEqual(["2026-11-17"]);
+    expect((await tasks()).map((task) => task.date)).toEqual([
+      "2026-11-17",
+      "2027-11-17",
+    ]);
     await pool.query("UPDATE members SET birth_date=$2 WHERE id=$1", [
       memberId,
       "1990-12-02",
@@ -233,6 +237,8 @@ describe("event-created automation tasks", () => {
     expect(rows.map((task) => [task.date, task.status])).toEqual([
       ["2026-11-17", "CANCELLED"],
       ["2026-12-02", "PENDING"],
+      ["2027-11-17", "CANCELLED"],
+      ["2027-12-02", "PENDING"],
     ]);
     expect(rows[1]!.scheduled_at.toISOString()).toBe(
       "2026-12-02T06:00:00.000Z",
@@ -247,9 +253,85 @@ describe("event-created automation tasks", () => {
     expect(first.nextAfterId).not.toBeNull();
     const second = await service.bootstrapMembers(2, first.nextAfterId, before);
     expect(second).toEqual({ visited: 1, nextAfterId: null, hasMore: false });
-    expect(await tasks()).toHaveLength(3);
+    expect(await tasks()).toHaveLength(6);
     await service.bootstrapMembers(100, null, before);
-    expect(await tasks()).toHaveLength(3);
+    expect(await tasks()).toHaveLength(6);
+  });
+
+  it("persists both leap-day occurrences at 08:00 Beirut and reuses them after a reverted edit", async () => {
+    await pool.query("UPDATE members SET birth_date='2000-02-29' WHERE id=$1", [
+      memberId,
+    ]);
+    await refresh();
+    const original = await tasks();
+    expect(
+      original.map((task) => [task.date, task.scheduled_at.toISOString()]),
+    ).toEqual([
+      ["2027-03-01", "2027-03-01T06:00:00.000Z"],
+      ["2028-02-29", "2028-02-29T06:00:00.000Z"],
+    ]);
+    await pool.query("UPDATE members SET birth_date='2000-03-02' WHERE id=$1", [
+      memberId,
+    ]);
+    await refresh();
+    await pool.query("UPDATE members SET birth_date='2000-02-29' WHERE id=$1", [
+      memberId,
+    ]);
+    await Promise.all([refresh(), refresh()]);
+    const restored = (await tasks()).filter(
+      (task) => task.status === "PENDING",
+    );
+    expect(restored.map((task) => task.id)).toEqual(
+      original.map((task) => task.id),
+    );
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2027-03-01", "PENDING"],
+      ["2027-03-02", "CANCELLED"],
+      ["2028-02-29", "PENDING"],
+      ["2028-03-02", "CANCELLED"],
+    ]);
+  });
+
+  it("refreshes a changed birthday snapshot that retains the same observed date and invalidates an old claim", async () => {
+    await pool.query("UPDATE members SET birth_date='2000-02-29' WHERE id=$1", [
+      memberId,
+    ]);
+    await refresh();
+    const overlapping = (await tasks())[0]!;
+    await pool.query(
+      "UPDATE automation_tasks SET status='PROCESSING',claim_token=$2,locked_until=$3 WHERE id=$1",
+      [overlapping.id, randomUUID(), "2027-03-01T06:02:00Z"],
+    );
+    await pool.query("UPDATE members SET birth_date='2000-03-01' WHERE id=$1", [
+      memberId,
+    ]);
+    await refresh();
+    expect(
+      (
+        await pool.query(
+          "SELECT id,status,payload,claim_token,locked_until FROM automation_tasks WHERE id=$1",
+          [overlapping.id],
+        )
+      ).rows[0],
+    ).toEqual({
+      id: overlapping.id,
+      status: "PENDING",
+      payload: { birthDate: "2000-03-01" },
+      claim_token: null,
+      locked_until: null,
+    });
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2027-03-01", "PENDING"],
+      ["2028-02-29", "CANCELLED"],
+      ["2028-03-01", "PENDING"],
+    ]);
+    expect(
+      await service.dispatchDue(1, new Date("2027-03-01T06:00:00Z")),
+    ).toEqual({
+      claimed: 1,
+      queued: 1,
+      completed: 0,
+    });
   });
 
   it("bootstraps overdue ACTIVE periods and expires them once without a late reminder", async () => {
@@ -258,6 +340,7 @@ describe("event-created automation tasks", () => {
     await service.bootstrapMembers(100, null, before);
     expect((await tasks()).map((task) => task.task_type)).toEqual([
       "MEMBERSHIP_EXPIRY",
+      "BIRTHDAY",
       "BIRTHDAY",
     ]);
     expect(await service.dispatchDue(20, before)).toEqual({
@@ -281,7 +364,10 @@ describe("event-created automation tasks", () => {
 
   it("does not create a late greeting after 08:00 or reissue a greeting after completed delivery in that year", async () => {
     await refresh(memberId, new Date("2026-11-17T06:00:01Z"));
-    expect((await tasks())[0]!.date).toBe("2027-11-17");
+    expect((await tasks()).map((task) => task.date)).toEqual([
+      "2027-11-17",
+      "2028-11-17",
+    ]);
     await pool.query("TRUNCATE automation_tasks");
     await refresh();
     await service.dispatchDue(1, due);
@@ -295,7 +381,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2027-12-02"]);
+    ).toEqual(["2027-12-02", "2028-12-02"]);
   });
 
   it("claims a due task once across concurrent triggers and reuses the durable outbox", async () => {
@@ -317,6 +403,114 @@ describe("event-created automation tasks", () => {
       completed: 0,
     });
   });
+
+  it.each(["pending", "queued", "retry"])(
+    "preserves a registered same-day %s birthday across an unrelated profile refresh after 08:00",
+    async (state) => {
+      await refresh();
+      if (state !== "pending") await service.dispatchDue(1, due);
+      const original = await tasks();
+      if (state === "retry")
+        await pool.query(
+          "UPDATE whatsapp_outbox SET status='RETRY' WHERE id=$1",
+          [original[0]!.outbox_id],
+        );
+      await pool.query(
+        "UPDATE users SET first_name='Sara' WHERE id=(SELECT user_id FROM members WHERE id=$1)",
+        [memberId],
+      );
+      const later = new Date(due.getTime() + 60_000);
+      await refresh(memberId, later);
+      expect((await tasks()).map((task) => [task.id, task.status])).toEqual(
+        original.map((task) => [task.id, task.status]),
+      );
+      if (state === "pending") await service.dispatchDue(1, later);
+      expect(await messaging.processPending(later)).toBe(1);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(request.mock.calls[0]?.[2]?.body).toMatchObject({
+        template: {
+          components: [
+            { type: "body", parameters: [{ type: "text", text: "Sara" }] },
+          ],
+        },
+      });
+      expect((await tasks()).map((task) => task.date)).toEqual([
+        "2026-11-17",
+        "2027-11-17",
+      ]);
+    },
+  );
+
+  it.each(["CANCELLED", "SUPPRESSED"])(
+    "does not revive a %s birthday after 08:00 on the same business date",
+    async (status) => {
+      await refresh();
+      const current = (await tasks())[0]!;
+      await pool.query("UPDATE automation_tasks SET status=$2 WHERE id=$1", [
+        current.id,
+        status,
+      ]);
+      const later = new Date(due.getTime() + 60_000);
+      await refresh(memberId, later);
+      expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+        ["2026-11-17", status],
+        ["2027-11-17", "PENDING"],
+        ["2028-11-17", "PENDING"],
+      ]);
+      expect(await service.dispatchDue(20, later)).toEqual({
+        claimed: 0,
+        queued: 0,
+        completed: 0,
+      });
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["connection", "automations"])(
+    "marks the final outbox attempt FAILED when %s becomes unavailable after claim",
+    async (failure) => {
+      await refresh();
+      await service.dispatchDue(1, due);
+      const task = (await tasks())[0]!;
+      await pool.query("UPDATE whatsapp_outbox SET attempts=4 WHERE id=$1", [
+        task.outbox_id,
+      ]);
+      const available = (await connection.credentials())!;
+      jest
+        .spyOn(connection, "credentials")
+        .mockResolvedValueOnce(available)
+        .mockResolvedValueOnce(
+          failure === "connection"
+            ? null
+            : { ...available, automationsEnabled: false },
+        )
+        .mockResolvedValue(available);
+      expect(await messaging.processPending(due)).toBe(1);
+      expect(
+        (
+          await pool.query(
+            "SELECT status,attempts,last_error FROM whatsapp_outbox WHERE id=$1",
+            [task.outbox_id],
+          )
+        ).rows[0],
+      ).toEqual({
+        status: "FAILED",
+        attempts: 5,
+        last_error:
+          failure === "connection"
+            ? "Connection unavailable"
+            : "Automations disabled",
+      });
+      expect((await tasks()).find((row) => row.id === task.id)).toMatchObject({
+        status: "FAILED",
+        last_error: "DELIVERY_NOT_COMPLETED",
+      });
+      expect(
+        await messaging.processPending(new Date(due.getTime() + 60_000)),
+      ).toBe(0);
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it("reuses an already queued legacy birthday instead of materializing another message", async () => {
     const id = randomUUID();
@@ -340,7 +534,10 @@ describe("event-created automation tasks", () => {
     expect(await messaging.processPending(due)).toBe(1);
     expect(request).toHaveBeenCalledTimes(1);
     expect((await tasks())[0]!.status).toBe("QUEUED");
-    expect(await tasks()).toHaveLength(1);
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2026-11-17", "QUEUED"],
+      ["2027-11-17", "PENDING"],
+    ]);
     await Promise.all([
       messaging.applyStatus({
         id: "wamid.mock-automation",
@@ -358,6 +555,7 @@ describe("event-created automation tasks", () => {
     expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
       ["2026-11-17", "COMPLETED"],
       ["2027-11-17", "PENDING"],
+      ["2028-11-17", "PENDING"],
     ]);
     expect(
       (
@@ -403,7 +601,7 @@ describe("event-created automation tasks", () => {
     expect((await tasks())[0]!.status).toBe("COMPLETED");
   });
 
-  it("keeps ambiguous submission unscheduled until a real read callback and preserves delivery state against regression", async () => {
+  it("keeps the prepared horizon unchanged for ambiguous submission until a real read callback and preserves delivery state against regression", async () => {
     await refresh();
     await service.dispatchDue(1, due);
     const outbox = (await tasks())[0]!.outbox_id!;
@@ -418,14 +616,20 @@ describe("event-created automation tasks", () => {
         ])
       ).rows[0].status,
     ).toBe("UNKNOWN");
-    expect(await tasks()).toHaveLength(1);
+    expect((await tasks()).map((task) => task.date)).toEqual([
+      "2026-11-17",
+      "2027-11-17",
+    ]);
     await messaging.applyStatus({
       id: "wamid.unknown",
       status: "sent",
       timestamp: String(due.getTime() / 1000),
       biz_opaque_callback_data: outbox,
     });
-    expect(await tasks()).toHaveLength(1);
+    expect((await tasks()).map((task) => task.date)).toEqual([
+      "2026-11-17",
+      "2027-11-17",
+    ]);
     await messaging.applyStatus({
       id: "wamid.unknown",
       status: "read",
@@ -446,8 +650,10 @@ describe("event-created automation tasks", () => {
       ).rows[0],
     ).toEqual({ status: "SENT", delivery_status: "read" });
     expect(
-      (await tasks()).filter((task) => task.status === "PENDING"),
-    ).toHaveLength(1);
+      (await tasks())
+        .filter((task) => task.status === "PENDING")
+        .map((task) => task.date),
+    ).toEqual(["2027-11-17", "2028-11-17"]);
     expect(request).toHaveBeenCalledTimes(1);
   });
 
@@ -479,7 +685,10 @@ describe("event-created automation tasks", () => {
     );
     await messaging.processPending(due);
     expect((await tasks())[0]!.status).toBe("FAILED");
-    expect(await tasks()).toHaveLength(1);
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2026-11-17", "FAILED"],
+      ["2027-11-17", "PENDING"],
+    ]);
   });
 
   it("does not bind one Meta message ID to a second callback row", async () => {
@@ -561,7 +770,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2026-12-02"]);
+    ).toEqual(["2026-12-02", "2027-12-02"]);
     await messaging.applyStatus({
       id: "wamid.delayed-old-date",
       status: "delivered",
@@ -573,7 +782,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2027-12-02"]);
+    ).toEqual(["2027-12-02", "2028-12-02"]);
   });
 
   it.each(["SENDING", "SENT", "UNKNOWN"])(
@@ -599,8 +808,10 @@ describe("event-created automation tasks", () => {
         last_error: "BIRTHDAY_DELIVERY_UNCONFIRMED",
       });
       expect(
-        (await tasks()).filter((task) => task.status === "PENDING"),
-      ).toHaveLength(0);
+        (await tasks())
+          .filter((task) => task.status === "PENDING")
+          .map((task) => task.date),
+      ).toEqual(["2027-12-02"]);
       expect(
         (await pool.query("SELECT count(*)::int AS total FROM whatsapp_outbox"))
           .rows[0].total,
@@ -609,7 +820,7 @@ describe("event-created automation tasks", () => {
     },
   );
 
-  it("does not chain an unchanged birthday after an unconfirmed send but permits an explicit changed birthday next year", async () => {
+  it("preserves the prepared next year without replenishing after an unconfirmed send, and replaces both dates on an explicit edit", async () => {
     await refresh();
     await service.dispatchDue(1, due);
     const outbox = (await tasks())[0]!.outbox_id!;
@@ -618,9 +829,10 @@ describe("event-created automation tasks", () => {
       [outbox],
     );
     await refresh(memberId, new Date(due.getTime() + 1000));
-    expect(
-      (await tasks()).filter((task) => task.status === "PENDING"),
-    ).toHaveLength(0);
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2026-11-17", "QUEUED"],
+      ["2027-11-17", "PENDING"],
+    ]);
     await pool.query("UPDATE members SET birth_date='1990-11-16' WHERE id=$1", [
       memberId,
     ]);
@@ -629,7 +841,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2027-11-16"]);
+    ).toEqual(["2027-11-16", "2028-11-16"]);
   });
 
   it("uses a confirmed legacy delivery event to schedule the following year without a linked prior task", async () => {
@@ -651,6 +863,7 @@ describe("event-created automation tasks", () => {
     });
     expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
       ["2027-11-17", "PENDING"],
+      ["2028-11-17", "PENDING"],
     ]);
   });
 
@@ -673,8 +886,10 @@ describe("event-created automation tasks", () => {
     });
     expect((await tasks())[0]!.status).toBe("COMPLETED");
     expect(
-      (await tasks()).filter((task) => task.status === "PENDING"),
-    ).toHaveLength(1);
+      (await tasks())
+        .filter((task) => task.status === "PENDING")
+        .map((task) => task.date),
+    ).toEqual(["2027-11-17", "2028-11-17"]);
   });
 
   it("rechecks delivered yearly history before materializing a changed future birthday", async () => {
@@ -691,7 +906,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2027-12-02"]);
+    ).toEqual(["2027-12-02", "2028-12-02"]);
     expect(
       (await tasks()).find((task) => task.date === "2026-12-02"),
     ).toMatchObject({
@@ -705,12 +920,16 @@ describe("event-created automation tasks", () => {
   });
 
   it.each(["SENT", "UNKNOWN", "FAILED", "SUPPRESSED", "BLOCKED"])(
-    "does not schedule the following year for %s delivery",
+    "does not replenish the prepared birthday horizon for %s delivery",
     async (status) => {
       await refresh();
       await service.dispatchDue(1, due);
       await complete((await tasks())[0]!.outbox_id!, status);
-      expect(await tasks()).toHaveLength(1);
+      expect((await tasks()).map((task) => task.date)).toEqual([
+        "2026-11-17",
+        "2027-11-17",
+      ]);
+      expect((await tasks())[1]!.status).toBe("PENDING");
       expect((await tasks())[0]!.status).toBe(
         status === "FAILED"
           ? "FAILED"
@@ -722,7 +941,7 @@ describe("event-created automation tasks", () => {
   );
 
   it.each(["delivered", "read"])(
-    "schedules exactly one following year only after %s confirmation",
+    "replenishes exactly two future birthdays only after %s confirmation",
     async (delivery) => {
       await refresh();
       await service.dispatchDue(1, due);
@@ -734,6 +953,7 @@ describe("event-created automation tasks", () => {
       expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
         ["2026-11-17", "COMPLETED"],
         ["2027-11-17", "PENDING"],
+        ["2028-11-17", "PENDING"],
       ]);
     },
   );
@@ -758,7 +978,10 @@ describe("event-created automation tasks", () => {
     ).toBe("PENDING");
     await complete(outbox, "SENT", "delivered");
     expect((await tasks())[0]!.status).toBe("CANCELLED");
-    expect(await tasks()).toHaveLength(1);
+    expect((await tasks()).map((task) => [task.date, task.status])).toEqual([
+      ["2026-11-17", "CANCELLED"],
+      ["2027-11-17", "CANCELLED"],
+    ]);
   });
 
   it("serializes a birthday edit against delivery confirmation without leaving a stale future occurrence", async () => {
@@ -787,7 +1010,7 @@ describe("event-created automation tasks", () => {
       (await tasks())
         .filter((task) => task.status === "PENDING")
         .map((task) => task.date),
-    ).toEqual(["2027-12-02"]);
+    ).toEqual(["2027-12-02", "2028-12-02"]);
   });
 
   it("recovers expired leases, respects retry backoff, and terminates exhausted work", async () => {
@@ -828,8 +1051,32 @@ describe("event-created automation tasks", () => {
       completed: 0,
     });
     expect(
-      (await tasks()).filter((task) => task.status === "PENDING"),
+      (await tasks()).filter(
+        (task) => task.status === "PENDING" && task.scheduled_at <= due,
+      ),
     ).toHaveLength(1);
+    expect(
+      (await tasks()).filter(
+        (task) => task.status === "PENDING" && task.scheduled_at > due,
+      ),
+    ).toHaveLength(3);
+  });
+
+  it("leaves due tasks unclaimed when the dispatch request budget has elapsed", async () => {
+    await refresh();
+    expect(
+      await service.dispatchDue(20, due, { deadlineAt: Date.now() - 1 }),
+    ).toEqual({ claimed: 0, queued: 0, completed: 0 });
+    expect(
+      (await tasks()).map((task) => [task.date, task.status, task.attempts]),
+    ).toEqual([
+      ["2026-11-17", "PENDING", 0],
+      ["2027-11-17", "PENDING", 0],
+    ]);
+    expect(
+      (await pool.query("SELECT count(*)::int AS total FROM whatsapp_outbox"))
+        .rows[0].total,
+    ).toBe(0);
   });
 
   it("suppresses a missed date and rechecks inactivity and consent at execution", async () => {
@@ -885,6 +1132,46 @@ describe("event-created automation tasks", () => {
         await pool.query("SELECT type FROM notifications ORDER BY type")
       ).rows.map((row) => row.type),
     ).toEqual(["MEMBERSHIP_EXPIRED", "MEMBERSHIP_EXPIRING"]);
+  });
+
+  it("preserves today's registered reminder after a profile edit and never revives a cancelled late reminder", async () => {
+    const id = await subscription();
+    const afterEight = new Date("2026-11-17T07:00:00Z");
+    const original = (await tasks()).find(
+      (task) => task.task_type === "MEMBERSHIP_REMINDER",
+    )!;
+    await refresh(memberId, afterEight);
+    expect(
+      (await tasks()).find((task) => task.id === original.id),
+    ).toMatchObject({
+      status: "PENDING",
+    });
+    await service.dispatchDue(20, afterEight);
+    const queued = (await tasks()).find((task) => task.id === original.id)!;
+    expect(queued.status).toBe("QUEUED");
+    await refresh(memberId, afterEight);
+    expect(
+      (await tasks()).find((task) => task.id === original.id),
+    ).toMatchObject({
+      status: "QUEUED",
+      outbox_id: queued.outbox_id,
+    });
+    await prisma.runInTransaction((tx) =>
+      service.cancelMembership(id, tx, afterEight),
+    );
+    await refresh(memberId, afterEight);
+    expect(
+      (await tasks()).find((task) => task.id === original.id),
+    ).toMatchObject({
+      status: "CANCELLED",
+    });
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS total FROM whatsapp_outbox WHERE kind='membership-expiry'",
+        )
+      ).rows[0].total,
+    ).toBe(1);
   });
 
   it("reuses a persisted legacy reminder for the same period while creating the in-app warning", async () => {

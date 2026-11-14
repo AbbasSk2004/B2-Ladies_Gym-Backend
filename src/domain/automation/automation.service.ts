@@ -1,4 +1,4 @@
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Optional } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { APP_CONFIG, type AppConfig } from "../../core/config/app-config";
 import { PrismaService } from "../../core/prisma/prisma.service";
@@ -11,13 +11,15 @@ import {
 } from "../memberships/membership-whatsapp";
 import {
   businessDate,
+  birthdayHorizon,
+  birthdayInYear,
   expirationDate,
   membershipReminder,
-  nextBirthday,
   occurrenceOn,
   type BusinessOccurrence,
 } from "./automation-time";
 import { effectiveSubscriptionEnd } from "../memberships/subscription-period";
+import { SchedulerSyncService } from "./scheduler-sync.service";
 
 type TaskType = "BIRTHDAY" | "MEMBERSHIP_REMINDER" | "MEMBERSHIP_EXPIRY";
 interface Task {
@@ -70,6 +72,7 @@ export class AutomationService {
   constructor(
     private readonly prisma: PrismaService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly scheduler?: SchedulerSyncService,
   ) {}
 
   private get enabled(): boolean {
@@ -120,47 +123,85 @@ export class AutomationService {
     now = new Date(),
   ): Promise<void> {
     if (!this.enabled) return;
+    this.scheduler?.afterCommit(tx);
     await this.lockMember(tx, memberId);
     const member = await this.member(tx, memberId);
-    let birthday: NewTask | null = null;
+    const birthdays: NewTask[] = [];
+    const keepBirthdayKeys: string[] = [];
     if (
       member?.active &&
       member.birthDate &&
       hasWhatsAppConsent(member.consent, member.phone, "birthday")
     ) {
       const deliveredYear = await this.latestBirthdayDelivery(tx, memberId);
-      const occurrence = nextBirthday(
+      let occurrences = birthdayHorizon(
         member.birthDate,
         now,
         deliveredYear ?? undefined,
       );
-      const unconfirmed = await this.unconfirmedBirthday(tx, memberId);
-      const changedBirthday =
-        unconfirmed?.birthDate !== null &&
-        unconfirmed?.birthDate !== member.birthDate;
+      // A profile refresh after 08:00 must not cancel an already registered
+      // same-day greeting that is still waiting for dispatch or delivery.
+      // An absent/cancelled/suppressed occurrence never becomes a late greeting.
+      const today = businessDate(now).toString();
       if (
-        !unconfirmed ||
-        unconfirmed.year <= (deliveredYear ?? 0) ||
-        changedBirthday ||
-        Number(occurrence.localDate.slice(0, 4)) <= unconfirmed.year
+        isBirthdayToday(member.birthDate, now) &&
+        occurrences[0].localDate !== today
       ) {
-        birthday = {
+        const [current] = await tx.query(
+          this.prisma.raw.sql`
+          SELECT scheduled_at::text AS "scheduledAt" FROM automation_tasks
+          WHERE member_id=${memberId}::uuid AND task_type='BIRTHDAY' AND local_date=${today}::date
+            AND status IN('PENDING','PROCESSING','QUEUED') AND payload->>'birthDate'=${member.birthDate}
+          ORDER BY scheduled_at,id LIMIT 1
+        `
+            .returnsRow({ scheduledAt: "pg/text@1" })
+            .build(),
+        );
+        if (current)
+          occurrences = birthdayHorizon(
+            member.birthDate,
+            new Date(current.scheduledAt),
+            deliveredYear ?? undefined,
+          );
+      }
+      const unconfirmed = await this.unconfirmedBirthday(tx, memberId);
+      const unresolved = unconfirmed && unconfirmed.year > (deliveredYear ?? 0);
+      const unchangedUnconfirmed =
+        unresolved && unconfirmed.birthDate === member.birthDate;
+      const horizonYearLimit =
+        unresolved && (unchangedUnconfirmed || unconfirmed.birthDate === null)
+          ? unconfirmed.year + (unchangedUnconfirmed ? 1 : 0)
+          : Infinity;
+      // An accepted/ambiguous send is not completion. Keep its already prepared
+      // following year, but do not replenish the horizon from a profile refresh.
+      // Legacy sends without a birthday snapshot remain conservative.
+      if (unchangedUnconfirmed)
+        keepBirthdayKeys.push(
+          this.birthdayKey(
+            memberId,
+            birthdayInYear(member.birthDate, unconfirmed.year),
+          ),
+        );
+      for (const occurrence of occurrences) {
+        if (Number(occurrence.localDate.slice(0, 4)) > horizonYearLimit)
+          continue;
+        birthdays.push({
           key: this.birthdayKey(memberId, occurrence),
           type: "BIRTHDAY",
           memberId,
           occurrence,
           payload: { birthDate: member.birthDate },
-        };
+        });
       }
     }
     await this.cancelOther(
       tx,
       memberId,
       "BIRTHDAY",
-      birthday?.key ?? null,
+      [...keepBirthdayKeys, ...birthdays.map((birthday) => birthday.key)],
       now,
     );
-    if (birthday) await this.insert(tx, birthday);
+    for (const birthday of birthdays) await this.insert(tx, birthday);
 
     // This is a targeted member lookup on a business change, never a scan of every member.
     const subscriptions = await tx.query(
@@ -173,7 +214,7 @@ export class AutomationService {
     for (const subscription of subscriptions)
       await this.scheduleMembership(subscription.id, tx, now);
     if (!member?.active)
-      await this.cancelOther(tx, memberId, "MEMBERSHIP_REMINDER", null, now);
+      await this.cancelOther(tx, memberId, "MEMBERSHIP_REMINDER", [], now);
   }
 
   /** Payment activation/admin period edits call this in their existing transaction. */
@@ -183,6 +224,7 @@ export class AutomationService {
     now = new Date(),
   ): Promise<void> {
     if (!this.enabled) return;
+    this.scheduler?.afterCommit(tx);
     const [subscription] = await tx.query(
       this.prisma.raw.sql`
       SELECT id,member_id AS "memberId",ends_at::text AS "endsAt",paid_period_starts_at::text AS "paidPeriodStartsAt",status,
@@ -241,14 +283,31 @@ export class AutomationService {
       expectedExpiry,
       Boolean(subscription.paidPeriodStartsAt),
     );
+    let registeredToday = false;
+    if (
+      Date.parse(reminder.scheduledAt) < now.getTime() &&
+      reminder.localDate === businessDate(now).toString()
+    ) {
+      // A profile edit after 08:00 must preserve an already registered reminder
+      // for today. Never create or revive an absent/cancelled late reminder.
+      const [current] = await tx.query(
+        this.prisma.raw.sql`
+        SELECT id FROM automation_tasks WHERE idempotency_key=${reminderKey}
+          AND status IN('PENDING','PROCESSING','QUEUED') AND payload->>'expectedExpiry'=${expectedExpiry}
+      `
+          .returnsRow({ id: "pg/uuid@1" })
+          .build(),
+      );
+      registeredToday = Boolean(current);
+    }
     if (
       member?.active &&
-      Date.parse(reminder.scheduledAt) >= now.getTime() &&
+      (Date.parse(reminder.scheduledAt) >= now.getTime() || registeredToday) &&
       (await isMembershipReminderEligible(
         { raw: this.prisma.raw, runtime: () => tx },
         subscriptionId,
         expectedExpiry,
-        new Date(reminder.scheduledAt),
+        registeredToday ? now : new Date(reminder.scheduledAt),
       ))
     ) {
       await this.insert(tx, {
@@ -276,6 +335,7 @@ export class AutomationService {
     now = new Date(),
   ): Promise<void> {
     if (!this.enabled) return;
+    this.scheduler?.afterCommit(tx);
     await this.cancelSubscriptionOther(tx, subscriptionId, null, null, now);
   }
 
@@ -283,6 +343,7 @@ export class AutomationService {
   async dispatchDue(
     limit = 20,
     now = new Date(),
+    options: { deadlineAt?: number } = {},
   ): Promise<{ claimed: number; queued: number; completed: number }> {
     const result = { claimed: 0, queued: 0, completed: 0 };
     if (!this.enabled) return result;
@@ -291,6 +352,8 @@ export class AutomationService {
       Math.min(50, Number.isFinite(limit) ? Math.floor(limit) : 20),
     );
     for (let index = 0; index < bounded; index++) {
+      if (options.deadlineAt !== undefined && Date.now() >= options.deadlineAt)
+        break;
       const token = randomUUID();
       const [task] = await this.prisma.runtime().query(
         this.prisma.raw.sql`
@@ -541,13 +604,14 @@ export class AutomationService {
     return "QUEUED";
   }
 
-  /** Invoke in the signed delivery-status transaction. SENT/UNKNOWN never schedules the following year. */
+  /** Signed delivered/read confirmation replenishes the two-occurrence horizon. */
   async completeDelivery(
     outboxId: string,
     tx: TxContext,
     now = new Date(),
   ): Promise<void> {
     if (!this.enabled) return;
+    this.scheduler?.afterCommit(tx);
     const [linked] = await tx.query(
       this.prisma.raw.sql`
       SELECT member_id AS "memberId",task_type AS "taskType" FROM automation_tasks WHERE outbox_id=${outboxId}::uuid AND status IN('QUEUED','CANCELLED','FAILED','SUPPRESSED')
@@ -624,14 +688,14 @@ export class AutomationService {
     )
       return;
     const year = Number(task.localDate.slice(0, 4));
-    const occurrence = nextBirthday(member.birthDate, now, year);
-    await this.insert(tx, {
-      key: this.birthdayKey(member.memberId, occurrence),
-      type: "BIRTHDAY",
-      memberId: member.memberId,
-      occurrence,
-      payload: { birthDate: member.birthDate },
-    });
+    for (const occurrence of birthdayHorizon(member.birthDate, now, year))
+      await this.insert(tx, {
+        key: this.birthdayKey(member.memberId, occurrence),
+        type: "BIRTHDAY",
+        memberId: member.memberId,
+        occurrence,
+        payload: { birthDate: member.birthDate },
+      });
   }
 
   /** Root's outbox eligibility check can reject a task cancelled after it was queued. */
@@ -737,8 +801,10 @@ export class AutomationService {
         ${task.occurrence.scheduledAt}::timestamptz,${task.occurrence.scheduledAt}::timestamptz,
         ${task.occurrence.localDate}::date,${task.occurrence.timeZone},${JSON.stringify(task.payload)}::jsonb)
       ON CONFLICT(idempotency_key) DO UPDATE SET status='PENDING',cancelled_at=NULL,last_error=NULL,
-        scheduled_at=EXCLUDED.scheduled_at,next_attempt_at=EXCLUDED.next_attempt_at,payload=EXCLUDED.payload
-      WHERE automation_tasks.status='CANCELLED' AND automation_tasks.outbox_id IS NULL
+        scheduled_at=EXCLUDED.scheduled_at,next_attempt_at=EXCLUDED.next_attempt_at,payload=EXCLUDED.payload,
+        claim_token=NULL,locked_until=NULL
+      WHERE automation_tasks.outbox_id IS NULL AND (automation_tasks.status='CANCELLED'
+        OR (automation_tasks.status IN('PENDING','PROCESSING') AND automation_tasks.payload IS DISTINCT FROM EXCLUDED.payload))
     `
         .affectedCount()
         .build(),
@@ -758,7 +824,7 @@ export class AutomationService {
     tx: TxContext,
     memberId: string,
     type: TaskType,
-    keepKey: string | null,
+    keepKeys: readonly string[],
     now: Date,
   ): Promise<void> {
     await tx.execute(
@@ -766,7 +832,7 @@ export class AutomationService {
       UPDATE automation_tasks SET status='CANCELLED',cancelled_at=${now.toISOString()}::timestamptz,
           claim_token=NULL,locked_until=NULL,last_error='BUSINESS_CHANGED'
         WHERE member_id=${memberId}::uuid AND task_type=${type} AND status IN('PENDING','PROCESSING','QUEUED')
-          AND (${keepKey === null} OR idempotency_key<>${keepKey ?? ""})
+          AND idempotency_key NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(keepKeys)}::jsonb))
     `
         .affectedCount()
         .build(),

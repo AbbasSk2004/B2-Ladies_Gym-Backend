@@ -5,7 +5,7 @@
   "description": "Authoritative backend for the ladies gym: NestJS + PostgreSQL + Prisma",
   "license": "UNLICENSED",
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "build": "nest build",
@@ -39,10 +39,10 @@
     "test:concurrency": "node --experimental-vm-modules node_modules/jest/bin/jest.js --testPathPattern=concurrency --runInBand"
   },
   "dependencies": {
-    "@nestjs/common": "^11.0.0",
+    "@nestjs/common": "^11.2.9",
     "@nestjs/config": "^4.0.0",
-    "@nestjs/core": "^11.0.0",
-    "@nestjs/platform-express": "^11.0.0",
+    "@nestjs/core": "^11.2.9",
+    "@nestjs/platform-express": "^11.2.9",
     "@nestjs/throttler": "^6.3.0",
     "@prisma/compute": "^0.1.0-beta.0",
     "@prisma/orm-postgres": "8.0.0-rc.17",
@@ -51,7 +51,7 @@
     "cookie-parser": "^1.4.7",
     "hash-wasm": "^4.12.0",
     "helmet": "^8.0.0",
-    "nodemailer": "^6.9.16",
+    "nodemailer": "^10.5.0",
     "pg": "8.22.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
@@ -60,14 +60,14 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.0",
     "@nestjs/schematics": "^11.0.0",
-    "@nestjs/testing": "^11.0.0",
+    "@nestjs/testing": "^11.2.9",
     "@prisma/composer": "^0.29.1",
     "@prisma/composer-prisma-cloud": "^0.29.1",
     "@types/cookie-parser": "^1.4.8",
     "@types/express": "^5.0.0",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.10.0",
-    "@types/nodemailer": "^6.4.17",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "8.20.4",
     "@types/supertest": "^6.0.2",
     "eslint": "^9.17.0",
@@ -88,7 +88,13 @@
     "@effect/vitest": "4.0.0-rc.115",
     "@effect/platform-bun": "4.0.0-rc.115",
     "@effect/platform-node": "4.0.0-rc.115",
-    "@effect/platform-node-shared": "4.0.0-rc.115"
+    "@effect/platform-node-shared": "4.0.0-rc.115",
+    "@prisma/dev@0.20.0": {
+      "@hono/node-server": "1.19.19",
+      "hono": "4.13.18",
+      "valibot": "1.5.0"
+    },
+    "lodash@4.17.21": "4.18.1"
   },
   "jest": {
     "moduleFileExtensions": [

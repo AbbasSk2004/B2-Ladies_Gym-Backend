@@ -1,5 +1,6 @@
 import {
   birthdayInYear,
+  birthdayHorizon,
   expirationBoundary,
   expirationDate,
   membershipReminder,
@@ -53,6 +54,41 @@ describe("Beirut business occurrence times", () => {
       nextBirthday("2000-03-15", new Date("2027-03-15T07:00:00Z"), 2027)
         .localDate,
     ).toBe("2028-03-15");
+  });
+
+  it("prepares two occurrences across a Beirut calendar-year boundary", () => {
+    expect(
+      birthdayHorizon("2000-01-01", new Date("2026-12-31T22:00:00Z")),
+    ).toEqual([
+      {
+        localDate: "2027-01-01",
+        scheduledAt: "2027-01-01T06:00:00Z",
+        timeZone: "Asia/Beirut",
+      },
+      {
+        localDate: "2028-01-01",
+        scheduledAt: "2028-01-01T06:00:00Z",
+        timeZone: "Asia/Beirut",
+      },
+    ]);
+  });
+
+  it("recalculates each horizon year for leap days and changing DST dates", () => {
+    expect(
+      birthdayHorizon("2000-02-29", new Date("2027-01-01T06:00:00Z")).map(
+        (occurrence) => occurrence.localDate,
+      ),
+    ).toEqual(["2027-03-01", "2028-02-29"]);
+    expect(
+      birthdayHorizon("2000-03-27", new Date("2027-01-01T06:00:00Z")).map(
+        (occurrence) => occurrence.scheduledAt,
+      ),
+    ).toEqual(["2027-03-27T06:00:00Z", "2028-03-27T05:00:00Z"]);
+    expect(
+      birthdayHorizon("2000-01-01", new Date("2027-01-01T07:00:00Z"), 2027).map(
+        (occurrence) => occurrence.localDate,
+      ),
+    ).toEqual(["2028-01-01", "2029-01-01"]);
   });
 
   it("derives the inclusive expiration date and reminder three calendar days earlier", () => {
